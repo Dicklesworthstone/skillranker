@@ -7,9 +7,10 @@ mod support;
 
 use serde_json::{Value, json};
 use skillranker::learning::{
-    CURRENT_PRIOR_POLICY_VERSION, CalibrationCaseInput, CalibrationSplit, LearningError,
-    ManagedRankingPolicy, PhasePriorCell, PooledPriorCell, PriorJudgmentRecord, PriorSnapshot,
-    SerializedPriorSnapshot, current_prior_delta, evaluate_case_loss, run_calibration_from_bytes,
+    CURRENT_PRIOR_POLICY_VERSION, CalibrationArtifact, CalibrationCaseInput, CalibrationSplit,
+    LearningError, ManagedRankingPolicy, PhasePriorCell, PooledPriorCell, PriorJudgmentRecord,
+    PriorSnapshot, SerializedPriorSnapshot, current_prior_delta, evaluate_case_loss,
+    run_calibration_from_bytes, validate_calibration_artifact,
 };
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::process::Command;
@@ -134,7 +135,7 @@ fn distribution_validation_keeps_excluded_options_in_the_sum() {
 #[test]
 fn accepted_distribution_is_normalized_before_production_epsilon_clipping() {
     let mut case = first_case();
-    case.none_probability = 0.0;
+    case.none_probability = Some(0.0);
     case.candidates[0].skill_id = "aaa".into();
     case.candidates[0].rerank_probability = 0.000_000_9;
     case.candidates[0].fit = 0.5;
@@ -183,7 +184,7 @@ fn eligibility_and_stage_completeness_must_be_explicit() {
     assert!(matches!(run(&value), Err(LearningError::MalformedInput(_))));
 
     let mut case = first_case();
-    case.needs_skill_gate = 0.2;
+    case.needs_skill_gate = Some(0.2);
     case.stage2_present = false;
     case.candidates.clear();
     assert_eq!(
@@ -282,7 +283,7 @@ fn changed_shortlist_requires_new_responses_and_cannot_be_promoted() {
 #[test]
 fn priors_cannot_rescue_ineligible_low_fit_or_sentinel_losing_candidates() {
     let mut case = first_case();
-    case.none_probability = 0.2;
+    case.none_probability = Some(0.2);
     case.candidates[0].rerank_probability = 0.7;
     case.candidates[0].fit = 0.31;
     case.candidates[1].rerank_probability = 0.1;
@@ -324,7 +325,7 @@ fn priors_cannot_rescue_ineligible_low_fit_or_sentinel_losing_candidates() {
     case.candidates[0].eligible = true;
     case.candidates[0].rerank_probability = 0.2;
     case.candidates[1].rerank_probability = 0.2;
-    case.none_probability = 0.6;
+    case.none_probability = Some(0.6);
     assert_eq!(
         evaluate_case_loss(&case, &policy, &priors, CURRENT_PRIOR_POLICY_VERSION),
         Some(1)
@@ -571,4 +572,104 @@ fn cli_rejects_invalid_promotion_without_writing_configuration_or_state() {
     assert_eq!(report["error"]["kind"], "malformed-input");
     assert_eq!(std::fs::read_to_string(&config_path).unwrap(), config);
     assert_eq!(std::fs::read_dir(root.join("state")).unwrap().count(), 0);
+}
+
+#[test]
+fn unavailable_provider_metrics_stay_unknown_and_failures_keep_their_loss() {
+    let mut value = artifact();
+    for index in [0, 3, 6] {
+        value["cases"][index]["needs_skill_gate"] = Value::Null;
+        value["cases"][index]["none_probability"] = Value::Null;
+        value["cases"][index]["stage2_present"] = json!(false);
+        value["cases"][index]["candidates"] = json!([]);
+        value["cases"][index]["operationally_unavailable"] = json!(true);
+    }
+    let parsed: CalibrationArtifact = serde_json::from_value(value.clone()).unwrap();
+    validate_calibration_artifact(&parsed).unwrap();
+    let serialized = serde_json::to_value(&parsed).unwrap();
+    assert!(serialized["cases"][3]["needs_skill_gate"].is_null());
+    assert!(serialized["cases"][3]["none_probability"].is_null());
+    let report = run(&value).unwrap();
+    assert_eq!(report.baseline_validation.total_cases, 3);
+    assert_eq!(report.baseline_validation.operational_failures, 1);
+    assert_eq!(report.baseline_validation.total_loss, 6);
+    assert_eq!(report.selected_validation.total_loss, 2);
+    assert_eq!(report.selected_holdout.total_cases, 3);
+    assert_eq!(report.selected_holdout.operational_failures, 1);
+    assert_eq!(report.selected_holdout.total_loss, 2);
+
+    // A missing successful response is not an observed low gate.
+    value["cases"][3]["operationally_unavailable"] = json!(false);
+    assert!(matches!(
+        run(&value),
+        Err(LearningError::InsufficientCohort(reason)) if reason.contains("validation split")
+    ));
+}
+
+#[test]
+fn low_gate_evidence_needs_no_imputed_rerank_sentinel() {
+    let mut value = artifact();
+    for case in value["cases"].as_array_mut().unwrap() {
+        if case["acceptable_skills"].as_array().unwrap().is_empty() {
+            case["needs_skill_gate"] = json!(0.2);
+            case["none_probability"] = Value::Null;
+            case["stage2_present"] = json!(false);
+            case["candidates"] = json!([]);
+        }
+    }
+    let lower_gate = ManagedRankingPolicy {
+        gate_threshold: 0.1,
+        ..ManagedRankingPolicy::BASELINE
+    };
+    value["candidate_policies"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(lower_gate));
+    let report = run(&value).unwrap();
+    assert_eq!(report.baseline_validation.total_loss, 0);
+    assert_eq!(report.selected_holdout.total_loss, 0);
+    assert_eq!(report.non_estimable_candidates, 1);
+    assert_eq!(report.selected_policy, ManagedRankingPolicy::BASELINE);
+}
+
+#[test]
+fn recorded_rerank_requires_both_gate_and_none_measurements() {
+    for field in ["needs_skill_gate", "none_probability"] {
+        for omit in [false, true] {
+            let mut value = artifact();
+            if omit {
+                value["cases"][0].as_object_mut().unwrap().remove(field);
+            } else {
+                value["cases"][0][field] = Value::Null;
+            }
+            let parsed: CalibrationArtifact = serde_json::from_value(value.clone()).unwrap();
+            assert!(matches!(
+                validate_calibration_artifact(&parsed),
+                Err(LearningError::MalformedInput(_))
+            ));
+            assert!(matches!(run(&value), Err(LearningError::MalformedInput(_))));
+        }
+    }
+}
+
+#[test]
+fn export_validation_checks_structure_without_scoring_the_holdout() {
+    let mut value = artifact();
+    value["cases"][6]["needs_skill_gate"] = Value::Null;
+    value["cases"][6]["none_probability"] = Value::Null;
+    value["cases"][6]["stage2_present"] = json!(false);
+    value["cases"][6]["candidates"] = json!([]);
+    let parsed: CalibrationArtifact = serde_json::from_value(value.clone()).unwrap();
+    validate_calibration_artifact(&parsed).unwrap();
+    assert!(matches!(
+        run(&value),
+        Err(LearningError::InsufficientCohort(reason)) if reason.contains("holdout split")
+    ));
+
+    value["cases"][3]["family_id"] = value["cases"][0]["family_id"].clone();
+    let contaminated: CalibrationArtifact = serde_json::from_value(value).unwrap();
+    assert!(matches!(
+        validate_calibration_artifact(&contaminated),
+        Err(LearningError::SplitContamination(_))
+    ));
 }

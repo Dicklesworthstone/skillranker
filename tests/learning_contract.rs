@@ -49,9 +49,9 @@ fn sample_calibration_artifact() -> CalibrationArtifact {
             family_id: family_id.into(),
             split,
             timestamp_unix_ms: ts,
-            needs_skill_gate,
+            needs_skill_gate: Some(needs_skill_gate),
             stage2_present: true,
-            none_probability: 0.10,
+            none_probability: Some(0.10),
             phase: Some("debugging".into()),
             candidates: vec![
                 CalibrationCandidateInput {

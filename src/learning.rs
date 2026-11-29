@@ -630,8 +630,12 @@ pub struct CalibrationCaseInput {
     pub acceptable_skills: Vec<String>,
     #[serde(default)]
     pub near_miss: bool,
-    pub needs_skill_gate: f64,
-    pub none_probability: f64,
+    /// Absent when the captured run ended before the wide response.
+    #[serde(default)]
+    pub needs_skill_gate: Option<f64>,
+    /// Absent when rerank did not run or failed before a usable response.
+    #[serde(default)]
+    pub none_probability: Option<f64>,
     pub stage2_present: bool,
     #[serde(default)]
     pub operationally_unavailable: bool,
@@ -735,7 +739,9 @@ impl CalibrationCaseInput {
     /// establish the answers to a different Choice candidate set.
     fn validate_evidence(&self) -> Result<Option<f64>, LearningError> {
         let probability = |value: f64| value.is_finite() && (0.0..=1.0).contains(&value);
-        if !probability(self.needs_skill_gate) || !probability(self.none_probability) {
+        if self.needs_skill_gate.is_some_and(|value| !probability(value))
+            || self.none_probability.is_some_and(|value| !probability(value))
+        {
             return Err(LearningError::MalformedInput(
                 "calibration gate and none probability must be finite values in [0, 1]".into(),
             ));
@@ -756,6 +762,11 @@ impl CalibrationCaseInput {
             }
             return Ok(None);
         }
+        if self.needs_skill_gate.is_none() || self.none_probability.is_none() {
+            return Err(LearningError::MalformedInput(
+                "a recorded rerank requires measured gate and none probabilities".into(),
+            ));
+        }
         if self.candidates.is_empty()
             || self.candidates.len() > ManagedRankingPolicy::BASELINE.shortlist_m as usize
         {
@@ -765,7 +776,7 @@ impl CalibrationCaseInput {
             ));
         }
         let mut seen = BTreeSet::new();
-        let mut probabilities = vec![self.none_probability];
+        let mut probabilities: Vec<f64> = self.none_probability.into_iter().collect();
         for candidate in &self.candidates {
             if crate::identity::SkillId::new(&candidate.skill_id).is_err()
                 || candidate.content_hash.trim().is_empty()
@@ -809,8 +820,8 @@ impl CalibrationCaseInput {
 /// - `2`: wrong suggestion on a positive or negative case, or operational `unavailable`
 ///
 /// Returns `None` for invalid evidence/policy, incompatible shortlist or prior
-/// evidence, or a policy requiring an absent stage-2 response. No estimates are
-/// imputed.
+/// evidence, or a policy requiring an absent provider measurement. No estimates
+/// are imputed.
 pub fn evaluate_case_loss(
     case: &CalibrationCaseInput,
     policy: &ManagedRankingPolicy,
@@ -826,7 +837,7 @@ pub fn evaluate_case_loss(
     if case.operationally_unavailable {
         return Some(2);
     }
-    let passes_wide_gate = case.needs_skill_gate >= policy.gate_threshold;
+    let passes_wide_gate = case.needs_skill_gate? >= policy.gate_threshold;
     if !passes_wide_gate {
         return Some(if case.acceptable_skills.is_empty() {
             0
@@ -836,6 +847,7 @@ pub fn evaluate_case_loss(
     }
     // Stage 2 was skipped when recorded; cannot impute missing fits.
     let probability_sum = probability_sum?;
+    let none_probability = case.none_probability?;
     // Filter by local eligibility, sentinel (strictly beating __none__), and fit threshold.
     // Priors and weights only reorder surviving candidates; they never rescue a candidate.
     let mut surviving = Vec::new();
@@ -843,7 +855,7 @@ pub fn evaluate_case_loss(
         if !cand.eligible {
             continue;
         }
-        if cand.rerank_probability <= case.none_probability {
+        if cand.rerank_probability <= none_probability {
             continue;
         }
         if cand.fit < policy.fit_threshold {
@@ -1117,6 +1129,27 @@ pub fn run_calibration_from_bytes(bytes: &[u8]) -> Result<CalibrationReport, Lea
         .map_err(|_| LearningError::MalformedInput("invalid or duplicate-key JSON".into()))?;
     let artifact: CalibrationArtifact = serde_json::from_value(value)
         .map_err(|e| LearningError::MalformedInput(format!("schema decode failed: {e}")))?;
+    let validated = validate_calibration_inputs(&artifact)?;
+    calibrate_validated(&artifact, bytes, validated)
+}
+
+/// Validate artifact structure, cohort separation, and training provenance
+/// without tuning candidates or evaluating validation/holdout outcomes.
+pub fn validate_calibration_artifact(artifact: &CalibrationArtifact) -> Result<(), LearningError> {
+    validate_calibration_inputs(artifact).map(|_| ())
+}
+
+struct ValidatedCalibration<'a> {
+    validation_cases: Vec<&'a CalibrationCaseInput>,
+    holdout_cases: Vec<&'a CalibrationCaseInput>,
+    priors: PriorSnapshot,
+    prior_training_evidence: PriorTrainingEvidence,
+    can_fit_priors: bool,
+}
+
+fn validate_calibration_inputs(
+    artifact: &CalibrationArtifact,
+) -> Result<ValidatedCalibration<'_>, LearningError> {
     if !matches!(
         artifact.schema_version,
         1 | CALIBRATION_INPUT_SCHEMA_VERSION
@@ -1250,8 +1283,7 @@ pub fn run_calibration_from_bytes(bytes: &[u8]) -> Result<CalibrationReport, Lea
     }
 
     let (priors, prior_training_evidence) =
-        calibration_training_priors(&artifact, training_case_cutoff, min_eval_ts)?;
-    let prior_as_of_unix_ms = priors.as_of_unix_ms;
+        calibration_training_priors(artifact, training_case_cutoff, min_eval_ts)?;
     let can_fit_priors = supports_current_priors && !priors.is_empty();
     if !can_fit_priors
         && artifact
@@ -1265,6 +1297,29 @@ pub fn run_calibration_from_bytes(bytes: &[u8]) -> Result<CalibrationReport, Lea
         ));
     }
 
+    Ok(ValidatedCalibration {
+        validation_cases,
+        holdout_cases,
+        priors,
+        prior_training_evidence,
+        can_fit_priors,
+    })
+}
+
+fn calibrate_validated(
+    artifact: &CalibrationArtifact,
+    bytes: &[u8],
+    validated: ValidatedCalibration<'_>,
+) -> Result<CalibrationReport, LearningError> {
+    let ValidatedCalibration {
+        validation_cases,
+        holdout_cases,
+        priors,
+        prior_training_evidence,
+        can_fit_priors,
+    } = validated;
+    let baseline = ManagedRankingPolicy::BASELINE;
+    let prior_as_of_unix_ms = priors.as_of_unix_ms;
     let baseline_validation = evaluate_split(
         &validation_cases,
         &baseline,
