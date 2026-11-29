@@ -12,6 +12,9 @@
 
 ### Fixed
 
+- Ranking rechecks the active prior snapshot after final asynchronous roster
+  revalidation, then enforces the publication deadline again. A calibration
+  change during that final read cannot silently publish an older prior result.
 - Learned priors canonicalize bare and `blake3:`-prefixed BLAKE3 digests
   across training, snapshots, and live lookup. Equivalent spellings cannot hide
   duplicate judgments or cells; opaque legacy revision keys and policy isolation

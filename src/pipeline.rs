@@ -3813,19 +3813,6 @@ async fn rank_once(
         })?;
     }
 
-    // A calibration apply/rollback can replace the active prior file while
-    // Jev runs without changing the scalar weights. Do not publish a decision
-    // under superseded learning evidence or silently substitute the new file.
-    let current_priors =
-        load_active_priors_for_pipeline(&gate, args.ledger_dir.as_deref(), effective.w_prior());
-    if active_priors.as_ref().map(|prior| prior.to_serialized())
-        != current_priors.as_ref().map(|prior| prior.to_serialized())
-    {
-        return Err(failure(
-            ErrorKind::Superseded,
-            "The active prior snapshot changed before publication",
-        ));
-    }
     validate_advisory_publication(
         &roster_source,
         &dependencies,
@@ -3837,6 +3824,27 @@ async fn rank_once(
         clock,
     )
     .await?;
+    // A calibration apply/rollback can replace the active prior file while
+    // Jev runs or the final roster revalidation awaits, without changing the
+    // scalar weights. Check after that await so superseded learning evidence
+    // cannot pass publication or be silently replaced in the computed result.
+    let current_priors =
+        load_active_priors_for_pipeline(&gate, args.ledger_dir.as_deref(), effective.w_prior());
+    if active_priors.as_ref().map(|prior| prior.to_serialized())
+        != current_priors.as_ref().map(|prior| prior.to_serialized())
+    {
+        return Err(failure(
+            ErrorKind::Superseded,
+            "The active prior snapshot changed before publication",
+        ));
+    }
+    // The final evidence read and comparison share the invocation deadline.
+    admit_publication(clock.deadline(), clock.now(), clock.now()).map_err(|error| {
+        failure(
+            ErrorKind::Timeout,
+            format!("Runtime suppressed late result: {error}"),
+        )
+    })?;
     Ok(doc)
 }
 
