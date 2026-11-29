@@ -12,6 +12,10 @@
 
 ### Fixed
 
+- Learned priors canonicalize bare and `blake3:`-prefixed BLAKE3 digests
+  across training, snapshots, and live lookup. Equivalent spellings cannot hide
+  duplicate judgments or cells; opaque legacy revision keys and policy isolation
+  remain intact.
 - Calibration apply preserves immutable original revision and backup files on
   retry. Managed-policy fingerprints retain exact scalar values, and rollback
   still reads legacy receipts while detecting small conflicting edits. Apply and

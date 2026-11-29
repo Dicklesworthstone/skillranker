@@ -187,6 +187,15 @@ pub struct PriorSnapshot {
     by_phase: BTreeMap<(String, String, String, String), PriorCellCounts>,
 }
 
+/// Use one key for the two supported spellings of a real BLAKE3 revision.
+/// Opaque legacy hashes remain exact-match keys; never strip their prefixes.
+fn canonical_prior_content_hash(value: &str) -> &str {
+    match value.strip_prefix("blake3:") {
+        Some(digest) if crate::identity::ContentHash::parse(digest).is_ok() => digest,
+        _ => value,
+    }
+}
+
 impl PriorSnapshot {
     /// Build an `as_of`-bounded prior snapshot strictly from independent
     /// usefulness judgments recorded at or before `as_of_unix_ms`.
@@ -217,10 +226,11 @@ impl PriorSnapshot {
                         .into(),
                 ));
             }
+            let content_hash = canonical_prior_content_hash(&record.content_hash);
             let dedup_key = (
                 record.event_id.clone(),
                 record.skill_id.clone(),
-                record.content_hash.clone(),
+                content_hash.to_owned(),
             );
             if !seen_events.insert(dedup_key) {
                 return Err(LearningError::MalformedInput(
@@ -236,7 +246,7 @@ impl PriorSnapshot {
                 .pooled
                 .entry((
                     record.skill_id.clone(),
-                    record.content_hash.clone(),
+                    content_hash.to_owned(),
                     record.policy_version.clone(),
                 ))
                 .or_default()
@@ -248,7 +258,7 @@ impl PriorSnapshot {
                     .by_phase
                     .entry((
                         record.skill_id.clone(),
-                        record.content_hash.clone(),
+                        content_hash.to_owned(),
                         record.policy_version.clone(),
                         phase.clone(),
                     ))
@@ -311,7 +321,8 @@ impl PriorSnapshot {
             )));
         }
         let mut pooled = BTreeMap::new();
-        for cell in raw.pooled {
+        for mut cell in raw.pooled {
+            cell.content_hash = canonical_prior_content_hash(&cell.content_hash).to_owned();
             if cell.skill_id.trim().is_empty()
                 || cell.content_hash.trim().is_empty()
                 || cell.policy_version.trim().is_empty()
@@ -339,7 +350,8 @@ impl PriorSnapshot {
         }
         let mut by_phase = BTreeMap::new();
         let mut phase_totals: BTreeMap<_, PriorCellCounts> = BTreeMap::new();
-        for cell in raw.by_phase {
+        for mut cell in raw.by_phase {
+            cell.content_hash = canonical_prior_content_hash(&cell.content_hash).to_owned();
             if cell.skill_id.trim().is_empty()
                 || cell.content_hash.trim().is_empty()
                 || cell.policy_version.trim().is_empty()
@@ -415,6 +427,7 @@ impl PriorSnapshot {
         policy_version: &str,
         phase: Option<&str>,
     ) -> f64 {
+        let content_hash = canonical_prior_content_hash(content_hash);
         if let Some(phase_name) = phase
             && let Some(cell) = self.by_phase.get(&(
                 skill_id.to_owned(),
