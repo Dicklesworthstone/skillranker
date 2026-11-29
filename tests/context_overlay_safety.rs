@@ -596,15 +596,25 @@ fn a_task_notification_inside_a_running_turn_is_not_a_user_turn() {
     assert!(
         apply_claude_prompt_overlay(&request_prompt(&lines, "new-prompt", NOTIFICATION)).is_ok()
     );
-    // A redelivery of the turn's own prompt is still that turn.
-    assert!(
-        apply_claude_prompt_overlay(&request_prompt(
-            &lines,
-            "turn-prompt",
-            "fix the failing test"
-        ))
-        .is_ok()
+    // A redelivery of the turn's own prompt is still that turn, even though
+    // its native UUID differs from the hook's prompt ID.
+    let redelivery = apply_claude_prompt_overlay(&request_prompt(
+        &lines,
+        "turn-prompt",
+        "fix the failing test",
+    ))
+    .unwrap();
+    assert!(redelivery.deduplicated_by_event_id);
+    assert_eq!(
+        redelivery
+            .current_request
+            .event_id
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        "turn-prompt"
     );
+    assert_prompt_once_after_render(&redelivery);
     // A notification that started a turn of its own, while the agent was
     // idle, is that turn's request: no other record proves an earlier turn.
     let mut notification_turn = user_prompt;
@@ -639,19 +649,197 @@ fn a_notification_turn_already_in_the_transcript_is_that_turn() {
         apply_claude_prompt_overlay(&request_prompt(&lines, "notification-turn", NOTIFICATION))
             .expect("a notification that starts its own turn is that turn's request");
     assert_eq!(overlay.current_request.text.as_str(), NOTIFICATION);
-    // The prompt is one event on the one chain, not a second leaf beside the
-    // record that already holds it.
+    // The hook ID is the stable local turn identity both before and after
+    // transcript flush. Its native UUID must not leave a second copy of the
+    // same prompt in the history supplied to Jev.
     let ids: Vec<_> = overlay
         .events
         .iter()
         .filter_map(|e| e.event_id.as_ref().map(|id| id.as_str().to_owned()))
         .collect();
     assert_eq!(
-        ids.iter().filter(|id| id.as_str() == "note").count(),
+        ids.iter()
+            .filter(|id| id.as_str() == "notification-turn")
+            .count(),
         1,
         "{ids:?}"
     );
     assert!(ids.contains(&"root".to_owned()), "{ids:?}");
+    assert!(overlay.deduplicated_by_event_id);
+    assert_prompt_once_after_render(&overlay);
+}
+
+fn assert_prompt_once_after_render(overlay: &skillranker::context::overlay::ClaudeOverlayResult) {
+    use skillranker::context::{
+        NormalizedContext, PrivateText, RenderContextOptions, render_context,
+    };
+    let context = NormalizedContext {
+        schema_version: 1,
+        harness: skillranker::identity::HarnessId::new("claude_code").unwrap(),
+        producer_id: None,
+        workspace_root: PrivateText::new("/fixture"),
+        session_id: overlay.session_id.clone(),
+        agent_id: None,
+        branch_id: overlay.branch_id.clone(),
+        context_epoch: None,
+        current_request: overlay.current_request.clone(),
+        events: overlay.events.clone(),
+        explicit_skill_references: Vec::new(),
+        supplied_loads: Vec::new(),
+    };
+    assert_eq!(
+        context
+            .events
+            .iter()
+            .filter(|event| event.text == context.current_request.text)
+            .count(),
+        1
+    );
+    let rendered = render_context(&context, &RenderContextOptions::default()).unwrap();
+    assert_eq!(
+        rendered.latest_user_request,
+        context.current_request.text.as_str()
+    );
+    assert!(
+        !rendered
+            .recent_messages
+            .iter()
+            .any(|message| message.text.as_deref() == Some(context.current_request.text.as_str()))
+    );
+}
+
+#[test]
+fn native_prompt_id_overlays_authoritative_text_without_rewriting_transcript() {
+    let mut recorded = event("native-prompt-uuid", Some("root"));
+    recorded["promptId"] = json!("hook-turn");
+    recorded["message"]["content"] = json!("stale transcript prompt");
+    let req = request(&[event("root", None), recorded], "hook-turn");
+    let path = req.transcript_path.as_ref().unwrap();
+    let before = fs::read(path).unwrap();
+    let overlay = apply_claude_prompt_overlay(&req).unwrap();
+    assert!(overlay.deduplicated_by_event_id);
+    assert_eq!(overlay.events.len(), 2);
+    assert_eq!(
+        overlay
+            .events
+            .last()
+            .unwrap()
+            .event_id
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        "hook-turn"
+    );
+    assert_prompt_once_after_render(&overlay);
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn equal_prompt_text_with_a_new_native_prompt_id_remains_a_new_turn() {
+    let mut recorded = event("native-prompt-uuid", None);
+    recorded["promptId"] = json!("earlier-turn");
+    recorded["message"]["content"] = json!("current request");
+    let req = request(&[recorded], "new-turn");
+    let overlay = apply_claude_prompt_overlay(&req).unwrap();
+    assert!(!overlay.deduplicated_by_event_id);
+    assert_eq!(overlay.events.len(), 2);
+    assert_eq!(
+        overlay
+            .events
+            .iter()
+            .filter(|event| event.text.as_str() == "current request")
+            .count(),
+        2
+    );
+    assert_eq!(
+        overlay
+            .events
+            .last()
+            .unwrap()
+            .parent_id
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        "native-prompt-uuid"
+    );
+}
+
+#[test]
+fn repeated_native_prompt_links_and_identity_collisions_are_rejected() {
+    let mut first = event("first", Some("root"));
+    first["promptId"] = json!("hook-turn");
+    let mut second = event("second", Some("first"));
+    second["promptId"] = json!("hook-turn");
+    assert!(matches!(
+        apply_claude_prompt_overlay(&request(&[event("root", None), first, second], "hook-turn")),
+        Err(OverlayError::MalformedTranscript(_))
+    ));
+
+    let mut linked = event("native-prompt-uuid", Some("hook-turn"));
+    linked["promptId"] = json!("hook-turn");
+    assert!(matches!(
+        apply_claude_prompt_overlay(&request(&[event("hook-turn", None), linked], "hook-turn")),
+        Err(OverlayError::MalformedTranscript(_))
+    ));
+
+    let mut conflicting = event("hook-turn", None);
+    conflicting["promptId"] = json!("different-turn");
+    assert!(matches!(
+        apply_claude_prompt_overlay(&request(&[conflicting], "hook-turn")),
+        Err(OverlayError::MalformedTranscript(_))
+    ));
+}
+
+#[test]
+fn present_native_prompt_identity_must_be_a_valid_event_id() {
+    for invalid in [
+        json!(null),
+        json!(["hook-turn"]),
+        json!({"id": "hook-turn"}),
+        json!(42),
+        json!(""),
+        json!("invalid prompt id"),
+        json!("p".repeat(skillranker::identity::MAX_ID_BYTES + 1)),
+    ] {
+        let mut recorded = event("native-prompt-uuid", None);
+        recorded["promptId"] = invalid;
+        assert!(matches!(
+            apply_claude_prompt_overlay(&request(&[recorded], "hook-turn")),
+            Err(OverlayError::MalformedTranscript(_))
+        ));
+    }
+}
+
+#[test]
+fn shared_turn_metadata_on_tools_and_injected_content_does_not_bind_a_prompt() {
+    let mut result = tool_result("result", "call");
+    result["promptId"] = json!("hook-turn");
+    let mut injected = event("injected", Some("result"));
+    injected["promptId"] = json!("hook-turn");
+    injected["isMeta"] = json!(true);
+    let req = request(
+        &[
+            event("root", None),
+            tool_call("call", "root"),
+            result,
+            injected,
+        ],
+        "hook-turn",
+    );
+    let overlay = apply_claude_prompt_overlay(&req).unwrap();
+    assert!(!overlay.deduplicated_by_event_id);
+    assert_eq!(
+        overlay
+            .events
+            .last()
+            .unwrap()
+            .event_id
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        "hook-turn"
+    );
+    assert_prompt_once_after_render(&overlay);
 }
 
 #[test]

@@ -12,6 +12,10 @@
 
 ### Fixed
 
+- Claude hook redelivery recognizes a recorded prompt through native `promptId`
+  even when its transcript UUID differs. The bounded in-memory context retains one
+  stable prompt identity without rewriting the transcript; ambiguous associations,
+  malformed IDs, and tool/injected metadata cannot impersonate the prompt.
 - Coverage-gap reports keep missing need, fit, and context evidence unknown,
   separate prospective proposals from historical outcomes, and exclude conflicting
   negative judgments. Ledger queries use a bounded retained-history snapshot and

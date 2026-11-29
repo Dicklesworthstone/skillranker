@@ -260,6 +260,10 @@ pub fn apply_claude_prompt_overlay_before(
     let mut event_ids = BTreeSet::new();
     let mut sidechain_ids: BTreeSet<EventId> = BTreeSet::new();
     let mut responses: BTreeMap<EventId, String> = BTreeMap::new();
+    // Native Claude records name the hook turn with promptId and the DAG node
+    // with uuid. Only a message that actually represents this hook prompt can
+    // bind the two: tool results and injected skill bodies may share promptId.
+    let mut prompt_records: BTreeSet<EventId> = BTreeSet::new();
     let mut turn_under_way = false;
     let mut native_lineage = false;
     let check_session = |value: &Value| -> Result<(), OverlayError> {
@@ -386,6 +390,41 @@ pub fn apply_claude_prompt_overlay_before(
         {
             return Err(malformed("duplicate transcript event identity"));
         }
+        let recorded_prompt = if value.get("type").and_then(Value::as_str) == Some("user") {
+            value
+                .get("promptId")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .and_then(|value| EventId::new(value).ok())
+                        .ok_or_else(|| malformed("invalid transcript prompt identity"))
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        if let Some(prompt_id) = &prompt_event_id
+            && let Some(recorded_prompt) = &recorded_prompt
+        {
+            if event.event_id.as_ref() == Some(prompt_id) && recorded_prompt != prompt_id {
+                return Err(malformed("conflicting transcript prompt identity"));
+            }
+            let notification = event.role == Role::System
+                && value.pointer("/origin/kind").and_then(Value::as_str)
+                    == Some("task-notification")
+                && is_task_notification(value.pointer("/message/content"))
+                && prompt_text.starts_with(TASK_NOTIFICATION);
+            if recorded_prompt == prompt_id
+                && event.kind == EventKind::Message
+                && (event.role == Role::User || notification)
+            {
+                let id = event
+                    .event_id
+                    .clone()
+                    .ok_or_else(|| malformed("recorded prompt lacks event identity"))?;
+                prompt_records.insert(id);
+            }
+        }
         // Claude writes each content block of one API response as its own
         // record; they share `message.id`.
         if let Some(id) = &event.event_id
@@ -397,8 +436,7 @@ pub fn apply_claude_prompt_overlay_before(
         // A record of this prompt's turn that is not itself a notification
         // proves the turn already began under this prompt id.
         if let Some(prompt_id) = &prompt_event_id
-            && value.get("type").and_then(Value::as_str) == Some("user")
-            && value.get("promptId").and_then(Value::as_str) == Some(prompt_id.as_str())
+            && recorded_prompt.as_ref() == Some(prompt_id)
             && !is_task_notification(value.pointer("/message/content"))
         {
             turn_under_way = true;
@@ -443,8 +481,30 @@ pub fn apply_claude_prompt_overlay_before(
 
     let mut matched_index = None;
     if let Some(target_pid) = &prompt_event_id {
+        let linked: Vec<usize> = work_events
+            .iter()
+            .enumerate()
+            .filter_map(|(index, event)| {
+                event
+                    .event_id
+                    .as_ref()
+                    .filter(|id| prompt_records.contains(id))
+                    .map(|_| index)
+            })
+            .collect();
+        if linked.len() > 1 {
+            return Err(malformed(
+                "multiple transcript messages name the hook prompt",
+            ));
+        }
+        matched_index = linked.first().copied();
         for (idx, ev) in work_events.iter().enumerate() {
             if ev.event_id.as_ref() == Some(target_pid) {
+                if matched_index.is_some_and(|linked| linked != idx) {
+                    return Err(malformed(
+                        "hook prompt identity collides with a transcript event",
+                    ));
+                }
                 matched_index = Some(idx);
                 break;
             }
@@ -453,8 +513,28 @@ pub fn apply_claude_prompt_overlay_before(
 
     if let Some(idx) = matched_index {
         // Event identity cannot turn an assistant/tool record into a user turn.
-        if work_events[idx].role != Role::User || work_events[idx].kind != EventKind::Message {
+        let linked = work_events[idx]
+            .event_id
+            .as_ref()
+            .is_some_and(|id| prompt_records.contains(id));
+        if work_events[idx].kind != EventKind::Message
+            || (work_events[idx].role != Role::User && !linked)
+        {
             return Err(malformed("prompt identity refers to a non-user message"));
+        }
+        // Preserve the hook's stable turn identity before and after transcript
+        // flush. Rebase only the bounded in-memory view, never the source file,
+        // and keep parent edges consistent when uuid differs from promptId.
+        if let (Some(record_id), Some(prompt_id)) =
+            (work_events[idx].event_id.clone(), prompt_event_id.as_ref())
+            && &record_id != prompt_id
+        {
+            work_events[idx].event_id = Some(prompt_id.clone());
+            for event in &mut work_events {
+                if event.parent_id.as_ref() == Some(&record_id) {
+                    event.parent_id = Some(prompt_id.clone());
+                }
+            }
         }
         // Prompt is already recorded in the transcript; overlay the authoritative prompt text
         work_events[idx].text = hook.prompt.clone();
