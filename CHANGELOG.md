@@ -24,6 +24,13 @@
 
 ### Fixed
 
+- Calibration schema 2 binds every prior judgment to a declared training case,
+  family, captured skill revision, policy, label, and optional phase. Evaluation
+  cases, future labels, unused bindings, and duplicate source contributions are
+  rejected before fitting. Training judgments recorded after their source case
+  are included only before the first validation or holdout observation. Reports
+  disclose the evidence actually used. Legacy schema-1 artifacts retain threshold
+  tuning with detached judgments ignored and nonzero prior weights refused.
 - Ranking rechecks the active prior snapshot after final asynchronous roster
   revalidation, then enforces the publication deadline again. A calibration
   change during that final read cannot silently publish an older prior result.

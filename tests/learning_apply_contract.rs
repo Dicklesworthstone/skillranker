@@ -50,14 +50,30 @@ fn report() -> CalibrationReport {
             })
         })
         .collect();
+    let bindings: Vec<_> = (0..25)
+        .map(|index| {
+            let case_id = format!("prior-source-{index}");
+            let family_id = format!("prior-family-{index}");
+            let mut source = cases[0].clone();
+            source["case_id"] = json!(case_id);
+            source["family_id"] = json!(family_id);
+            source["timestamp_unix_ms"] = json!(5);
+            cases.push(source);
+            json!({
+                "event_id":format!("judgment-{index}"), "case_id":case_id,
+                "family_id":family_id
+            })
+        })
+        .collect();
     let selected = ManagedRankingPolicy {
         gate_threshold: 0.35,
         w_prior: 0.5,
         ..ManagedRankingPolicy::BASELINE
     };
     let value = json!({
-        "schema_version":1, "policy_version":CURRENT_PRIOR_POLICY_VERSION,
+        "schema_version":2, "policy_version":CURRENT_PRIOR_POLICY_VERSION,
         "min_split_cases":3, "training_judgments":judgments,
+        "training_case_bindings":bindings,
         "candidate_policies":[selected], "cases":cases
     });
     let report = run_calibration_from_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();

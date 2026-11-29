@@ -1232,9 +1232,9 @@ and phase mass for every recorded candidate. Probability validation includes the
 entire recorded distribution, even candidates excluded from advice, and accepts
 the provider's documented rounding tolerance before normalization. Duplicate skill
 definitions, ambiguous prior cells, and invalid estimates are rejected before any
-policy can be applied. Schema-v1 calibration compares policies with the baseline
-shortlist setting of eight; changing that setting requires new compatible provider
-evidence and is rejected by this schema.
+policy can be applied. Both supported calibration input schemas compare policies
+with the baseline shortlist setting of eight; changing that setting requires new
+compatible provider evidence.
 
 Experimental priors use centered, shrunk Beta(1, 4) estimates from judged
 usefulness. They are disabled by default and can only reorder eligible candidates.
@@ -1243,6 +1243,36 @@ phase-specific cells do not affect production ranking. Calibration requires that
 policy identity when testing a nonzero prior weight. Historical artifacts with
 other policy identities can still tune thresholds with priors disabled.
 A fixed observation count alone never enables learning.
+
+Calibration input schema 2 binds every training judgment to a declared source
+case with `training_case_bindings`:
+
+```json
+{
+  "training_case_bindings": [
+    {
+      "event_id": "judgment-event-1",
+      "case_id": "training-case-1",
+      "family_id": "training-family-1"
+    }
+  ]
+}
+```
+
+The source must belong to the training split and capture the judged skill's
+content revision. Its family, usefulness label, policy namespace, and any supplied
+phase must agree with the judgment. A judgment may be recorded after its source
+case, but every training case and used judgment must strictly predate validation
+and holdout. Each source case and skill revision contributes at most once, even
+under another event ID or an equivalent hash spelling. Reports expose the supplied
+and used judgment counts, bound cases, and bound families. These checks validate
+the supplied bindings; they do not authenticate an assessor's independence or
+establish full-roster review.
+
+Historical schema-1 artifacts remain usable for threshold calibration. Their
+detached judgments are validated but ignored for prior fitting and persistence,
+with `legacy_unbound_ignored` disclosed in `prior_training_evidence`. Nonzero
+prior weights require schema 2 with valid bound training evidence.
 
 Policy rollback follows the same preview/apply workflow:
 

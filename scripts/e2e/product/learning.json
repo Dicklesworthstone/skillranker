@@ -6,6 +6,7 @@
     "learning_contract",
     "learning_evidence_contract",
     "learning_apply_contract",
+    "learning_training_provenance",
     "p8_gate"
   ],
   "cases": [

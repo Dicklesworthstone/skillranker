@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use skillranker::learning::{
     CURRENT_PRIOR_POLICY_VERSION, CalibrationArtifact, CalibrationCandidateInput,
     CalibrationCaseInput, CalibrationSplit, FinalizedMonitorUnit, MonitorBatchInput,
-    MonitorRestartStep, PriorJudgmentRecord,
+    MonitorRestartStep, PriorJudgmentRecord, PriorTrainingCaseBinding,
 };
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
@@ -175,12 +175,36 @@ fn build_eval_artifact() -> CalibrationArtifact {
         ));
     }
 
+    let mut training_case_bindings = Vec::new();
+    for (index, judgment) in training_judgments.iter().enumerate() {
+        let case_id = format!("prior-source-{index}");
+        let family_id = format!("prior-family-{index}");
+        let acceptable: &[&str] = if judgment.useful { &["sk-target"] } else { &[] };
+        cases.push(make_case(
+            &case_id,
+            &family_id,
+            CalibrationSplit::Training,
+            judgment.judged_at_unix_ms - 1,
+            0.75,
+            0.55,
+            0.55,
+            acceptable,
+            false,
+        ));
+        training_case_bindings.push(PriorTrainingCaseBinding {
+            event_id: judgment.event_id.clone(),
+            case_id,
+            family_id,
+        });
+    }
+
     CalibrationArtifact {
-        schema_version: 1,
+        schema_version: 2,
         policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
         min_split_cases: 3,
         unfinished_cases: 0,
         training_judgments,
+        training_case_bindings,
         cases,
         candidate_policies: Vec::new(),
     }

@@ -29,6 +29,7 @@ fn strict_json(text: &str) -> Result<Value, LearningError> {
 }
 
 pub const CALIBRATION_SCHEMA: &str = "sr.calibration.v1";
+pub const CALIBRATION_INPUT_SCHEMA_VERSION: u32 = 2;
 pub const MONITOR_SCHEMA: &str = "sr.monitor.v1";
 pub const POLICY_REVISION_SCHEMA_VERSION: u32 = 1;
 
@@ -37,6 +38,10 @@ pub const CURRENT_PRIOR_POLICY_VERSION: &str = "v1";
 
 /// Bound work independently of the serialized artifact's byte limit.
 pub const MAX_CALIBRATION_POLICIES: usize = 128;
+
+/// At most one judgment per source case and captured candidate revision.
+pub const MAX_CALIBRATION_TRAINING_JUDGMENTS: usize =
+    EVALUATION_CASE_RECORDS.max() * ManagedRankingPolicy::BASELINE.shortlist_m as usize;
 
 /// Minimum judged evaluations required before a phase-specific prior cell can be
 /// used instead of backing off to the pooled skill-revision estimate.
@@ -635,6 +640,17 @@ pub struct CalibrationCaseInput {
     pub candidates: Vec<CalibrationCandidateInput>,
 }
 
+/// Supplied source identity for a judgment event. Schema v2 checks this join
+/// against the declared training split and captured candidate revisions; the
+/// join does not authenticate the assessor's claimed independence.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PriorTrainingCaseBinding {
+    pub event_id: String,
+    pub case_id: String,
+    pub family_id: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CalibrationArtifact {
@@ -646,6 +662,8 @@ pub struct CalibrationArtifact {
     pub unfinished_cases: usize,
     #[serde(default)]
     pub training_judgments: Vec<PriorJudgmentRecord>,
+    #[serde(default)]
+    pub training_case_bindings: Vec<PriorTrainingCaseBinding>,
     #[serde(default)]
     pub candidate_policies: Vec<ManagedRankingPolicy>,
     pub cases: Vec<CalibrationCaseInput>,
@@ -668,6 +686,26 @@ pub struct SplitLossSummary {
     pub estimable: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum PriorTrainingEvidenceStatus {
+    /// Compatibility default when reading a report emitted before schema v2.
+    #[default]
+    NotRecorded,
+    NoJudgments,
+    LegacyUnboundIgnored,
+    SuppliedTrainingBindings,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
+pub struct PriorTrainingEvidence {
+    pub status: PriorTrainingEvidenceStatus,
+    pub judgments_supplied: usize,
+    pub judgments_used: usize,
+    pub bound_cases: usize,
+    pub bound_families: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CalibrationReport {
     pub schema: String,
@@ -677,6 +715,8 @@ pub struct CalibrationReport {
     pub revision_id: String,
     pub evaluation_digest: String,
     pub prior_as_of_unix_ms: u64,
+    #[serde(default)]
+    pub prior_training_evidence: PriorTrainingEvidence,
     pub baseline_policy: ManagedRankingPolicy,
     pub selected_policy: ManagedRankingPolicy,
     pub baseline_validation: SplitLossSummary,
@@ -690,7 +730,7 @@ pub struct CalibrationReport {
 }
 
 impl CalibrationCaseInput {
-    /// Schema v1 records the complete rerank set from the frozen baseline
+    /// Schemas v1 and v2 record the complete rerank set from the frozen baseline
     /// shortlist policy (M=8, clamped to the admitted candidates). It cannot
     /// establish the answers to a different Choice candidate set.
     fn validate_evidence(&self) -> Result<Option<f64>, LearningError> {
@@ -904,6 +944,166 @@ pub fn evaluate_split(
     }
 }
 
+fn calibration_training_priors(
+    artifact: &CalibrationArtifact,
+    training_case_cutoff: u64,
+    first_evaluation_timestamp: u64,
+) -> Result<(PriorSnapshot, PriorTrainingEvidence), LearningError> {
+    let mut evidence = PriorTrainingEvidence {
+        status: PriorTrainingEvidenceStatus::NoJudgments,
+        judgments_supplied: artifact.training_judgments.len(),
+        ..PriorTrainingEvidence::default()
+    };
+    if artifact.schema_version == 1 {
+        if !artifact.training_case_bindings.is_empty() {
+            return Err(LearningError::MalformedInput(
+                "training_case_bindings requires calibration schema_version 2".into(),
+            ));
+        }
+        // Old artifacts cannot establish training membership. Keep their
+        // threshold evidence usable, but never fit or persist detached labels.
+        // Structural/provenance errors must still fail instead of disappearing.
+        PriorSnapshot::from_judgments(&artifact.training_judgments, training_case_cutoff)?;
+        if !artifact.training_judgments.is_empty() {
+            evidence.status = PriorTrainingEvidenceStatus::LegacyUnboundIgnored;
+        }
+        return Ok((
+            PriorSnapshot::from_judgments(&[], training_case_cutoff)?,
+            evidence,
+        ));
+    }
+
+    let cases: BTreeMap<_, _> = artifact
+        .cases
+        .iter()
+        .map(|case| (case.case_id.as_str(), case))
+        .collect();
+    let mut bindings = BTreeMap::new();
+    for binding in &artifact.training_case_bindings {
+        if binding.event_id.trim().is_empty()
+            || binding.case_id.trim().is_empty()
+            || binding.family_id.trim().is_empty()
+        {
+            return Err(LearningError::MalformedInput(
+                "training case binding requires non-empty event_id, case_id, and family_id".into(),
+            ));
+        }
+        let source = cases
+            .get(binding.case_id.as_str())
+            .copied()
+            .ok_or_else(|| {
+                LearningError::SplitContamination(format!(
+                    "prior event {} references unknown source case {}",
+                    binding.event_id, binding.case_id
+                ))
+            })?;
+        if source.split != CalibrationSplit::Training {
+            return Err(LearningError::SplitContamination(format!(
+                "prior event {} references {:?} source case {}; only training cases may fit priors",
+                binding.event_id, source.split, source.case_id
+            )));
+        }
+        if binding.family_id != source.family_id {
+            return Err(LearningError::SplitContamination(format!(
+                "prior event {} source family does not match case {}",
+                binding.event_id, source.case_id
+            )));
+        }
+        if bindings.insert(binding.event_id.as_str(), source).is_some() {
+            return Err(LearningError::MalformedInput(format!(
+                "duplicate training case binding for event {}",
+                binding.event_id
+            )));
+        }
+    }
+
+    let mut used_events = BTreeSet::new();
+    let mut source_revisions = BTreeSet::new();
+    let mut bound_cases = BTreeSet::new();
+    let mut bound_families = BTreeSet::new();
+    let mut prior_as_of_unix_ms = training_case_cutoff;
+    for judgment in &artifact.training_judgments {
+        let source = bindings
+            .get(judgment.event_id.as_str())
+            .copied()
+            .ok_or_else(|| {
+                LearningError::MalformedInput(format!(
+                    "prior event {} has no training case binding",
+                    judgment.event_id
+                ))
+            })?;
+        if judgment.policy_version != artifact.policy_version {
+            return Err(LearningError::MalformedInput(format!(
+                "prior event {} policy_version does not match the calibration artifact",
+                judgment.event_id
+            )));
+        }
+        let revision = canonical_prior_content_hash(&judgment.content_hash);
+        if !source.candidates.iter().any(|candidate| {
+            candidate.skill_id == judgment.skill_id
+                && canonical_prior_content_hash(&candidate.content_hash) == revision
+        }) {
+            return Err(LearningError::MalformedInput(format!(
+                "prior event {} skill revision is not captured in source case {}",
+                judgment.event_id, source.case_id
+            )));
+        }
+        if judgment.useful != source.acceptable_skills.contains(&judgment.skill_id) {
+            return Err(LearningError::MalformedInput(format!(
+                "prior event {} usefulness disagrees with source case {} acceptable_skills",
+                judgment.event_id, source.case_id
+            )));
+        }
+        if let Some(phase) = &judgment.phase
+            && (phase.trim().is_empty() || source.phase.as_ref() != Some(phase))
+        {
+            return Err(LearningError::MalformedInput(format!(
+                "prior event {} phase does not match source case {}",
+                judgment.event_id, source.case_id
+            )));
+        }
+        if judgment.judged_at_unix_ms < source.timestamp_unix_ms {
+            return Err(LearningError::SplitContamination(format!(
+                "prior event {} judgment predates source case {}",
+                judgment.event_id, source.case_id
+            )));
+        }
+        if judgment.judged_at_unix_ms >= first_evaluation_timestamp {
+            return Err(LearningError::SplitContamination(format!(
+                "prior event {} judgment must strictly predate validation/holdout ({first_evaluation_timestamp})",
+                judgment.event_id
+            )));
+        }
+        if !source_revisions.insert((
+            source.case_id.as_str(),
+            judgment.skill_id.as_str(),
+            revision,
+        )) {
+            return Err(LearningError::MalformedInput(format!(
+                "duplicate prior judgment for source case {} skill revision {}; resolve label revisions and assessor conflicts before calibration",
+                source.case_id, judgment.skill_id
+            )));
+        }
+        used_events.insert(judgment.event_id.as_str());
+        bound_cases.insert(source.case_id.as_str());
+        bound_families.insert(source.family_id.as_str());
+        prior_as_of_unix_ms = prior_as_of_unix_ms.max(judgment.judged_at_unix_ms);
+    }
+    if let Some(event_id) = bindings.keys().find(|event| !used_events.contains(*event)) {
+        return Err(LearningError::MalformedInput(format!(
+            "unused training case binding for event {event_id}"
+        )));
+    }
+    let priors = PriorSnapshot::from_judgments(&artifact.training_judgments, prior_as_of_unix_ms)?;
+    if !artifact.training_judgments.is_empty() {
+        evidence.status = PriorTrainingEvidenceStatus::SuppliedTrainingBindings;
+    }
+    evidence.judgments_used = artifact.training_judgments.len();
+    evidence.bound_cases = bound_cases.len();
+    evidence.bound_families = bound_families.len();
+    Ok((priors, evidence))
+}
+
 pub fn run_calibration_from_bytes(bytes: &[u8]) -> Result<CalibrationReport, LearningError> {
     if bytes.len() > EVALUATION_DATASET_BYTES.max() {
         return Err(LearningError::OversizedInput {
@@ -917,7 +1117,10 @@ pub fn run_calibration_from_bytes(bytes: &[u8]) -> Result<CalibrationReport, Lea
         .map_err(|_| LearningError::MalformedInput("invalid or duplicate-key JSON".into()))?;
     let artifact: CalibrationArtifact = serde_json::from_value(value)
         .map_err(|e| LearningError::MalformedInput(format!("schema decode failed: {e}")))?;
-    if artifact.schema_version != 1 {
+    if !matches!(
+        artifact.schema_version,
+        1 | CALIBRATION_INPUT_SCHEMA_VERSION
+    ) {
         return Err(LearningError::MalformedInput(format!(
             "unsupported calibration schema_version {}",
             artifact.schema_version
@@ -938,9 +1141,11 @@ pub fn run_calibration_from_bytes(bytes: &[u8]) -> Result<CalibrationReport, Lea
         || artifact.min_split_cases == 0
         || artifact.min_split_cases > EVALUATION_CASE_RECORDS.max()
         || artifact.candidate_policies.len() > MAX_CALIBRATION_POLICIES
+        || artifact.training_judgments.len() > MAX_CALIBRATION_TRAINING_JUDGMENTS
+        || artifact.training_case_bindings.len() > MAX_CALIBRATION_TRAINING_JUDGMENTS
     {
         return Err(LearningError::MalformedInput(
-            "calibration case, cohort minimum, or policy count is outside its resource bounds"
+            "calibration case, cohort minimum, policy, or training evidence count is outside its resource bounds"
                 .into(),
         ));
     }
@@ -952,7 +1157,7 @@ pub fn run_calibration_from_bytes(bytes: &[u8]) -> Result<CalibrationReport, Lea
         validate_prior_compatibility(policy, &artifact.policy_version)?;
         if policy.shortlist_m != ManagedRankingPolicy::BASELINE.shortlist_m {
             return Err(LearningError::InsufficientCohort(
-                "changing shortlist_m requires new provider responses; schema v1 records only the baseline shortlist policy"
+                "changing shortlist_m requires new provider responses; calibration records only the baseline shortlist policy"
                     .into(),
             ));
         }
@@ -1025,9 +1230,9 @@ pub fn run_calibration_from_bytes(bytes: &[u8]) -> Result<CalibrationReport, Lea
         }
     }
 
-    // Temporal leakage check: prior snapshot cutoff is the maximum training case timestamp,
-    // which must predate every validation and holdout case.
-    let prior_as_of_unix_ms = training_cases
+    // Training observations and their later independent judgments must all
+    // predate validation/holdout; the snapshot freezes both before scoring.
+    let training_case_cutoff = training_cases
         .iter()
         .map(|c| c.timestamp_unix_ms)
         .max()
@@ -1038,13 +1243,27 @@ pub fn run_calibration_from_bytes(bytes: &[u8]) -> Result<CalibrationReport, Lea
         .map(|c| c.timestamp_unix_ms)
         .min()
         .unwrap_or(0);
-    if prior_as_of_unix_ms >= min_eval_ts {
+    if training_case_cutoff >= min_eval_ts {
         return Err(LearningError::SplitContamination(format!(
-            "training timestamp cutoff ({prior_as_of_unix_ms}) must strictly predate validation/holdout ({min_eval_ts})"
+            "training timestamp cutoff ({training_case_cutoff}) must strictly predate validation/holdout ({min_eval_ts})"
         )));
     }
 
-    let priors = PriorSnapshot::from_judgments(&artifact.training_judgments, prior_as_of_unix_ms)?;
+    let (priors, prior_training_evidence) =
+        calibration_training_priors(&artifact, training_case_cutoff, min_eval_ts)?;
+    let prior_as_of_unix_ms = priors.as_of_unix_ms;
+    let can_fit_priors = supports_current_priors && !priors.is_empty();
+    if !can_fit_priors
+        && artifact
+            .candidate_policies
+            .iter()
+            .any(|policy| policy.w_prior > 0.0)
+    {
+        return Err(LearningError::InsufficientCohort(
+            "nonzero w_prior requires calibration schema_version 2 with training_case_bindings and independent training judgments; use w_prior=0 for threshold-only calibration"
+                .into(),
+        ));
+    }
 
     let baseline_validation = evaluate_split(
         &validation_cases,
@@ -1069,7 +1288,7 @@ pub fn run_calibration_from_bytes(bytes: &[u8]) -> Result<CalibrationReport, Lea
         for gate in [0.25, 0.30, 0.35, 0.45] {
             for fit in [0.25, 0.30, 0.40, 0.50] {
                 for w_prior in [0.0, 0.25, 0.50] {
-                    if w_prior > 0.0 && !supports_current_priors {
+                    if w_prior > 0.0 && !can_fit_priors {
                         continue;
                     }
                     let p = ManagedRankingPolicy {
@@ -1156,6 +1375,7 @@ pub fn run_calibration_from_bytes(bytes: &[u8]) -> Result<CalibrationReport, Lea
         revision_id,
         evaluation_digest,
         prior_as_of_unix_ms,
+        prior_training_evidence,
         baseline_policy: baseline,
         selected_policy,
         baseline_validation,
