@@ -12,6 +12,11 @@
 
 ### Fixed
 
+- Coverage-gap reports keep missing need, fit, and context evidence unknown,
+  separate prospective proposals from historical outcomes, and exclude conflicting
+  negative judgments. Ledger queries use a bounded retained-history snapshot and
+  report storage failures and truncation; supplied inputs and output have explicit
+  resource limits. Oversized evaluation inputs return the documented input exit code.
 - Live ranking applies configured phase weights to the full validated phase mass
   of each skill's distinct declared phases. One pinned prior snapshot supplies
   both live scoring and saved replay inputs; a prior change during inference

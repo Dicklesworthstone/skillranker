@@ -21,7 +21,7 @@ const CALIBRATE_HELP: &str = "sr calibrate --evaluation FILE [--apply] [--dir DI
 
 const STATS_HELP: &str = "sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n\nReport observation and operational metrics across honest cohorts (evaluations, suggestions, abstentions, latency, loads, judgments, tokens, and cost).\n";
 
-const GAPS_HELP: &str = "sr gaps [--dir DIR] [--input FILE] [--json | --table]\n\nReport suspected coverage or retrieval gaps across complete-context turns (lexical overflow misses, high-need turns with no fitting candidate, and judged negative feedback).\n";
+const GAPS_HELP: &str = "sr gaps [--dir DIR] [--input FILE] [--json | --table]\n\nReport suspected coverage or retrieval gaps from retained evidence. High-need/low-fit signals require measured estimates and complete context; unknown context and prospective proposals are reported separately.\n";
 
 const TUI_HELP: &str = "sr tui [--dir DIR] [--keys KEYS] [--rows N] [--json]\n\nOpen the nine-row inline FrankenTUI viewer to inspect relative rank scores, fit, freshness, and evidence without executing any skill loader.\n";
 
@@ -1631,34 +1631,43 @@ fn execute(
 }
 
 fn gaps_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<String, Failure> {
-    use crate::experiments::{GapObservationInput, analyze_coverage_gaps};
+    use crate::experiments::{
+        GapObservationInput, analyze_coverage_gaps, validate_gap_observations,
+    };
     timely(clock)?;
-    let events: Vec<GapObservationInput> = if let Some(input_str) =
+    let (events, source, proposals): (Vec<GapObservationInput>, Value, Value) = if let Some(
+        input_str,
+    ) =
         matches.get_one::<String>("input")
     {
         let bytes = read_bounded_eval_bytes(
             input_str,
             "gap observations",
-            crate::limits::EVALUATION_DATASET_BYTES.max(),
+            crate::limits::GAP_OBSERVATION_BYTES.max(),
         )?;
-        let val = crate::evaluation::parse_bounded_json(
+        let value = crate::evaluation::parse_bounded_json(
             &bytes,
             crate::limits::EVALUATION_DATASET_DEPTH.max(),
         )
-        .map_err(|e| {
+        .map_err(|_| {
             (
                 7u8,
                 "malformed-input",
-                format!("Invalid gap observation JSON in {input_str}: {e}"),
+                "Invalid gap observation JSON".into(),
             )
         })?;
-        serde_json::from_value(val).map_err(|e| {
+        let events = serde_json::from_value(value).map_err(|_| {
             (
                 7u8,
                 "malformed-input",
-                format!("Invalid gap observation schema in {input_str}: {e}"),
+                "Invalid gap observation schema".into(),
             )
-        })?
+        })?;
+        (
+            events,
+            json!({"kind": "supplied", "events_truncated": false}),
+            json!([]),
+        )
     } else {
         let location = match matches.get_one::<String>("dir") {
             Some(dir) => crate::storage::LedgerLocation::Directory(PathBuf::from(dir)),
@@ -1666,120 +1675,130 @@ fn gaps_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<String
         };
         let invocation = crate::runtime::ProcessInvocation::from_clock(*clock)
             .map_err(|_| (6u8, "timeout", "Local runtime unavailable".into()))?;
-        let mut loaded = Vec::new();
-        if let Ok(cx) = invocation.request_cx()
-            && let Ok(
-                crate::storage::LedgerOpen::Ready(store)
-                | crate::storage::LedgerOpen::ReadOnly(store),
-            ) = crate::storage::open_ledger(
-                &invocation,
-                &cx,
-                crate::storage::LedgerAccess::ExistingOnly,
-                location,
+        let result = invocation.request_cx()
+                .map_err(|_| (6u8, "timeout", "Local runtime unavailable".into()))
+                .and_then(|cx| {
+                    crate::storage::ledger::ledger_gap_evidence(&invocation, &cx, location.clone())
+                        .map_err(|error| match error {
+                            crate::storage::StoreError::Missing | crate::storage::StoreError::Uninitialized => (
+                                9u8, "storage-failure",
+                                "Ledger store is missing; run sr ledger init or provide sr gaps --input FILE".into(),
+                            ),
+                            crate::storage::StoreError::Cancelled | crate::storage::StoreError::Runtime(_) => (
+                                6u8, "timeout", "The coverage-gap query exceeded its deadline".into(),
+                            ),
+                            error => (9u8, "storage-failure", storage_failure("Cannot read coverage-gap evidence", &error, &location)),
+                        })
+                });
+        let evidence = finish_invocation(invocation, result)?;
+        let source = json!({
+            "kind": "ledger",
+            "as_of_unix_ms": evidence.as_of_unix_ms,
+            "cutoff_unix_ms": evidence.cutoff_unix_ms,
+            "events_truncated": evidence.events_truncated,
+            "proposals_truncated": evidence.proposals_truncated,
+            "event_limit": crate::storage::ledger::GAP_EVENT_LIMIT,
+            "proposal_limit": crate::storage::ledger::GAP_PROPOSAL_LIMIT,
+            "unrecorded_fields": ["needs_skill", "context_complete", "phase"],
+        });
+        let events = evidence
+            .events
+            .into_iter()
+            .map(|event| GapObservationInput {
+                event_id: event.event_id,
+                decision: event.decision,
+                reason: event.reason,
+                needs_skill: None,
+                max_fit: event.max_fit,
+                negative_feedback: event.negative_feedback,
+                context_complete: None,
+                phase: None,
+            })
+            .collect();
+        let proposals = serde_json::to_value(evidence.prospective_proposals).map_err(|_| {
+            (
+                9u8,
+                "storage-failure",
+                "Cannot render prospective proposals".into(),
             )
-            && let Ok(conn) = rusqlite::Connection::open_with_flags(
-                store.database_path(),
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-        {
-            let busy_ms = clock
-                .remaining_until_expiry()
-                .as_millis()
-                .min(crate::limits::DEFAULT_SQLITE_BUSY_WAIT_MS);
-            let _ = conn.busy_timeout(std::time::Duration::from_millis(busy_ms));
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT
-                    e.event_id,
-                    e.decision,
-                    e.reason,
-                    (SELECT MAX(c.raw_probability) FROM ranking_candidates c WHERE c.event_id = e.event_id AND c.stage = 'wide'),
-                    (SELECT MAX(c.fit_score) FROM ranking_candidates c WHERE c.event_id = e.event_id AND c.stage = 'rerank'),
-                    EXISTS(SELECT 1 FROM judgments j WHERE j.attributed_event_id = e.event_id AND j.label = 'harmful')
-                 FROM ranking_events e
-                 ORDER BY e.created_at_unix_ms DESC
-                 LIMIT 1000",
-            )
-                && let Ok(rows) = stmt.query_map([], |row| {
-                    let event_id: String = row.get(0)?;
-                    let decision: String = row.get(1)?;
-                    let reason: String = row.get(2)?;
-                    let max_wide: Option<f64> = row.get(3)?;
-                    let max_fit: Option<f64> = row.get(4)?;
-                    let negative_feedback: bool = row.get(5)?;
-                    let context_complete =
-                        !matches!(reason.as_str(), "degraded-input" | "partial-context");
-                    let needs_skill = if decision == "abstain" && reason == "below-fit" {
-                        Some(max_wide.unwrap_or(0.60).max(0.50))
-                    } else {
-                        max_wide
-                    };
-                    Ok(GapObservationInput {
-                        event_id,
-                        decision,
-                        reason,
-                        needs_skill,
-                        max_fit,
-                        negative_feedback,
-                        context_complete,
-                        phase: None,
-                    })
-                })
-            {
-                for row in rows.flatten() {
-                    loaded.push(row);
-                }
-            }
-            if let Ok(mut prop_stmt) = conn.prepare(
-                "SELECT proposal_id, status
-                 FROM feedback_proposals
-                 WHERE status IN ('unresolved', 'historically_absent')
-                 ORDER BY created_at_unix_ms DESC
-                 LIMIT 200",
-            ) && let Ok(prop_rows) = prop_stmt.query_map([], |row| {
-                let proposal_id: String = row.get(0)?;
-                let status: String = row.get(1)?;
-                Ok(GapObservationInput {
-                    event_id: proposal_id,
-                    decision: "ranked".into(),
-                    reason: status,
-                    needs_skill: Some(0.80),
-                    max_fit: None,
-                    negative_feedback: true,
-                    context_complete: true,
-                    phase: None,
-                })
-            }) {
-                for row in prop_rows.flatten() {
-                    loaded.push(row);
-                }
-            }
-        }
-        finish_invocation(invocation, Ok(loaded))?
+        })?;
+        (events, source, proposals)
     };
     timely(clock)?;
+    validate_gap_observations(&events).map_err(|error| {
+        if source["kind"] == "ledger" {
+            (
+                9u8,
+                "storage-failure",
+                "The ledger contains invalid gap evidence metadata".into(),
+            )
+        } else {
+            (7u8, "malformed-input", error.to_string())
+        }
+    })?;
     let report = analyze_coverage_gaps(&events);
     let json_output =
         matches.get_flag("json") || (!matches.get_flag("table") && !io::stdout().is_terminal());
     if json_output {
-        let val =
-            serde_json::to_value(&report).map_err(|e| (9u8, "storage-failure", e.to_string()))?;
-        return Ok(format!("{val:#}\n"));
+        let mut value = serde_json::to_value(&report)
+            .map_err(|_| (9u8, "storage-failure", "Cannot render coverage gaps".into()))?;
+        value["source"] = source;
+        value["prospective_proposals"] = proposals;
+        let bytes = crate::output::encode(&value).map_err(|_| {
+            (
+                7u8,
+                "output-limit",
+                "The coverage-gap report exceeds the 2 MiB output limit".into(),
+            )
+        })?;
+        timely(clock)?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            (
+                7u8,
+                "output-limit",
+                "Cannot encode coverage-gap report".into(),
+            )
+        })?;
+        return Ok(format!("{text}\n"));
     }
     let mut out = format!(
-        "Suspected coverage gaps: inspected={} excluded_degraded={} suspected_events={} clusters={}\n",
+        "Suspected coverage gaps: inspected={} excluded_degraded={} context_unknown={} missing_estimates={} suspected_events={} clusters={}\n",
         report.total_events_inspected,
         report.degraded_context_excluded,
+        report.unknown_context_events,
+        report.missing_estimate_events,
         report.suspected_gap_events,
         report.clusters.len(),
     );
     for cluster in &report.clusters {
         out.push_str(&format!(
-            "  {}\tphase={}\tevents={}\texamples={:?}\n",
-            cluster.category, cluster.phase, cluster.event_count, cluster.example_event_ids
+            "  {}\tphase={}\tevents={}\tcontext_unknown={}\texamples={:?}\n",
+            cluster.category,
+            cluster.phase,
+            cluster.event_count,
+            cluster.unknown_context_events,
+            cluster.example_event_ids
         ));
     }
+    out.push_str(&format!(
+        "Prospective proposals: {} (not historical ranking mistakes)\n",
+        proposals.as_array().map_or(0, Vec::len),
+    ));
+    if source["events_truncated"] == true || source["proposals_truncated"] == true {
+        out.push_str("Partial history: the bounded report omits older retained records.\n");
+    }
+    if source["kind"] == "ledger" {
+        out.push_str("Ledger metadata does not record need scores, context completeness, or phases; those remain unknown.\n");
+    }
     out.push_str(&format!("{}\n", report.notice));
+    if out.len() > crate::output::MAX_OUTPUT_BYTES {
+        return Err((
+            7u8,
+            "output-limit",
+            "The coverage-gap report exceeds the 2 MiB output limit".into(),
+        ));
+    }
+    timely(clock)?;
     Ok(crate::output::table::sanitize_terminal_text(&out))
 }
 
@@ -4295,9 +4314,10 @@ fn read_bounded_eval_bytes(path: &str, what: &str, max_bytes: usize) -> Result<V
             )
         })?;
     if bytes.len() > max_bytes {
+        let kind = crate::output::ErrorKind::OversizedInput;
         return Err((
-            8u8,
-            "oversized-input",
+            kind.exit_code() as u8,
+            kind.as_str(),
             format!("{what} {path} exceeds maximum size of {max_bytes} bytes"),
         ));
     }

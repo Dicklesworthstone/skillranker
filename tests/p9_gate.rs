@@ -121,7 +121,7 @@ fn all_p9_contracts_verified() {
             needs_skill: Some(0.80),
             max_fit: Some(0.15),
             negative_feedback: false,
-            context_complete: true,
+            context_complete: Some(true),
             phase: Some("debugging".into()),
         },
         GapObservationInput {
@@ -131,7 +131,7 @@ fn all_p9_contracts_verified() {
             needs_skill: None,
             max_fit: None,
             negative_feedback: false,
-            context_complete: false,
+            context_complete: Some(false),
             phase: None,
         },
     ]);

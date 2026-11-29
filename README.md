@@ -1256,6 +1256,17 @@ digest, and conflict checks. It preserves current credentials, networking
 authorization, hook installation, feedback, and unrelated settings; it does not
 replace the entire configuration with an old file.
 
+`sr gaps` reports measured coverage and retrieval signals from retained ledger
+history or a supplied observation file. Missing estimates remain unknown: a
+high-need/low-fit signal requires both measured scores and explicitly complete
+context. Ledger metadata does not contain need scores, context completeness, or
+phase, so the report identifies those omissions. Conflicting usefulness judgments
+do not become negative-feedback claims, and prospective alternative proposals
+appear separately from historical ranking outcomes. Ledger reports cover the
+last 30 days, cap events at 1,000 and proposals at 200, and identify truncation.
+Missing or unreadable storage produces an error. Supplied JSON is limited to
+16 MiB and 10,000 unique observations; rendered reports are bounded to 2 MiB.
+
 Description diagnostics flag missing metadata, duplicate visible prefixes, and
 rerank disagreements. Gap reports identify **suspected** missing coverage while
 showing retrieval and context quality. Text clustering requires separately enabled

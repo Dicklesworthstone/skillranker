@@ -563,6 +563,7 @@ pub fn inspect_roster_descriptions(
 // =============================================================================
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct GapObservationInput {
     pub event_id: String,
     pub decision: String,
@@ -570,7 +571,9 @@ pub struct GapObservationInput {
     pub needs_skill: Option<f64>,
     pub max_fit: Option<f64>,
     pub negative_feedback: bool,
-    pub context_complete: bool,
+    /// Historical metadata may not establish whether the original input was complete.
+    #[serde(default)]
+    pub context_complete: Option<bool>,
     pub phase: Option<String>,
 }
 
@@ -579,6 +582,7 @@ pub struct SuspectedCoverageGap {
     pub category: String,
     pub phase: String,
     pub event_count: usize,
+    pub unknown_context_events: usize,
     pub example_event_ids: Vec<String>,
     pub interpretation: String,
 }
@@ -588,24 +592,76 @@ pub struct CoverageGapsReport {
     pub schema: String,
     pub total_events_inspected: usize,
     pub degraded_context_excluded: usize,
+    pub unknown_context_events: usize,
+    pub missing_estimate_events: usize,
     pub suspected_gap_events: usize,
     pub clusters: Vec<SuspectedCoverageGap>,
     pub notice: String,
 }
 
+/// Validate externally supplied observations before deriving any diagnostic.
+/// Missing estimates stay missing; an absent fit is not a measured zero.
+pub fn validate_gap_observations(events: &[GapObservationInput]) -> Result<(), ExperimentError> {
+    if events.len() > crate::limits::EVALUATION_CASE_RECORDS.max() {
+        return Err(ExperimentError::InvalidInput(
+            "too many gap observations".into(),
+        ));
+    }
+    let mut ids = BTreeSet::new();
+    for event in events {
+        let bounded = |text: &str, max: usize| {
+            !text.trim().is_empty()
+                && text.chars().count() <= max
+                && !text.chars().any(char::is_control)
+        };
+        if !bounded(&event.event_id, 256)
+            || !ids.insert(&event.event_id)
+            || !matches!(
+                event.decision.as_str(),
+                "ranked" | "explicit" | "abstain" | "unavailable"
+            )
+            || !bounded(&event.reason, 256)
+            || event
+                .phase
+                .as_deref()
+                .is_some_and(|phase| !bounded(phase, 64))
+            || [event.needs_skill, event.max_fit]
+                .into_iter()
+                .flatten()
+                .any(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
+        {
+            return Err(ExperimentError::InvalidInput(
+                "gap observations require unique bounded identities, valid decisions, and estimates in [0, 1]".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn analyze_coverage_gaps(events: &[GapObservationInput]) -> CoverageGapsReport {
     let mut degraded_context_excluded = 0;
+    let mut unknown_context_events = 0;
+    let mut missing_estimate_events = 0;
     let mut suspected_gap_events = 0;
-    let mut grouped: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    let mut grouped: BTreeMap<(String, String), (Vec<String>, usize)> = BTreeMap::new();
 
     for ev in events {
-        if !ev.context_complete {
+        if ev.context_complete == Some(false) {
             degraded_context_excluded += 1;
             continue;
         }
+        if ev.context_complete.is_none() {
+            unknown_context_events += 1;
+        }
+        if ev.decision == "abstain" && (ev.needs_skill.is_none() || ev.max_fit.is_none()) {
+            missing_estimate_events += 1;
+        }
         let high_need_low_fit = ev.decision == "abstain"
-            && ev.needs_skill.unwrap_or(0.0) >= 0.50
-            && ev.max_fit.unwrap_or(0.0) < 0.30;
+            && ev.context_complete == Some(true)
+            && ev
+                .needs_skill
+                .is_some_and(|need| (0.50..=1.0).contains(&need))
+            && ev.max_fit.is_some_and(|fit| (0.0..0.30).contains(&fit));
         let retrieval_miss = ev.reason == "retrieval-empty";
         let explicit_miss = ev.negative_feedback;
 
@@ -622,22 +678,22 @@ pub fn analyze_coverage_gaps(events: &[GapObservationInput]) -> CoverageGapsRepo
         if let Some(cat) = category {
             suspected_gap_events += 1;
             let phase = ev.phase.clone().unwrap_or_else(|| "unspecified".into());
-            grouped
-                .entry((cat.to_owned(), phase))
-                .or_default()
-                .push(ev.event_id.clone());
+            let (ids, unknown) = grouped.entry((cat.to_owned(), phase)).or_default();
+            ids.push(ev.event_id.clone());
+            *unknown += usize::from(ev.context_complete.is_none());
         }
     }
 
     let clusters = grouped
         .into_iter()
-        .map(|((category, phase), mut ids)| {
+        .map(|((category, phase), (mut ids, unknown_context_events))| {
             let event_count = ids.len();
             ids.truncate(5);
             SuspectedCoverageGap {
                 category,
                 phase,
                 event_count,
+                unknown_context_events,
                 example_event_ids: ids,
                 interpretation:
                     "Suspected coverage or retrieval gap; verify against full visible roster before authoring a new skill."
@@ -650,10 +706,12 @@ pub fn analyze_coverage_gaps(events: &[GapObservationInput]) -> CoverageGapsRepo
         schema: GAPS_SCHEMA.to_owned(),
         total_events_inspected: events.len(),
         degraded_context_excluded,
+        unknown_context_events,
+        missing_estimate_events,
         suspected_gap_events,
         clusters,
         notice:
-            "Suspected gaps are diagnostic signals from complete-context turns; they do not prove a skill is missing from the ecosystem."
+            "Suspected gaps are diagnostic signals, not proof that a skill is missing. Unknown context is reported separately; high-need/low-fit claims require complete context and both measured estimates."
                 .into(),
     }
 }

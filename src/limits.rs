@@ -309,6 +309,9 @@ pub const EVALUATION_DATASET_BYTES: ResourceLimit =
     ResourceLimit::new_const("evaluation_dataset", LimitUnit::Bytes, 256 * MIB);
 pub const EVALUATION_CASE_RECORDS: ResourceLimit =
     ResourceLimit::new_const("evaluation_case_records", LimitUnit::Records, 10_000);
+/// Gap imports are materialized locally, unlike streamed evaluation datasets.
+pub const GAP_OBSERVATION_BYTES: ResourceLimit =
+    ResourceLimit::new_const("gap_observations", LimitUnit::Bytes, 16 * MIB);
 pub const EVALUATION_DATASET_DEPTH: ResourceLimit =
     ResourceLimit::new_const("evaluation_dataset_depth", LimitUnit::Depth, 64);
 pub const NATIVE_TRANSCRIPT_TAIL_BYTES: ResourceLimit =
@@ -369,6 +372,7 @@ pub const ALL_DEFAULT_LIMITS: &[ResourceLimit] = &[
     REPLAY_POLICY_DEPTH,
     EVALUATION_DATASET_BYTES,
     EVALUATION_CASE_RECORDS,
+    GAP_OBSERVATION_BYTES,
     EVALUATION_DATASET_DEPTH,
     NATIVE_TRANSCRIPT_TAIL_BYTES,
     NATIVE_TRANSCRIPT_TAIL_RECORDS,

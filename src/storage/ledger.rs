@@ -577,6 +577,36 @@ pub struct RetainedStats {
     pub active_snapshots: u64,
 }
 
+pub const GAP_EVENT_LIMIT: usize = 1_000;
+pub const GAP_PROPOSAL_LIMIT: usize = 200;
+
+/// Only evidence actually retained by this ledger schema. Choice probability
+/// is not the need gate, and metadata alone does not establish context quality.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct GapEventEvidence {
+    pub event_id: String,
+    pub decision: String,
+    pub reason: String,
+    pub max_fit: Option<f64>,
+    pub negative_feedback: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct GapProposalEvidence {
+    pub proposal_id: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct LedgerGapEvidence {
+    pub as_of_unix_ms: i64,
+    pub cutoff_unix_ms: i64,
+    pub events: Vec<GapEventEvidence>,
+    pub events_truncated: bool,
+    pub prospective_proposals: Vec<GapProposalEvidence>,
+    pub proposals_truncated: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ChannelStats {
     pub channel: String,
@@ -2854,11 +2884,130 @@ pub fn ledger_stats(
     .value
 }
 
+/// Read one bounded, consistent retained-history view through the qualified
+/// connection. Required read failures are errors, never an empty successful report.
+pub fn ledger_gap_evidence(
+    invocation: &ProcessInvocation,
+    cx: &Cx,
+    location: LedgerLocation,
+) -> Result<LedgerGapEvidence, StoreError> {
+    let clock = invocation.clock();
+    let child = cx.clone();
+    let as_of_unix_ms =
+        i64::try_from(clock.entry_wall_clock_unix_ms()).map_err(|_| StoreError::InvalidRecord)?;
+    run_blocking_leaf(
+        invocation,
+        cx,
+        BlockingLeafKind::Database,
+        false,
+        move || {
+            let store = match open_blocking(clock, &child, LedgerAccess::ExistingOnly, location)? {
+                LedgerOpen::Ready(store) | LedgerOpen::ReadOnly(store) => store,
+                LedgerOpen::Missing => return Err(StoreError::Missing),
+                LedgerOpen::Disabled => return Err(StoreError::Uninitialized),
+            };
+            store.query_gap_evidence(clock, &child, as_of_unix_ms)
+        },
+    )
+    .map_err(StoreError::Runtime)?
+    .value
+}
+
 // -----------------------------------------------------------------------------
 // LedgerStore Implementations
 // -----------------------------------------------------------------------------
 
 impl LedgerStore {
+    pub fn query_gap_evidence(
+        &self,
+        clock: EntryClock,
+        cx: &Cx,
+        as_of_unix_ms: i64,
+    ) -> Result<LedgerGapEvidence, StoreError> {
+        check_work(clock, cx)?;
+        self.directory.verify_database_file(&self.file, clock, cx)?;
+        refresh_busy_limit(&self.connection, clock, cx)?;
+        if as_of_unix_ms < 0 {
+            return Err(StoreError::InvalidRecord);
+        }
+        let cutoff_unix_ms = as_of_unix_ms.saturating_sub(DEFAULT_RETENTION_MS);
+        let snapshot = self.connection.unchecked_transaction()?;
+        let mut events = {
+            let mut stmt = snapshot.prepare(
+                "SELECT e.event_id, e.decision, e.reason,
+                    (SELECT MAX(c.fit_score) FROM ranking_candidates c
+                     WHERE c.event_id = e.event_id AND c.stage = 'rerank'),
+                    EXISTS(SELECT 1 FROM judgments j
+                           WHERE j.attributed_event_id = e.event_id
+                             AND j.created_at_unix_ms <= ?2
+                           GROUP BY j.skill_id
+                           HAVING MIN(j.label = 'harmful') = 1)
+                 FROM ranking_events e
+                 WHERE e.created_at_unix_ms >= ?1 AND e.created_at_unix_ms <= ?2
+                   AND NOT (e.decision = 'unavailable' AND e.exposure_state = 'generated' AND e.reason = ?3)
+                 ORDER BY e.created_at_unix_ms DESC, e.event_id ASC LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    cutoff_unix_ms,
+                    as_of_unix_ms,
+                    IN_FLIGHT_REASON,
+                    GAP_EVENT_LIMIT + 1
+                ],
+                |row| {
+                    Ok(GapEventEvidence {
+                        event_id: row.get(0)?,
+                        decision: row.get(1)?,
+                        reason: row.get(2)?,
+                        max_fit: row.get(3)?,
+                        negative_feedback: row.get(4)?,
+                    })
+                },
+            )?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        check_work(clock, cx)?;
+        let mut prospective_proposals = {
+            let mut stmt = snapshot.prepare(
+                "SELECT proposal_id, status FROM feedback_proposals
+                 WHERE status IN ('unresolved', 'historically_absent')
+                   AND created_at_unix_ms >= ?1 AND created_at_unix_ms <= ?2
+                 ORDER BY created_at_unix_ms DESC, proposal_id ASC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![cutoff_unix_ms, as_of_unix_ms, GAP_PROPOSAL_LIMIT + 1],
+                |row| {
+                    Ok(GapProposalEvidence {
+                        proposal_id: row.get(0)?,
+                        status: row.get(1)?,
+                    })
+                },
+            )?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let events_truncated = events.len() > GAP_EVENT_LIMIT;
+        let proposals_truncated = prospective_proposals.len() > GAP_PROPOSAL_LIMIT;
+        events.truncate(GAP_EVENT_LIMIT);
+        prospective_proposals.truncate(GAP_PROPOSAL_LIMIT);
+        if prospective_proposals
+            .iter()
+            .any(|proposal| !bounded_metadata(&proposal.proposal_id, 256))
+        {
+            return Err(StoreError::InvalidRecord);
+        }
+        self.directory.verify_database_file(&self.file, clock, cx)?;
+        check_work(clock, cx)?;
+        drop(snapshot);
+        Ok(LedgerGapEvidence {
+            as_of_unix_ms,
+            cutoff_unix_ms,
+            events,
+            events_truncated,
+            prospective_proposals,
+            proposals_truncated,
+        })
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }

@@ -1108,7 +1108,7 @@ impl Write for BoundedBuffer {
         Ok(())
     }
 }
-fn encode(value: &Value) -> Result<Vec<u8>, ContractError> {
+pub(crate) fn encode(value: &Value) -> Result<Vec<u8>, ContractError> {
     let mut out = BoundedBuffer(Vec::new());
     serde_json::to_writer(&mut out, value).map_err(|_| ContractError::LimitExceeded)?;
     Ok(out.0)
