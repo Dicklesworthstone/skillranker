@@ -10,8 +10,9 @@ mod support;
 
 use serde_json::{Value, json};
 use skillranker::learning::{
-    CalibrationArtifact, CalibrationCandidateInput, CalibrationCaseInput, CalibrationSplit,
-    FinalizedMonitorUnit, MonitorBatchInput, MonitorRestartStep, PriorJudgmentRecord,
+    CURRENT_PRIOR_POLICY_VERSION, CalibrationArtifact, CalibrationCandidateInput,
+    CalibrationCaseInput, CalibrationSplit, FinalizedMonitorUnit, MonitorBatchInput,
+    MonitorRestartStep, PriorJudgmentRecord,
 };
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
@@ -78,7 +79,7 @@ fn build_eval_artifact() -> CalibrationArtifact {
             skill_id: "sk-target".into(),
             content_hash: "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 .into(),
-            policy_version: "jev.rerank.v1".into(),
+            policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
             phase: Some("debugging".into()),
             useful: idx < 22,
             label_source: "independent_judgment".into(),
@@ -176,7 +177,7 @@ fn build_eval_artifact() -> CalibrationArtifact {
 
     CalibrationArtifact {
         schema_version: 1,
-        policy_version: "jev.rerank.v1".into(),
+        policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
         min_split_cases: 3,
         unfinished_cases: 0,
         training_judgments,

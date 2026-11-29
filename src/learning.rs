@@ -10,10 +10,11 @@
 
 use crate::evaluation::{logsumexp, parse_bounded_json};
 use crate::limits::{
-    CONFIG_FILE_BYTES, CONFIG_FILE_DEPTH, EVALUATION_DATASET_BYTES, EVALUATION_DATASET_DEPTH,
+    CONFIG_FILE_BYTES, CONFIG_FILE_DEPTH, EVALUATION_CASE_RECORDS, EVALUATION_DATASET_BYTES,
+    EVALUATION_DATASET_DEPTH,
 };
 use crate::output::ErrorKind;
-use crate::scoring::{EPSILON, MAX_TOP_K, Weights, log_odds};
+use crate::scoring::{MAX_TOP_K, Weights, log_odds};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +31,12 @@ fn strict_json(text: &str) -> Result<Value, LearningError> {
 pub const CALIBRATION_SCHEMA: &str = "sr.calibration.v1";
 pub const MONITOR_SCHEMA: &str = "sr.monitor.v1";
 pub const POLICY_REVISION_SCHEMA_VERSION: u32 = 1;
+
+/// Evidence namespace consumed by the current production ranking policy.
+pub const CURRENT_PRIOR_POLICY_VERSION: &str = "v1";
+
+/// Bound work independently of the serialized artifact's byte limit.
+pub const MAX_CALIBRATION_POLICIES: usize = 128;
 
 /// Minimum judged evaluations required before a phase-specific prior cell can be
 /// used instead of backing off to the pooled skill-revision estimate.
@@ -200,18 +207,15 @@ impl PriorSnapshot {
                     record.label_source
                 )));
             }
-            if record.skill_id.trim().is_empty()
+            if record.event_id.trim().is_empty()
+                || record.skill_id.trim().is_empty()
                 || record.content_hash.trim().is_empty()
                 || record.policy_version.trim().is_empty()
             {
                 return Err(LearningError::MalformedInput(
-                    "prior judgment requires non-empty skill_id, content_hash, and policy_version"
+                    "prior judgment requires non-empty event_id, skill_id, content_hash, and policy_version"
                         .into(),
                 ));
-            }
-            // Enforce strict as_of cutoff so future labels never leak into earlier snapshots.
-            if record.judged_at_unix_ms > as_of_unix_ms {
-                continue;
             }
             let dedup_key = (
                 record.event_id.clone(),
@@ -219,6 +223,13 @@ impl PriorSnapshot {
                 record.content_hash.clone(),
             );
             if !seen_events.insert(dedup_key) {
+                return Err(LearningError::MalformedInput(
+                    "duplicate prior judgment identity; resolve revisions and assessor conflicts before calibration"
+                        .into(),
+                ));
+            }
+            // Enforce strict as_of cutoff so future labels never leak into earlier snapshots.
+            if record.judged_at_unix_ms > as_of_unix_ms {
                 continue;
             }
             snapshot
@@ -301,38 +312,91 @@ impl PriorSnapshot {
         }
         let mut pooled = BTreeMap::new();
         for cell in raw.pooled {
-            if cell.useful > cell.judged {
+            if cell.skill_id.trim().is_empty()
+                || cell.content_hash.trim().is_empty()
+                || cell.policy_version.trim().is_empty()
+                || cell.useful > cell.judged
+            {
                 return Err(LearningError::MalformedInput(
-                    "prior cell useful count exceeds judged count".into(),
+                    "prior cell requires an identity and useful count no greater than judged count"
+                        .into(),
                 ));
             }
-            pooled.insert(
-                (cell.skill_id, cell.content_hash, cell.policy_version),
-                PriorCellCounts {
-                    useful: cell.useful,
-                    judged: cell.judged,
-                },
-            );
+            if pooled
+                .insert(
+                    (cell.skill_id, cell.content_hash, cell.policy_version),
+                    PriorCellCounts {
+                        useful: cell.useful,
+                        judged: cell.judged,
+                    },
+                )
+                .is_some()
+            {
+                return Err(LearningError::MalformedInput(
+                    "duplicate pooled prior cell identity".into(),
+                ));
+            }
         }
         let mut by_phase = BTreeMap::new();
+        let mut phase_totals: BTreeMap<_, PriorCellCounts> = BTreeMap::new();
         for cell in raw.by_phase {
-            if cell.useful > cell.judged {
+            if cell.skill_id.trim().is_empty()
+                || cell.content_hash.trim().is_empty()
+                || cell.policy_version.trim().is_empty()
+                || cell.phase.trim().is_empty()
+                || cell.useful > cell.judged
+            {
                 return Err(LearningError::MalformedInput(
-                    "phase prior cell useful count exceeds judged count".into(),
+                    "phase prior cell requires an identity and useful count no greater than judged count"
+                        .into(),
                 ));
             }
-            by_phase.insert(
-                (
-                    cell.skill_id,
-                    cell.content_hash,
-                    cell.policy_version,
-                    cell.phase,
-                ),
-                PriorCellCounts {
-                    useful: cell.useful,
-                    judged: cell.judged,
-                },
+            let key = (
+                cell.skill_id.clone(),
+                cell.content_hash.clone(),
+                cell.policy_version.clone(),
             );
+            let total = phase_totals.entry(key).or_default();
+            total.judged = total.judged.checked_add(cell.judged).ok_or_else(|| {
+                LearningError::MalformedInput("phase prior counts overflow".into())
+            })?;
+            total.useful = total.useful.checked_add(cell.useful).ok_or_else(|| {
+                LearningError::MalformedInput("phase prior counts overflow".into())
+            })?;
+            if by_phase
+                .insert(
+                    (
+                        cell.skill_id,
+                        cell.content_hash,
+                        cell.policy_version,
+                        cell.phase,
+                    ),
+                    PriorCellCounts {
+                        useful: cell.useful,
+                        judged: cell.judged,
+                    },
+                )
+                .is_some()
+            {
+                return Err(LearningError::MalformedInput(
+                    "duplicate phase prior cell identity".into(),
+                ));
+            }
+        }
+        for (key, total) in phase_totals {
+            let Some(pool) = pooled.get(&key) else {
+                return Err(LearningError::MalformedInput(
+                    "phase prior cell has no matching pooled evidence".into(),
+                ));
+            };
+            if total.useful > pool.useful
+                || total.judged > pool.judged
+                || total.judged - total.useful > pool.judged - pool.useful
+            {
+                return Err(LearningError::MalformedInput(
+                    "phase prior counts exceed pooled evidence".into(),
+                ));
+            }
         }
         Ok(Self {
             as_of_unix_ms: raw.as_of_unix_ms,
@@ -372,6 +436,14 @@ impl PriorSnapshot {
             .map(PriorCellCounts::delta)
             .unwrap_or(0.0)
     }
+}
+
+/// Resolve exactly the prior used by live ranking. Production currently uses
+/// pooled evidence for a skill revision; phase-specific cells remain available
+/// for analysis but must not create calibration gains that live ranking cannot
+/// reproduce.
+pub fn current_prior_delta(snapshot: &PriorSnapshot, skill_id: &str, content_hash: &str) -> f64 {
+    snapshot.prior_delta(skill_id, content_hash, CURRENT_PRIOR_POLICY_VERSION, None)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -497,22 +569,20 @@ pub enum CalibrationSplit {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CalibrationCandidateInput {
     pub skill_id: String,
     pub content_hash: String,
     pub rerank_probability: f64,
     pub fit: f64,
-    #[serde(default = "default_true")]
+    /// Captured local eligibility before fit/none filtering, never inferred
+    /// from a missing field or a provider probability.
     pub eligible: bool,
-    #[serde(default)]
     pub phase_match: f64,
 }
 
-const fn default_true() -> bool {
-    true
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CalibrationCaseInput {
     pub case_id: String,
     pub family_id: String,
@@ -523,7 +593,6 @@ pub struct CalibrationCaseInput {
     pub near_miss: bool,
     pub needs_skill_gate: f64,
     pub none_probability: f64,
-    #[serde(default = "default_true")]
     pub stage2_present: bool,
     #[serde(default)]
     pub operationally_unavailable: bool,
@@ -533,6 +602,7 @@ pub struct CalibrationCaseInput {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CalibrationArtifact {
     pub schema_version: u32,
     pub policy_version: String,
@@ -585,6 +655,78 @@ pub struct CalibrationReport {
     pub prior_snapshot: Option<SerializedPriorSnapshot>,
 }
 
+impl CalibrationCaseInput {
+    /// Schema v1 records the complete rerank set from the frozen baseline
+    /// shortlist policy (M=8, clamped to the admitted candidates). It cannot
+    /// establish the answers to a different Choice candidate set.
+    fn validate_evidence(&self) -> Result<Option<f64>, LearningError> {
+        let probability = |value: f64| value.is_finite() && (0.0..=1.0).contains(&value);
+        if !probability(self.needs_skill_gate) || !probability(self.none_probability) {
+            return Err(LearningError::MalformedInput(
+                "calibration gate and none probability must be finite values in [0, 1]".into(),
+            ));
+        }
+        let mut acceptable = BTreeSet::new();
+        for id in &self.acceptable_skills {
+            if crate::identity::SkillId::new(id).is_err() || !acceptable.insert(id) {
+                return Err(LearningError::MalformedInput(
+                    "acceptable skills require distinct valid skill identities".into(),
+                ));
+            }
+        }
+        if !self.stage2_present {
+            if !self.candidates.is_empty() {
+                return Err(LearningError::MalformedInput(
+                    "missing rerank stage cannot contain candidate estimates".into(),
+                ));
+            }
+            return Ok(None);
+        }
+        if self.candidates.is_empty()
+            || self.candidates.len() > ManagedRankingPolicy::BASELINE.shortlist_m as usize
+        {
+            return Err(LearningError::MalformedInput(
+                "recorded rerank must contain the complete baseline shortlist of 1 to 8 candidates"
+                    .into(),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        let mut probabilities = vec![self.none_probability];
+        for candidate in &self.candidates {
+            if crate::identity::SkillId::new(&candidate.skill_id).is_err()
+                || candidate.content_hash.trim().is_empty()
+                || !seen.insert(&candidate.skill_id)
+            {
+                return Err(LearningError::MalformedInput(
+                    "rerank candidates require distinct valid skill identities and content revisions"
+                        .into(),
+                ));
+            }
+            if !probability(candidate.rerank_probability)
+                || !probability(candidate.fit)
+                || !probability(candidate.phase_match)
+            {
+                return Err(LearningError::MalformedInput(
+                    "rerank probabilities, fits, and phase mass must be finite values in [0, 1]"
+                        .into(),
+                ));
+            }
+            probabilities.push(candidate.rerank_probability);
+        }
+        // Include ineligible candidates: filtering changes the eligible set,
+        // never the provider's captured distribution or its normalizer.
+        probabilities.sort_by(f64::total_cmp);
+        let sum: f64 = probabilities.iter().sum();
+        if sum <= 0.0 || (sum - 1.0).abs() > crate::jev::SUM_TOLERANCE {
+            return Err(LearningError::MalformedInput(
+                "rerank probabilities including none must sum to 1 within provider tolerance"
+                    .into(),
+            ));
+        }
+        Ok(Some(sum))
+    }
+}
+
 /// Score one case under `policy` and `priors`.
 ///
 /// Tuning loss contract:
@@ -592,14 +734,21 @@ pub struct CalibrationReport {
 /// - `1`: abstaining on a positive case
 /// - `2`: wrong suggestion on a positive or negative case, or operational `unavailable`
 ///
-/// Returns `None` if the policy requires stage-2 rerank evidence that is absent
-/// (`policy.gate_threshold <= case.needs_skill_gate && !case.stage2_present`).
+/// Returns `None` for invalid evidence/policy, incompatible shortlist or prior
+/// evidence, or a policy requiring an absent stage-2 response. No estimates are
+/// imputed.
 pub fn evaluate_case_loss(
     case: &CalibrationCaseInput,
     policy: &ManagedRankingPolicy,
     priors: &PriorSnapshot,
     policy_version: &str,
 ) -> Option<u64> {
+    policy.validate().ok()?;
+    validate_prior_compatibility(policy, policy_version).ok()?;
+    if policy.shortlist_m != ManagedRankingPolicy::BASELINE.shortlist_m {
+        return None;
+    }
+    let probability_sum = case.validate_evidence().ok()?;
     if case.operationally_unavailable {
         return Some(2);
     }
@@ -611,13 +760,11 @@ pub fn evaluate_case_loss(
             1
         });
     }
-    if !case.stage2_present {
-        // Stage 2 was skipped when recorded; cannot impute missing fits.
-        return None;
-    }
+    // Stage 2 was skipped when recorded; cannot impute missing fits.
+    let probability_sum = probability_sum?;
     // Filter by local eligibility, sentinel (strictly beating __none__), and fit threshold.
     // Priors and weights only reorder surviving candidates; they never rescue a candidate.
-    let mut surviving: Vec<(&CalibrationCandidateInput, f64)> = Vec::new();
+    let mut surviving = Vec::new();
     for cand in &case.candidates {
         if !cand.eligible {
             continue;
@@ -628,21 +775,7 @@ pub fn evaluate_case_loss(
         if cand.fit < policy.fit_threshold {
             continue;
         }
-        let prior_delta = if policy.w_prior > 0.0 {
-            priors.prior_delta(
-                &cand.skill_id,
-                &cand.content_hash,
-                policy_version,
-                case.phase.as_deref(),
-            )
-        } else {
-            0.0
-        };
-        let logit = cand.rerank_probability.clamp(EPSILON, 1.0 - EPSILON).ln()
-            + policy.w_fit * log_odds(cand.fit)
-            + policy.w_prior * prior_delta
-            + policy.w_phase * cand.phase_match.clamp(0.0, 1.0);
-        surviving.push((cand, logit));
+        surviving.push((cand, crate::identity::SkillId::new(&cand.skill_id).ok()?));
     }
     if surviving.is_empty() {
         return Some(if case.acceptable_skills.is_empty() {
@@ -651,17 +784,40 @@ pub fn evaluate_case_loss(
             1
         });
     }
-    surviving.sort_by(|(a_cand, a_score), (b_cand, b_score)| {
-        b_score
-            .total_cmp(a_score)
-            .then_with(|| a_cand.skill_id.cmp(&b_cand.skill_id))
-    });
-    let top_skill = &surviving[0].0.skill_id;
+    let inputs: Vec<_> = surviving
+        .iter()
+        .map(|(candidate, id)| crate::scoring::Input {
+            id,
+            rerank: candidate.rerank_probability / probability_sum,
+            fit: candidate.fit,
+            prior_delta: if policy.w_prior > 0.0 {
+                current_prior_delta(priors, &candidate.skill_id, &candidate.content_hash)
+            } else {
+                0.0
+            },
+            phase_match: candidate.phase_match,
+        })
+        .collect();
+    let weights = Weights::new(policy.w_fit, policy.w_prior, policy.w_phase).ok()?;
+    let ranking = crate::scoring::rank(&inputs, weights, policy.top_k as usize).ok()?;
+    let top_skill = &surviving[ranking.returned.first()?.index].0.skill_id;
     if case.acceptable_skills.iter().any(|s| s == top_skill) {
         Some(0)
     } else {
         Some(2)
     }
+}
+
+fn validate_prior_compatibility(
+    policy: &ManagedRankingPolicy,
+    policy_version: &str,
+) -> Result<(), LearningError> {
+    if policy.w_prior > 0.0 && policy_version != CURRENT_PRIOR_POLICY_VERSION {
+        return Err(LearningError::InsufficientCohort(format!(
+            "nonzero w_prior requires evidence from current prior policy {CURRENT_PRIOR_POLICY_VERSION:?}, but this artifact declares {policy_version:?}; use w_prior=0 or supply evidence recorded under the current prior policy"
+        )));
+    }
+    Ok(())
 }
 
 pub fn evaluate_split(
@@ -739,10 +895,39 @@ pub fn run_calibration_from_bytes(bytes: &[u8]) -> Result<CalibrationReport, Lea
             artifact.unfinished_cases
         )));
     }
+    if artifact.policy_version.trim().is_empty() {
+        return Err(LearningError::MalformedInput(
+            "calibration requires a non-empty policy_version".into(),
+        ));
+    }
+    if artifact.cases.len() > EVALUATION_CASE_RECORDS.max()
+        || artifact.min_split_cases == 0
+        || artifact.min_split_cases > EVALUATION_CASE_RECORDS.max()
+        || artifact.candidate_policies.len() > MAX_CALIBRATION_POLICIES
+    {
+        return Err(LearningError::MalformedInput(
+            "calibration case, cohort minimum, or policy count is outside its resource bounds"
+                .into(),
+        ));
+    }
+    let baseline = ManagedRankingPolicy::BASELINE;
+    validate_prior_compatibility(&baseline, &artifact.policy_version)?;
+    let supports_current_priors = artifact.policy_version == CURRENT_PRIOR_POLICY_VERSION;
+    for policy in &artifact.candidate_policies {
+        policy.validate()?;
+        validate_prior_compatibility(policy, &artifact.policy_version)?;
+        if policy.shortlist_m != ManagedRankingPolicy::BASELINE.shortlist_m {
+            return Err(LearningError::InsufficientCohort(
+                "changing shortlist_m requires new provider responses; schema v1 records only the baseline shortlist policy"
+                    .into(),
+            ));
+        }
+    }
 
     let mut seen_cases = BTreeSet::new();
     let mut family_splits: BTreeMap<&str, CalibrationSplit> = BTreeMap::new();
     for case in &artifact.cases {
+        case.validate_evidence()?;
         if case.case_id.trim().is_empty() || case.family_id.trim().is_empty() {
             return Err(LearningError::MalformedInput(
                 "case_id and family_id must be non-empty".into(),
@@ -827,7 +1012,6 @@ pub fn run_calibration_from_bytes(bytes: &[u8]) -> Result<CalibrationReport, Lea
 
     let priors = PriorSnapshot::from_judgments(&artifact.training_judgments, prior_as_of_unix_ms)?;
 
-    let baseline = ManagedRankingPolicy::BASELINE;
     let baseline_validation = evaluate_split(
         &validation_cases,
         &baseline,
@@ -851,6 +1035,9 @@ pub fn run_calibration_from_bytes(bytes: &[u8]) -> Result<CalibrationReport, Lea
         for gate in [0.25, 0.30, 0.35, 0.45] {
             for fit in [0.25, 0.30, 0.40, 0.50] {
                 for w_prior in [0.0, 0.25, 0.50] {
+                    if w_prior > 0.0 && !supports_current_priors {
+                        continue;
+                    }
                     let p = ManagedRankingPolicy {
                         gate_threshold: gate,
                         fit_threshold: fit,

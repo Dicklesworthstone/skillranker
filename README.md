@@ -1227,8 +1227,21 @@ evidence, and changing retrieval, shortlist size, prompts, or model can require
 new evaluations. A batch stopped before finishing the declared cohort remains
 partial and cannot promote a policy.
 
+Calibration imports require explicit local eligibility, rerank-stage completeness,
+and phase mass for every recorded candidate. Probability validation includes the
+entire recorded distribution, even candidates excluded from advice, and accepts
+the provider's documented rounding tolerance before normalization. Duplicate skill
+definitions, ambiguous prior cells, and invalid estimates are rejected before any
+policy can be applied. Schema-v1 calibration compares policies with the baseline
+shortlist setting of eight; changing that setting requires new compatible provider
+evidence and is rejected by this schema.
+
 Experimental priors use centered, shrunk Beta(1, 4) estimates from judged
 usefulness. They are disabled by default and can only reorder eligible candidates.
+Live ranking and calibration both use pooled evidence under prior policy `v1`;
+phase-specific cells do not affect production ranking. Calibration requires that
+policy identity when testing a nonzero prior weight. Historical artifacts with
+other policy identities can still tune thresholds with priors disabled.
 A fixed observation count alone never enables learning.
 
 Policy rollback follows the same preview/apply workflow:

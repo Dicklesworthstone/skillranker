@@ -9,11 +9,12 @@
 mod support;
 
 use skillranker::learning::{
-    CalibrationArtifact, CalibrationCandidateInput, CalibrationCaseInput, CalibrationSplit,
-    CompositeRiskAccumulator, FinalizedMonitorUnit, LearningError, ManagedRankingPolicy,
-    MonitorLedgerState, PriorJudgmentRecord, PriorSnapshot, apply_calibrated_policy,
-    beta_shrunk_prior_delta, read_managed_policy_from_toml, rollback_managed_policy,
-    run_calibration_from_bytes, verify_supermartingale_ville_bound,
+    CURRENT_PRIOR_POLICY_VERSION, CalibrationArtifact, CalibrationCandidateInput,
+    CalibrationCaseInput, CalibrationSplit, CompositeRiskAccumulator, FinalizedMonitorUnit,
+    LearningError, ManagedRankingPolicy, MonitorLedgerState, PriorJudgmentRecord, PriorSnapshot,
+    apply_calibrated_policy, beta_shrunk_prior_delta, current_prior_delta,
+    read_managed_policy_from_toml, rollback_managed_policy, run_calibration_from_bytes,
+    verify_supermartingale_ville_bound,
 };
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
@@ -25,7 +26,7 @@ fn sample_calibration_artifact() -> CalibrationArtifact {
             skill_id: "sk-useful".into(),
             content_hash: "blake3:1111111111111111111111111111111111111111111111111111111111111111"
                 .into(),
-            policy_version: "jev.rerank.v1".into(),
+            policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
             phase: Some("debugging".into()),
             useful: idx < 22,
             label_source: "independent_judgment".into(),
@@ -129,7 +130,7 @@ fn sample_calibration_artifact() -> CalibrationArtifact {
 
     CalibrationArtifact {
         schema_version: 1,
-        policy_version: "jev.rerank.v1".into(),
+        policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
         min_split_cases: 3,
         unfinished_cases: 0,
         training_judgments,
@@ -159,7 +160,7 @@ fn calibration_and_supermartingale() {
         event_id: "ev-1".into(),
         skill_id: "sk-1".into(),
         content_hash: "blake3:1111".into(),
-        policy_version: "jev.rerank.v1".into(),
+        policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
         phase: None,
         useful: true,
         label_source: "observed_load".into(),
@@ -176,7 +177,7 @@ fn calibration_and_supermartingale() {
             event_id: "ev-past".into(),
             skill_id: "sk-1".into(),
             content_hash: "blake3:1111".into(),
-            policy_version: "jev.rerank.v1".into(),
+            policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
             phase: Some("debugging".into()),
             useful: true,
             label_source: "independent_judgment".into(),
@@ -186,7 +187,7 @@ fn calibration_and_supermartingale() {
             event_id: "ev-future".into(),
             skill_id: "sk-1".into(),
             content_hash: "blake3:1111".into(),
-            policy_version: "jev.rerank.v1".into(),
+            policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
             phase: Some("debugging".into()),
             useful: false,
             label_source: "independent_judgment".into(),
@@ -194,10 +195,12 @@ fn calibration_and_supermartingale() {
         },
     ];
     let snap_early = PriorSnapshot::from_judgments(&mixed_ts, 200).unwrap();
-    assert!(snap_early.prior_delta("sk-1", "blake3:1111", "jev.rerank.v1", None) > 0.0);
+    assert!(
+        snap_early.prior_delta("sk-1", "blake3:1111", CURRENT_PRIOR_POLICY_VERSION, None) > 0.0
+    );
     // Different content_hash or policy_version backs off to 0.0.
     assert_eq!(
-        snap_early.prior_delta("sk-1", "blake3:changed", "jev.rerank.v1", None),
+        snap_early.prior_delta("sk-1", "blake3:changed", CURRENT_PRIOR_POLICY_VERSION, None),
         0.0
     );
 
@@ -252,11 +255,10 @@ fn calibration_and_supermartingale() {
         .unwrap()
         .expect("expected active prior_snapshot.json when w_prior > 0");
     assert!(
-        active_snap.prior_delta(
+        current_prior_delta(
+            &active_snap,
             "sk-useful",
-            "blake3:1111111111111111111111111111111111111111111111111111111111111111",
-            "jev.rerank.v1",
-            Some("debugging")
+            "blake3:1111111111111111111111111111111111111111111111111111111111111111"
         ) > 0.45,
         "persisted active prior snapshot must reproduce positive shrunk delta"
     );

@@ -12,6 +12,12 @@
 
 ### Fixed
 
+- Calibration validates complete rerank distributions, explicit eligibility and
+  stage evidence, numeric bounds, and unique skill/prior identities before policy
+  promotion. It uses the production scoring implementation and refuses shortlist
+  changes that the recorded answers cannot evaluate. Calibration uses the same
+  pooled prior policy as live ranking, rejecting incompatible prior experiments
+  while retaining threshold tuning for historical evidence.
 - Queued blocking work rechecks cancellation and its work deadline before
   starting filesystem, regex or SQLite callbacks. Work that already started
   still drains, and late results remain withheld.
