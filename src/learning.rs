@@ -533,6 +533,27 @@ impl ManagedRankingPolicy {
     }
 
     pub fn digest(&self) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"sr.managed-ranking-policy.v2\0");
+        for value in [
+            self.gate_threshold,
+            self.fit_threshold,
+            self.w_fit,
+            self.w_prior,
+            self.w_phase,
+        ] {
+            // Signed zero has identical policy behavior and compares equal.
+            let bits = if value == 0.0 { 0 } else { value.to_bits() };
+            hasher.update(&bits.to_le_bytes());
+        }
+        hasher.update(&self.top_k.to_le_bytes());
+        hasher.update(&self.shortlist_m.to_le_bytes());
+        hasher.finalize().to_hex().to_string()
+    }
+
+    /// Verify existing revision receipts without using their rounded digest
+    /// to decide whether today's scalar policy still matches the receipt.
+    fn legacy_digest(&self) -> String {
         let canonical = format!(
             "v1|gate={:.6}|fit={:.6}|w_fit={:.6}|w_prior={:.6}|w_phase={:.6}|k={}|m={}",
             self.gate_threshold,
@@ -1148,6 +1169,183 @@ pub struct PolicyRevisionRecord {
     pub applied_prior_snapshot: Option<SerializedPriorSnapshot>,
 }
 
+fn validate_revision_id(revision_id: &str) -> Result<(), LearningError> {
+    if revision_id.trim().is_empty()
+        || revision_id.len() > 128
+        || revision_id.contains('/')
+        || revision_id.contains('\\')
+        || revision_id.contains("..")
+    {
+        return Err(LearningError::MalformedInput(
+            "invalid policy revision identifier".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn canonical_prior_snapshot(
+    raw: Option<&SerializedPriorSnapshot>,
+) -> Result<Option<SerializedPriorSnapshot>, LearningError> {
+    raw.map(|raw| PriorSnapshot::from_serialized(raw.clone()))
+        .transpose()
+        .map(|snapshot| {
+            snapshot
+                .filter(|snapshot| !snapshot.is_empty())
+                .map(|snapshot| snapshot.to_serialized())
+        })
+}
+
+fn applied_revision_prior(
+    record: &PolicyRevisionRecord,
+) -> Result<Option<SerializedPriorSnapshot>, LearningError> {
+    if record.applied_policy.w_prior == 0.0 {
+        return Ok(None);
+    }
+    // Older apply code left the previous snapshot active when the report had
+    // no snapshot. New exact-digest receipts record an intentional empty prior.
+    let legacy = record.expected_managed_digest != record.applied_policy.digest()
+        && record.expected_managed_digest == record.applied_policy.legacy_digest();
+    let raw = if legacy && record.applied_prior_snapshot.is_none() {
+        record.previous_prior_snapshot.as_ref()
+    } else {
+        record.applied_prior_snapshot.as_ref()
+    };
+    canonical_prior_snapshot(raw)
+}
+
+fn read_policy_revision(
+    revision_id: &str,
+    state_dir: &Path,
+) -> Result<Option<PolicyRevisionRecord>, LearningError> {
+    validate_revision_id(revision_id)?;
+    let path = state_dir
+        .join("policy-revisions")
+        .join(format!("{revision_id}.json"));
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(LearningError::Storage(error.to_string())),
+        Ok(_) => {}
+    }
+    let text = read_bounded_regular_file_string(&path, CONFIG_FILE_BYTES.max(), "policy revision")?;
+    let value = strict_json(&text)
+        .map_err(|_| LearningError::IncompatibleRevision("malformed revision JSON".into()))?;
+    let record: PolicyRevisionRecord = serde_json::from_value(value).map_err(|error| {
+        LearningError::IncompatibleRevision(format!("incompatible revision schema: {error}"))
+    })?;
+    if record.schema_version != POLICY_REVISION_SCHEMA_VERSION || record.revision_id != revision_id
+    {
+        return Err(LearningError::IncompatibleRevision(
+            "policy revision schema or embedded identifier does not match".into(),
+        ));
+    }
+    record.previous_policy.validate()?;
+    record.applied_policy.validate()?;
+    if record.applied_policy.digest() != record.expected_managed_digest
+        && record.applied_policy.legacy_digest() != record.expected_managed_digest
+    {
+        return Err(LearningError::IncompatibleRevision(
+            "recorded revision digest mismatch".into(),
+        ));
+    }
+    // Both snapshots must be usable before any configuration replacement.
+    canonical_prior_snapshot(record.previous_prior_snapshot.as_ref())?;
+    canonical_prior_snapshot(record.applied_prior_snapshot.as_ref())?;
+    Ok(Some(record))
+}
+
+/// Serialize cooperating apply/rollback operations for this configuration.
+/// External editors do not participate; the final content check detects edits
+/// seen before replacement, but rename is not filesystem compare-and-swap.
+struct PolicyMutationLock {
+    _flock: nix::fcntl::Flock<fs::File>,
+}
+
+impl PolicyMutationLock {
+    fn acquire(config_path: &Path) -> Result<Self, LearningError> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let parent = config_path.parent().ok_or_else(|| {
+            LearningError::Storage("configuration has no parent directory".into())
+        })?;
+        ensure_private_dir(parent)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK)
+            .open(config_path.with_extension("toml.sr-policy-lock"))
+            .map_err(|error| LearningError::Storage(format!("open policy lock: {error}")))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| LearningError::Storage(error.to_string()))?;
+        if !metadata.is_file()
+            || metadata.uid() != nix::unistd::geteuid().as_raw()
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(LearningError::Storage(
+                "policy lock must be an owner-only regular file".into(),
+            ));
+        }
+        let flock = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+            .map_err(|_| {
+                LearningError::PolicyConflict(
+                    "another policy apply or rollback is in progress".into(),
+                )
+            })?;
+        Ok(Self { _flock: flock })
+    }
+}
+
+fn publish_revision_file(path: &Path, bytes: &[u8]) -> Result<(), LearningError> {
+    crate::storage::export_private_atomic(
+        path,
+        bytes,
+        crate::storage::ExportConfig {
+            max_bytes: CONFIG_FILE_BYTES.max(),
+        },
+    )
+    .map_err(|error| match error {
+        crate::storage::ExportError::TargetAlreadyExists(_) => LearningError::PolicyConflict(
+            "policy revision or backup already exists; refusing to replace rollback history".into(),
+        ),
+        crate::storage::ExportError::Oversized { len, max } => {
+            LearningError::OversizedInput { len, max }
+        }
+        error => LearningError::Storage(error.to_string()),
+    })
+}
+
+fn publish_revision_backup(path: &Path, bytes: &[u8]) -> Result<(), LearningError> {
+    match publish_revision_file(path, bytes) {
+        Err(error @ LearningError::PolicyConflict(_)) => {
+            // A previous attempt may have published only the backup. Reuse
+            // identical bytes; never replace a different or non-regular file.
+            let existing =
+                read_bounded_regular_file_string(path, CONFIG_FILE_BYTES.max(), "policy backup")?;
+            if existing.as_bytes() == bytes {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+        result => result,
+    }
+}
+
+fn replace_active_prior(
+    state_dir: &Path,
+    snapshot: Option<&SerializedPriorSnapshot>,
+) -> Result<(), LearningError> {
+    if let Some(raw) = snapshot {
+        save_active_prior_snapshot(state_dir, &PriorSnapshot::from_serialized(raw.clone())?)
+    } else if state_dir.join("prior_snapshot.json").exists() {
+        save_active_prior_snapshot(state_dir, &PriorSnapshot::default())
+    } else {
+        Ok(())
+    }
+}
+
 fn ensure_private_dir(path: &Path) -> Result<(), LearningError> {
     #[cfg(unix)]
     {
@@ -1304,19 +1502,33 @@ fn toml_as_f64(value: &toml::Value) -> Option<f64> {
 pub fn read_managed_policy_from_toml(
     config_path: &Path,
 ) -> Result<(toml::Table, ManagedRankingPolicy), LearningError> {
-    if !config_path.exists() {
-        return Ok((toml::Table::new(), ManagedRankingPolicy::BASELINE));
+    parse_managed_policy_from_toml(&read_configuration_text(config_path)?)
+}
+
+fn read_configuration_text(config_path: &Path) -> Result<String, LearningError> {
+    match fs::symlink_metadata(config_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(LearningError::Storage(error.to_string())),
+        Ok(_) => {
+            read_bounded_regular_file_string(config_path, CONFIG_FILE_BYTES.max(), "configuration")
+        }
     }
-    let text =
-        read_bounded_regular_file_string(config_path, CONFIG_FILE_BYTES.max(), "configuration")?;
-    let root: toml::Table = toml::from_str(&text)
+}
+
+fn parse_managed_policy_from_toml(
+    text: &str,
+) -> Result<(toml::Table, ManagedRankingPolicy), LearningError> {
+    let root: toml::Table = toml::from_str(text)
         .map_err(|e| LearningError::MalformedInput(format!("invalid config.toml: {e}")))?;
     for child in root.values() {
         check_toml_depth(child, 1, CONFIG_FILE_DEPTH.max())?;
     }
 
     let mut policy = ManagedRankingPolicy::BASELINE;
-    if let Some(toml::Value::Table(ranking)) = root.get("ranking") {
+    if let Some(ranking) = root.get("ranking") {
+        let ranking = ranking.as_table().ok_or_else(|| {
+            LearningError::MalformedInput("[ranking] in config.toml is not a table".into())
+        })?;
         if let Some(v) = ranking
             .get("gate")
             .or_else(|| ranking.get("gate_threshold"))
@@ -1369,12 +1581,7 @@ fn write_managed_policy_to_toml(
     expected_base_digest: Option<&crate::identity::ContentHash>,
 ) -> Result<(), LearningError> {
     policy.validate()?;
-    let current_bytes = if config_path.exists() {
-        read_bounded_regular_file_string(config_path, CONFIG_FILE_BYTES.max(), "configuration")?
-            .into_bytes()
-    } else {
-        Vec::new()
-    };
+    let current_bytes = read_configuration_text(config_path)?.into_bytes();
     let current_digest = crate::identity::ContentHash::from_bytes(&current_bytes);
     if let Some(expected) = expected_base_digest
         && &current_digest != expected
@@ -1446,6 +1653,15 @@ pub fn apply_calibrated_policy(
     if !report.promotable {
         return Err(LearningError::NotPromotable(report.promotion_reason));
     }
+    validate_revision_id(&report.revision_id)?;
+    report.selected_policy.validate()?;
+    let captured_prior = canonical_prior_snapshot(report.prior_snapshot.as_ref())?;
+    let applied_prior_snapshot = if report.selected_policy.w_prior > 0.0 {
+        captured_prior
+    } else {
+        None
+    };
+    let _lock = PolicyMutationLock::acquire(config_path)?;
     // Check if an active sequential monitor has alarmed or been invalidated.
     let monitor_path = state_dir.join("monitor_state.json");
     if monitor_path.exists() {
@@ -1458,52 +1674,82 @@ pub fn apply_calibrated_policy(
         }
     }
 
-    let base_bytes = if config_path.exists() {
-        read_bounded_regular_file_string(config_path, CONFIG_FILE_BYTES.max(), "configuration")?
-            .into_bytes()
-    } else {
-        Vec::new()
-    };
-    let base_digest = crate::identity::ContentHash::from_bytes(&base_bytes);
-    let (root_table, current_policy) = read_managed_policy_from_toml(config_path)?;
-    let previous_prior_snapshot =
+    let base_text = read_configuration_text(config_path)?;
+    let base_digest = crate::identity::ContentHash::from_bytes(base_text.as_bytes());
+    let (root_table, current_policy) = parse_managed_policy_from_toml(&base_text)?;
+    let current_prior_snapshot =
         load_active_prior_snapshot(state_dir)?.map(|snap| snap.to_serialized());
-
-    let revisions_dir = state_dir.join("policy-revisions");
-    ensure_private_dir(&revisions_dir)?;
-    if !base_bytes.is_empty() {
-        let backup_path = revisions_dir.join(format!("{}.bak.toml", report.revision_id));
-        write_private_atomic(&backup_path, &base_bytes)?;
-    }
-
-    let rev_path = revisions_dir.join(format!("{}.json", report.revision_id));
-    let record = PolicyRevisionRecord {
-        schema_version: POLICY_REVISION_SCHEMA_VERSION,
-        revision_id: report.revision_id.clone(),
-        evaluation_digest: report.evaluation_digest.clone(),
-        previous_policy: current_policy,
-        applied_policy: report.selected_policy.clone(),
-        expected_managed_digest: report.selected_policy.digest(),
-        previous_prior_snapshot,
-        applied_prior_snapshot: report.prior_snapshot.clone(),
-    };
-    let rev_bytes =
-        serde_json::to_vec_pretty(&record).map_err(|e| LearningError::Storage(e.to_string()))?;
-    write_private_atomic(&rev_path, &rev_bytes)?;
-    if report.selected_policy.w_prior > 0.0 {
-        if let Some(raw_snap) = &report.prior_snapshot {
-            let snap = PriorSnapshot::from_serialized(raw_snap.clone())?;
-            save_active_prior_snapshot(state_dir, &snap)?;
+    ensure_private_dir(state_dir)?;
+    if let Some(record) = read_policy_revision(&report.revision_id, state_dir)? {
+        let recorded_applied_prior = applied_revision_prior(&record)?;
+        let previous_prior = canonical_prior_snapshot(record.previous_prior_snapshot.as_ref())?;
+        if record.evaluation_digest != report.evaluation_digest
+            || record.applied_policy != report.selected_policy
+            || recorded_applied_prior != applied_prior_snapshot
+        {
+            return Err(LearningError::PolicyConflict(
+                "revision identifier already records different policy or prior evidence".into(),
+            ));
         }
-    } else if state_dir.join("prior_snapshot.json").exists() {
-        save_active_prior_snapshot(state_dir, &PriorSnapshot::default())?;
+        if current_policy == record.applied_policy
+            && current_prior_snapshot == recorded_applied_prior
+        {
+            report.mode = "applied".to_owned();
+            report.applied = true;
+            return Ok(report);
+        }
+        // An interrupted apply/rollback may leave either exact recorded
+        // endpoint in each file. Resume only those known states, retaining
+        // the original receipt and backup; never adopt a third-party change.
+        if (current_policy != record.previous_policy && current_policy != record.applied_policy)
+            || (current_prior_snapshot != previous_prior
+                && current_prior_snapshot != recorded_applied_prior)
+        {
+            return Err(LearningError::PolicyConflict(
+                "active policy or priors differ from this revision's recorded states".into(),
+            ));
+        }
+    } else {
+        let record = PolicyRevisionRecord {
+            schema_version: POLICY_REVISION_SCHEMA_VERSION,
+            revision_id: report.revision_id.clone(),
+            evaluation_digest: report.evaluation_digest.clone(),
+            previous_policy: current_policy,
+            applied_policy: report.selected_policy.clone(),
+            expected_managed_digest: report.selected_policy.digest(),
+            previous_prior_snapshot: current_prior_snapshot,
+            applied_prior_snapshot: applied_prior_snapshot.clone(),
+        };
+        let rev_bytes = serde_json::to_vec_pretty(&record)
+            .map_err(|e| LearningError::Storage(e.to_string()))?;
+        if rev_bytes.len() > CONFIG_FILE_BYTES.max() {
+            return Err(LearningError::OversizedInput {
+                len: rev_bytes.len(),
+                max: CONFIG_FILE_BYTES.max(),
+            });
+        }
+        let revisions_dir = state_dir.join("policy-revisions");
+        ensure_private_dir(&revisions_dir)?;
+        publish_revision_backup(
+            &revisions_dir.join(format!("{}.bak.toml", report.revision_id)),
+            base_text.as_bytes(),
+        )?;
+        publish_revision_file(
+            &revisions_dir.join(format!("{}.json", report.revision_id)),
+            &rev_bytes,
+        )?;
     }
+
+    // Check configuration conflicts before changing active priors. These are
+    // separate file replacements, not a cross-file atomic transaction. The
+    // immutable receipt permits retry or rollback of their known endpoints.
     write_managed_policy_to_toml(
         config_path,
         root_table,
         &report.selected_policy,
         Some(&base_digest),
     )?;
+    replace_active_prior(state_dir, applied_prior_snapshot.as_ref())?;
     report.mode = "applied".to_owned();
     report.applied = true;
     Ok(report)
@@ -1526,59 +1772,31 @@ pub fn rollback_managed_policy(
     config_path: &Path,
     state_dir: &Path,
 ) -> Result<PolicyRollbackReport, LearningError> {
-    if revision_id.trim().is_empty()
-        || revision_id.contains('/')
-        || revision_id.contains('\\')
-        || revision_id.contains("..")
-    {
-        return Err(LearningError::MalformedInput(
-            "invalid policy revision identifier".into(),
-        ));
-    }
-    let rev_path = state_dir
-        .join("policy-revisions")
-        .join(format!("{revision_id}.json"));
-    if !rev_path.exists() {
-        return Err(LearningError::IncompatibleRevision(format!(
-            "policy revision {revision_id} does not exist"
-        )));
-    }
-    let text =
-        read_bounded_regular_file_string(&rev_path, CONFIG_FILE_BYTES.max(), "policy revision")?;
-    let val = strict_json(&text)
-        .map_err(|_| LearningError::IncompatibleRevision("malformed revision JSON".into()))?;
-    let record: PolicyRevisionRecord = serde_json::from_value(val).map_err(|e| {
-        LearningError::IncompatibleRevision(format!("incompatible revision schema: {e}"))
+    validate_revision_id(revision_id)?;
+    // Preview remains read-only, including when no lock file exists yet.
+    let _lock = apply
+        .then(|| PolicyMutationLock::acquire(config_path))
+        .transpose()?;
+    let record = read_policy_revision(revision_id, state_dir)?.ok_or_else(|| {
+        LearningError::IncompatibleRevision(format!("policy revision {revision_id} does not exist"))
     })?;
-    if record.schema_version != POLICY_REVISION_SCHEMA_VERSION {
-        return Err(LearningError::IncompatibleRevision(format!(
-            "unsupported policy revision schema_version {}",
-            record.schema_version
-        )));
-    }
-    record.previous_policy.validate()?;
-    record.applied_policy.validate()?;
-    if record.applied_policy.digest() != record.expected_managed_digest {
-        return Err(LearningError::IncompatibleRevision(
-            "recorded revision digest mismatch".into(),
+    let previous_prior = canonical_prior_snapshot(record.previous_prior_snapshot.as_ref())?;
+    let applied_prior = applied_revision_prior(&record)?;
+    let current_prior = load_active_prior_snapshot(state_dir)?.map(|snap| snap.to_serialized());
+    let base_text = read_configuration_text(config_path)?;
+    let base_digest = crate::identity::ContentHash::from_bytes(base_text.as_bytes());
+    let (root_table, current_policy) = parse_managed_policy_from_toml(&base_text)?;
+    let applied_policy_matches = current_policy == record.applied_policy;
+    let interrupted_rollback = current_policy == record.previous_policy
+        && current_prior == applied_prior
+        && current_prior != previous_prior;
+    if (!applied_policy_matches && !interrupted_rollback)
+        || (current_prior != applied_prior && current_prior != previous_prior)
+    {
+        return Err(LearningError::PolicyConflict(
+            "current policy or priors do not match this revision's exact applied or recoverable states; refusing conflicting rollback"
+                .into(),
         ));
-    }
-
-    let base_bytes = if config_path.exists() {
-        read_bounded_regular_file_string(config_path, CONFIG_FILE_BYTES.max(), "configuration")?
-            .into_bytes()
-    } else {
-        Vec::new()
-    };
-    let base_digest = crate::identity::ContentHash::from_bytes(&base_bytes);
-    let (root_table, current_policy) = read_managed_policy_from_toml(config_path)?;
-    if current_policy.digest() != record.expected_managed_digest {
-        return Err(LearningError::PolicyConflict(format!(
-            "current managed ranking policy digest ({}) does not match revision {} expected digest ({}); refusing conflicting rollback",
-            current_policy.digest(),
-            revision_id,
-            record.expected_managed_digest
-        )));
     }
 
     let preserved_unrelated_sections: Vec<String> = root_table
@@ -1594,17 +1812,7 @@ pub fn rollback_managed_policy(
             &record.previous_policy,
             Some(&base_digest),
         )?;
-        match record.previous_prior_snapshot {
-            Some(raw_snap) if record.previous_policy.w_prior > 0.0 => {
-                let snap = PriorSnapshot::from_serialized(raw_snap)?;
-                save_active_prior_snapshot(state_dir, &snap)?;
-            }
-            _ => {
-                if state_dir.join("prior_snapshot.json").exists() {
-                    save_active_prior_snapshot(state_dir, &PriorSnapshot::default())?;
-                }
-            }
-        }
+        replace_active_prior(state_dir, previous_prior.as_ref())?;
     }
 
     Ok(PolicyRollbackReport {

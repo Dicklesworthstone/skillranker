@@ -4,6 +4,8 @@
   "tier": "rust-product-integration",
   "targets": [
     "learning_contract",
+    "learning_evidence_contract",
+    "learning_apply_contract",
     "p8_gate"
   ],
   "cases": [

@@ -1256,6 +1256,14 @@ digest, and conflict checks. It preserves current credentials, networking
 authorization, hook installation, feedback, and unrelated settings; it does not
 replace the entire configuration with an old file.
 
+Repeated application preserves the original revision and backup. An unchanged
+active policy and prior snapshot make the same apply idempotent; conflicting
+scalar values or prior evidence are refused. Existing revision receipts remain
+readable. Configuration and priors have separate publication points: if an update
+stops between them, retry or rollback can complete the recorded transition when
+the files still match its known previous or applied states. This recovery does
+not make the two files a single atomic transaction.
+
 `sr gaps` reports measured coverage and retrieval signals from retained ledger
 history or a supplied observation file. Missing estimates remain unknown: a
 high-need/low-fit signal requires both measured scores and explicitly complete

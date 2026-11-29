@@ -12,6 +12,12 @@
 
 ### Fixed
 
+- Calibration apply preserves immutable original revision and backup files on
+  retry. Managed-policy fingerprints retain exact scalar values, and rollback
+  still reads legacy receipts while detecting small conflicting edits. Apply and
+  rollback serialize cooperating writers, check configuration conflicts before
+  prior changes, and recover known interrupted states without accepting unrelated
+  policy or prior changes. The two files remain separate crash boundaries.
 - Claude hook redelivery recognizes a recorded prompt through native `promptId`
   even when its transcript UUID differs. The bounded in-memory context retains one
   stable prompt identity without rewriting the transcript; ambiguous associations,
