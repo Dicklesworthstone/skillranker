@@ -1943,6 +1943,15 @@ pub fn apply_calibrated_policy(
             ));
         }
     } else {
+        // A calibration only establishes improvement over the policy it
+        // evaluated. Do not replace a different active policy on that claim.
+        // Existing receipts above still permit their exact retry/recovery states.
+        if current_policy != report.baseline_policy {
+            return Err(LearningError::PolicyConflict(
+                "active managed policy differs from the evaluated baseline; this report does not establish improvement over the active policy"
+                    .into(),
+            ));
+        }
         let record = PolicyRevisionRecord {
             schema_version: POLICY_REVISION_SCHEMA_VERSION,
             revision_id: report.revision_id.clone(),

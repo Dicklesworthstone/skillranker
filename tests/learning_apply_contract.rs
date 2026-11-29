@@ -473,3 +473,74 @@ fn policy_lock_refuses_busy_or_symlink_targets_before_mutating_state() {
     assert_eq!(fs::read_to_string(&home.config).unwrap(), ORIGINAL);
     assert!(!home.revision(&report).exists());
 }
+
+#[test]
+fn new_revision_cannot_replace_a_policy_missing_from_its_evaluation() {
+    let home = Home::new("learning-unevaluated-active-policy");
+    let active = ManagedRankingPolicy {
+        gate_threshold: 0.35,
+        ..ManagedRankingPolicy::BASELINE
+    };
+    let selected = ManagedRankingPolicy {
+        gate_threshold: 0.45,
+        ..ManagedRankingPolicy::BASELINE
+    };
+    let mut cases = Vec::new();
+    for (split, timestamp) in [("training", 100), ("validation", 200), ("holdout", 300)] {
+        for (name, gate, acceptable, near_miss) in [
+            ("positive", 0.4, vec!["target"], false),
+            ("negative", 0.32, vec![], false),
+            ("near", 0.33, vec![], true),
+        ] {
+            cases.push(json!({
+                "case_id":format!("{split}-{name}"), "family_id":format!("{split}-{name}"),
+                "split":split, "timestamp_unix_ms":timestamp, "near_miss":near_miss,
+                "acceptable_skills":acceptable, "needs_skill_gate":gate,
+                "stage2_present":true, "none_probability":0.1,
+                "candidates":[
+                    {"skill_id":"target", "content_hash":"revision-a", "eligible":true,
+                     "rerank_probability":0.6, "fit":0.6, "phase_match":0.0},
+                    {"skill_id":"decoy", "content_hash":"revision-b", "eligible":true,
+                     "rerank_probability":0.3, "fit":0.5, "phase_match":0.0}
+                ]
+            }));
+        }
+    }
+    let mut artifact = json!({
+        "schema_version":2, "policy_version":CURRENT_PRIOR_POLICY_VERSION,
+        "min_split_cases":3, "candidate_policies":[selected], "cases":cases
+    });
+    let report = run_calibration_from_bytes(&serde_json::to_vec(&artifact).unwrap()).unwrap();
+    assert!(report.promotable);
+    assert_eq!(report.baseline_validation.total_loss, 4);
+    assert_eq!(report.selected_validation.total_loss, 1);
+    // The already-active gate scores zero on exactly the same evidence.
+    artifact["candidate_policies"] = json!([active]);
+    let active_evaluation =
+        run_calibration_from_bytes(&serde_json::to_vec(&artifact).unwrap()).unwrap();
+    assert_eq!(active_evaluation.selected_validation.total_loss, 0);
+    assert_eq!(active_evaluation.selected_policy, active);
+
+    set_policy(&home.config, &active);
+    save_active_prior_snapshot(&home.state, &prior("inactive-history")).unwrap();
+    let config = fs::read(&home.config).unwrap();
+    let prior_bytes = fs::read(home.state.join("prior_snapshot.json")).unwrap();
+    assert!(matches!(
+        apply_calibrated_policy(report.clone(), &home.config, &home.state),
+        Err(LearningError::PolicyConflict(reason)) if reason.contains("evaluated baseline")
+    ));
+    assert_eq!(fs::read(&home.config).unwrap(), config);
+    assert_eq!(
+        fs::read(home.state.join("prior_snapshot.json")).unwrap(),
+        prior_bytes
+    );
+    assert!(!home.revision(&report).exists());
+    assert!(!home.backup(&report).exists());
+
+    set_policy(&home.config, &report.baseline_policy);
+    assert!(
+        apply_calibrated_policy(report, &home.config, &home.state)
+            .unwrap()
+            .applied
+    );
+}
