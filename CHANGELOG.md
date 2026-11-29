@@ -12,6 +12,10 @@
 
 ### Fixed
 
+- Live ranking applies configured phase weights to the full validated phase mass
+  of each skill's distinct declared phases. One pinned prior snapshot supplies
+  both live scoring and saved replay inputs; a prior change during inference
+  withholds the superseded recommendation while retaining provider usage.
 - Calibration validates complete rerank distributions, explicit eligibility and
   stage evidence, numeric bounds, and unique skill/prior identities before policy
   promotion. It uses the production scoring implementation and refuses shortlist

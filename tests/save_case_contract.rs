@@ -28,18 +28,21 @@
 
 mod support;
 
+use asupersync::Cx;
 use asupersync::tls::Certificate;
 use serde_json::{Value, json};
 use skillranker::config::ConfigSources;
 use skillranker::context::source::SourceOptions;
 use skillranker::effects::{EffectGate, Scope};
-use skillranker::jev::client::{JevClient, JevTransport};
+use skillranker::jev::OriginScopedCredential;
+use skillranker::jev::client::{JevClient, JevTransport, TransportFuture};
+use skillranker::jev::codec::{Question, Request};
 use skillranker::jev::endpoint::EndpointConfig;
 use skillranker::limits::DurationMillis;
 use skillranker::output::OutputKind;
 use skillranker::output::{GateStatus, RunStatus};
 use skillranker::pipeline::{RankArgs, execute_pipeline};
-use skillranker::privacy::EffectFlags;
+use skillranker::privacy::{EffectFlags, NetworkConsent};
 use skillranker::replay::frozen::FrozenReplayInputs;
 use skillranker::replay::{ReplayCase, ReplayPolicy, execute_replay};
 use skillranker::roster::LocalPath;
@@ -236,6 +239,16 @@ fn rank_with_args(
     args: RankArgs,
     total_ms: u64,
 ) -> Result<Value, (u8, &'static str, Option<Value>)> {
+    let client = provider.map(|p| p.client());
+    let transport = client.as_ref().map(|c| c as &dyn JevTransport);
+    rank_with_transport(transport, args, total_ms)
+}
+
+fn rank_with_transport(
+    transport: Option<&dyn JevTransport>,
+    args: RankArgs,
+    total_ms: u64,
+) -> Result<Value, (u8, &'static str, Option<Value>)> {
     let clock = EntryClock::capture_with(
         DurationMillis::new("save-case-total", total_ms, 30_000).unwrap(),
         DurationMillis::new("save-case-cleanup", 200, 30_000).unwrap(),
@@ -243,8 +256,6 @@ fn rank_with_args(
     .unwrap();
     let invocation = ProcessInvocation::from_clock(clock).unwrap();
     let cx = invocation.request_cx().unwrap();
-    let client = provider.map(|p| p.client());
-    let transport = client.as_ref().map(|c| c as &dyn JevTransport);
     let result = invocation
         .runtime()
         .block_on(async { execute_pipeline(&invocation, &cx, args, transport).await });
@@ -616,6 +627,299 @@ fn make_pipeline_args(root: &Path, save_case: Option<PathBuf>) -> RankArgs {
         output_table: false,
         dry_run: false,
         save_case,
+    }
+}
+
+/// The provider favors beta slightly. Alpha covers two non-winning phases,
+/// whose combined mass is larger than the dominant planning phase's mass.
+#[derive(Default)]
+struct WeightedProvider {
+    calls: AtomicU64,
+    on_rerank: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl JevTransport for WeightedProvider {
+    fn send<'a>(
+        &'a self,
+        request: &'a Request,
+        _credential: Option<&'a OriginScopedCredential>,
+        _consent: NetworkConsent,
+        _cx: &'a Cx,
+        _clock: &'a EntryClock,
+    ) -> TransportFuture<'a> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if request.questions().contains_key("rerank")
+                && let Some(mutate) = &self.on_rerank
+            {
+                mutate();
+            }
+            let mut answers = serde_json::Map::new();
+            for (key, question) in request.questions() {
+                let answer = match question {
+                    Question::Choice { criteria, .. } => {
+                        let probabilities: serde_json::Map<String, Value> = criteria
+                            .iter()
+                            .map(|(option, description)| {
+                                let probability = if key == "phase" {
+                                    match option.as_str() {
+                                        "debugging" => 0.35,
+                                        "testing" => 0.25,
+                                        "planning" => 0.40,
+                                        _ => 0.0,
+                                    }
+                                } else if option == "__none__" {
+                                    0.10
+                                } else if description.contains("alpha") {
+                                    0.44
+                                } else {
+                                    assert!(description.contains("beta"));
+                                    0.46
+                                };
+                                (option.clone(), json!(probability))
+                            })
+                            .collect();
+                        let choice = probabilities
+                            .iter()
+                            .max_by(|a, b| a.1.as_f64().unwrap().total_cmp(&b.1.as_f64().unwrap()))
+                            .unwrap()
+                            .0;
+                        json!({"type":"choice", "choice":choice,
+                            "probabilities":probabilities, "confidence":0.8})
+                    }
+                    Question::Noul { .. } => json!({"type":"noul", "noul":
+                        if key == "gate::context_suffices" { 0.1 } else { 0.8 }}),
+                };
+                answers.insert(key.clone(), answer);
+            }
+            Ok(request
+                .decode_response(
+                    &serde_json::to_vec(&json!({
+                        "model":"jev-test", "answers":answers,
+                        "usage":{"input_tokens":100, "output_tokens":20}
+                    }))
+                    .unwrap(),
+                )
+                .unwrap())
+        })
+    }
+}
+
+fn weighted_fixture(name: &str, phase_weight: f64, prior_weight: f64) -> (PathBuf, RankArgs) {
+    let root = temp_workspace(name);
+    for (name, phases) in [
+        ("alpha", "[debugging, testing, debugging, unknown-phase]"),
+        ("beta", "[planning]"),
+    ] {
+        write_skill(&root, name, "Helps with the current task.");
+        fs::write(
+            root.join(format!("workspace/.claude/skills/{name}/SKILL.md")),
+            format!("---\nname: {name}\ndescription: Helps with the current task.\nphases: {phases}\n---\nBody.\n"),
+        ).unwrap();
+    }
+    write_context_file(&root, "weighted-session", "Investigate the failing tests");
+    fs::write(
+        root.join("config/config.toml"),
+        format!("[ranking]\nw_phase = {phase_weight}\nw_prior = {prior_weight}\n"),
+    )
+    .unwrap();
+    let mut args = make_pipeline_args(&root, Some(root.join("workspace/weighted.json")));
+    args.roster_file = Some(write_authorized_roster(&root, &["alpha", "beta"]));
+    (root, args)
+}
+
+fn positive_prior(root: &Path, name: &str) -> skillranker::learning::PriorSnapshot {
+    use skillranker::identity::{ContentHash, LogicalSkillKey, SkillId, SourceId};
+    use skillranker::learning::{
+        CURRENT_PRIOR_POLICY_VERSION, PooledPriorCell, PriorSnapshot, SerializedPriorSnapshot,
+    };
+    use std::os::unix::ffi::OsStrExt;
+    let file = root.join(format!("workspace/.claude/skills/{name}/SKILL.md"));
+    let key = LogicalSkillKey::new(
+        blake3::hash(file.as_os_str().as_bytes())
+            .to_hex()
+            .to_string(),
+    )
+    .unwrap();
+    let id = SkillId::from_source(&SourceId::new("claude_code.project").unwrap(), &key);
+    PriorSnapshot::from_serialized(SerializedPriorSnapshot {
+        schema_version: 1,
+        as_of_unix_ms: unix_ms().saturating_sub(1),
+        pooled: vec![PooledPriorCell {
+            skill_id: id.as_str().into(),
+            content_hash: ContentHash::from_bytes(&fs::read(file).unwrap())
+                .as_str()
+                .into(),
+            policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
+            useful: 100,
+            judged: 100,
+        }],
+        by_phase: Vec::new(),
+    })
+    .unwrap()
+}
+
+#[test]
+fn live_phase_mass_changes_ranking_and_replays_exactly() {
+    let (root, args) = weighted_fixture("phase-weighted", 1.0, 0.0);
+    let provider = WeightedProvider::default();
+    let output = rank_with_transport(Some(&provider), args, 5000).unwrap();
+    assert_eq!(output["skills"][0]["invocation_name"], "alpha");
+    assert_eq!(
+        output["phase"], "planning",
+        "the dominant phase alone would prefer beta"
+    );
+    assert_eq!(provider.calls.load(Ordering::Relaxed), 2);
+
+    let case = ReplayCase::load_from_file(&root.join("workspace/weighted.json")).unwrap();
+    for candidate in &case.captured_request.candidate_options {
+        let numeric = case
+            .frozen_inputs
+            .as_ref()
+            .unwrap()
+            .numeric_inputs
+            .iter()
+            .find(|n| n.skill_id == candidate.skill_id)
+            .unwrap();
+        let expected = if candidate.invocation_name == "alpha" {
+            0.6
+        } else {
+            0.4
+        };
+        assert!(
+            (numeric.phase_match - expected).abs() < 1e-12,
+            "duplicates and unknown phases must not add mass"
+        );
+    }
+    let replay = execute_replay(&case, None).unwrap();
+    assert_eq!(replay.gate_status, GateStatus::Passed);
+    let baseline = execute_replay(
+        &case,
+        Some(&ReplayPolicy {
+            w_phase: Some(0.0),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        baseline.document.as_value()["recomputed"]["skills"][0]["invocation_name"],
+        "beta"
+    );
+}
+
+#[test]
+fn live_prior_snapshot_is_the_numeric_evidence_saved_for_replay() {
+    use skillranker::learning::{
+        CURRENT_PRIOR_POLICY_VERSION, PhasePriorCell, PriorSnapshot, beta_shrunk_prior_delta,
+    };
+    let (root, mut args) = weighted_fixture("prior-weighted", 0.0, 0.5);
+    let mut raw = positive_prior(&root, "alpha").to_serialized();
+    raw.pooled[0].useful = 80;
+    let pooled = &raw.pooled[0];
+    let alpha_id = pooled.skill_id.clone();
+    let content_hash = pooled.content_hash.clone();
+    raw.by_phase.push(PhasePriorCell {
+        skill_id: alpha_id.clone(),
+        content_hash: content_hash.clone(),
+        policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
+        phase: "planning".into(),
+        useful: 1,
+        judged: 20,
+    });
+    let prior = PriorSnapshot::from_serialized(raw).unwrap();
+    // This is a usable, negative phase cell even though pooled evidence is
+    // strongly positive. Production and calibration must use the pooled
+    // contract until phase-specific priors are explicitly supported.
+    assert!(
+        prior.prior_delta(
+            &alpha_id,
+            &content_hash,
+            CURRENT_PRIOR_POLICY_VERSION,
+            Some("planning")
+        ) < 0.0
+    );
+    skillranker::learning::save_active_prior_snapshot(args.ledger_dir.as_ref().unwrap(), &prior)
+        .unwrap();
+    let mut flags = args.gate.policy().flags();
+    flags.no_ledger = false;
+    args.gate = EffectGate::new(flags, Scope::Rank).unwrap();
+    let provider = WeightedProvider::default();
+    let output = rank_with_transport(Some(&provider), args, 5000).unwrap();
+    assert_eq!(output["skills"][0]["invocation_name"], "alpha");
+    let case = ReplayCase::load_from_file(&root.join("workspace/weighted.json")).unwrap();
+    let captured_prior = case
+        .frozen_inputs
+        .as_ref()
+        .unwrap()
+        .numeric_inputs
+        .iter()
+        .find(|input| input.skill_id == alpha_id)
+        .unwrap()
+        .prior_delta;
+    assert_eq!(
+        captured_prior,
+        beta_shrunk_prior_delta(80, 100).unwrap(),
+        "live scoring and replay must capture the exact pooled contribution"
+    );
+    assert_eq!(
+        execute_replay(&case, None).unwrap().gate_status,
+        GateStatus::Passed
+    );
+    let baseline = execute_replay(
+        &case,
+        Some(&ReplayPolicy {
+            w_prior: Some(0.0),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        baseline.document.as_value()["recomputed"]["skills"][0]["invocation_name"],
+        "beta"
+    );
+}
+
+#[test]
+fn replacing_active_priors_during_inference_withholds_the_stale_decision() {
+    let (root, mut args) = weighted_fixture("prior-replaced", 0.0, 0.5);
+    let state_dir = args.ledger_dir.clone().unwrap();
+    skillranker::learning::save_active_prior_snapshot(&state_dir, &positive_prior(&root, "alpha"))
+        .unwrap();
+    let replacement = positive_prior(&root, "beta");
+    let mut flags = args.gate.policy().flags();
+    flags.no_ledger = false;
+    args.gate = EffectGate::new(flags, Scope::Rank).unwrap();
+    let provider = WeightedProvider {
+        on_rerank: Some(Box::new(move || {
+            skillranker::learning::save_active_prior_snapshot(&state_dir, &replacement).unwrap();
+        })),
+        ..Default::default()
+    };
+    let (_, _, output) = rank_with_transport(Some(&provider), args, 5000).unwrap_err();
+    let output = output.expect("incurred provider usage must be retained");
+    assert_eq!(output["error"]["kind"], "superseded");
+    assert_eq!(output["usage"]["requests"], 2);
+    assert_eq!(provider.calls.load(Ordering::Relaxed), 2);
+    assert!(output["skills"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn disabled_ledger_and_stateless_ranking_do_not_apply_persistent_priors() {
+    for no_persist in [false, true] {
+        let (root, mut args) = weighted_fixture("prior-disabled", 0.0, 0.5);
+        skillranker::learning::save_active_prior_snapshot(
+            args.ledger_dir.as_ref().unwrap(),
+            &positive_prior(&root, "alpha"),
+        )
+        .unwrap();
+        let mut flags = args.gate.policy().flags();
+        flags.no_persist = no_persist;
+        flags.no_ledger = !no_persist;
+        flags.save_case = false;
+        args.save_case = None;
+        args.gate = EffectGate::new(flags, Scope::Rank).unwrap();
+        let output = rank_with_transport(Some(&WeightedProvider::default()), args, 5000).unwrap();
+        assert_eq!(output["skills"][0]["invocation_name"], "beta");
     }
 }
 

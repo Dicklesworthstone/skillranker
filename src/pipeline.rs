@@ -2600,6 +2600,31 @@ async fn rank_once(
         })
         .collect();
 
+    // One prior snapshot supplies the entire decision, including a captured
+    // replay. Reloading it after inference could score with different evidence
+    // than the case froze before the first provider request.
+    let active_priors =
+        load_active_priors_for_pipeline(&gate, args.ledger_dir.as_deref(), effective.w_prior());
+    let mut numeric_inputs: BTreeMap<SkillId, FrozenScoreInput> = candidate_skills
+        .iter()
+        .map(|skill| {
+            let id = skill.binding.id.clone();
+            let input = FrozenScoreInput {
+                skill_id: id.as_str().into(),
+                prior_delta: active_priors.as_ref().map_or(0.0, |priors| {
+                    crate::learning::current_prior_delta(
+                        priors,
+                        id.as_str(),
+                        skill.record.source_content.as_str(),
+                    )
+                }),
+                // Filled from the validated wide distribution, once available.
+                phase_match: 0.0,
+            };
+            (id, input)
+        })
+        .collect();
+
     if let Some(capture) = &mut progress.capture {
         let mut candidate_options = Vec::with_capacity(candidate_skills.len());
         for s in &candidate_skills {
@@ -2621,27 +2646,7 @@ async fn rank_once(
         });
         frozen.roster_complete = !roster.is_partial();
         frozen.visible_roster = frozen_members(&roster, &admitted);
-        // Record actual numeric prior adjustments when learning is enabled, or zeros when disabled.
-        let active_priors =
-            load_active_priors_for_pipeline(&gate, args.ledger_dir.as_deref(), effective.w_prior());
-        frozen.numeric_inputs = candidate_skills
-            .iter()
-            .map(|s| {
-                let prior_delta = active_priors.as_ref().map_or(0.0, |priors| {
-                    priors.prior_delta(
-                        s.binding.id.as_str(),
-                        s.record.source_content.as_str(),
-                        "v1",
-                        None,
-                    )
-                });
-                FrozenScoreInput {
-                    skill_id: s.binding.id.as_str().into(),
-                    prior_delta,
-                    phase_match: 0.0,
-                }
-            })
-            .collect();
+        frozen.numeric_inputs = numeric_inputs.values().cloned().collect();
         capture.frozen_inputs = Some(frozen);
         capture.manifest = Some(ReplayManifest {
             evidence_origin: "recorded".to_string(),
@@ -3168,16 +3173,25 @@ async fn rank_once(
     progress.evaluated.needs_skill = Some(wide_outcome.needs_skill);
     progress.evaluated.phase = dominant_phase(&wide_outcome.phase).map(str::to_owned);
 
+    // A skill may declare several phases. Use their total distribution mass,
+    // not the winning phase alone; repeated declarations cannot add votes.
+    for skill in &candidate_skills {
+        if let Some(input) = numeric_inputs.get_mut(&skill.binding.id) {
+            input.phase_match = declared_phase_mass(&skill.record.phases, &wide_outcome.phase);
+        }
+    }
+
     if let Some(capture) = &mut progress.capture {
         if let Some(manifest) = &mut capture.manifest {
             manifest.stages_recorded.push("wide".to_string());
         }
-        if let Some(frozen) = &mut capture.frozen_inputs
-            && let Some(stage) = frozen.stages.iter_mut().find(|s| s.stage == "wide")
-        {
-            stage
-                .record_response(&wide_response)
-                .map_err(|err| failure(err.kind(), format!("Response capture failed: {err}")))?;
+        if let Some(frozen) = &mut capture.frozen_inputs {
+            frozen.numeric_inputs = numeric_inputs.values().cloned().collect();
+            if let Some(stage) = frozen.stages.iter_mut().find(|s| s.stage == "wide") {
+                stage.record_response(&wide_response).map_err(|err| {
+                    failure(err.kind(), format!("Response capture failed: {err}"))
+                })?;
+            }
         }
         if let Some(crate::jev::codec::Answer::Choice(which)) =
             wide_response.answers.get(wide::WHICH)
@@ -3648,21 +3662,14 @@ async fn rank_once(
     }
 
     // 14. Scoring of surviving eligible candidates
-    let active_priors =
-        load_active_priors_for_pipeline(&gate, args.ledger_dir.as_deref(), effective.w_prior());
     let scoring_inputs: Vec<ScoringInput> = evaluation
         .eligible
         .iter()
         .map(|el| {
             let mut inp = ScoringInput::from_eligible(el);
-            if let Some(priors) = &active_priors {
-                inp.prior_delta = priors.prior_delta(
-                    el.skill.binding.id.as_str(),
-                    el.skill.record.source_content.as_str(),
-                    "v1",
-                    None,
-                );
-            }
+            let numeric = &numeric_inputs[&el.skill.binding.id];
+            inp.prior_delta = numeric.prior_delta;
+            inp.phase_match = numeric.phase_match;
             inp
         })
         .collect();
@@ -3806,6 +3813,19 @@ async fn rank_once(
         })?;
     }
 
+    // A calibration apply/rollback can replace the active prior file while
+    // Jev runs without changing the scalar weights. Do not publish a decision
+    // under superseded learning evidence or silently substitute the new file.
+    let current_priors =
+        load_active_priors_for_pipeline(&gate, args.ledger_dir.as_deref(), effective.w_prior());
+    if active_priors.as_ref().map(|prior| prior.to_serialized())
+        != current_priors.as_ref().map(|prior| prior.to_serialized())
+    {
+        return Err(failure(
+            ErrorKind::Superseded,
+            "The active prior snapshot changed before publication",
+        ));
+    }
     validate_advisory_publication(
         &roster_source,
         &dependencies,
@@ -5129,6 +5149,18 @@ fn dominant_phase(phase: &BTreeMap<String, f64>) -> Option<&str> {
         .iter()
         .max_by(|a, b| a.1.total_cmp(b.1))
         .map(|(p, _)| p.as_str())
+}
+
+fn declared_phase_mass(phases: &[PrivateText], distribution: &BTreeMap<String, f64>) -> f64 {
+    let declared: BTreeSet<&str> = phases.iter().map(PrivateText::as_str).collect();
+    // Iterate the distribution in its canonical order. Clamp only roundoff at
+    // one: the codec has already validated and normalized the full distribution.
+    distribution
+        .iter()
+        .filter(|(phase, _)| declared.contains(phase.as_str()))
+        .map(|(_, probability)| probability)
+        .sum::<f64>()
+        .clamp(0.0, 1.0)
 }
 
 /// Ledger and public decision identity are separate from transcript event IDs.

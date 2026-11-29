@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::io::Write;
 
 pub const FORMAT_VERSION: u64 = 1;
-pub const COMPUTATION_VERSION: &str = "frozen-scoring-v1-disabled-prior-phase";
+pub const COMPUTATION_VERSION: &str = "frozen-scoring-v2-pinned-priors-phase-mass";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
