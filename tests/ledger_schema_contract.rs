@@ -704,7 +704,7 @@ fn ledger_initialization_creates_tables_and_metadata() {
     let user_ver: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(user_ver, LEDGER_SCHEMA_VERSION as i64);
+    assert_eq!(user_ver, LEDGER_TARGET_SCHEMA_VERSION as i64);
 
     let table_count: i64 = conn
         .query_row(
@@ -713,7 +713,10 @@ fn ledger_initialization_creates_tables_and_metadata() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(table_count, 11, "must have all 11 tables");
+    assert_eq!(
+        table_count, 13,
+        "must have the base tables, audit log, and ranking evidence"
+    );
 
     // ExistingOnly access succeeds
     let existing_res = open_ledger(

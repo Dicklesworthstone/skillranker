@@ -4,6 +4,14 @@
 
 ### Added
 
+- Ranking retains validated need, phase, context completeness, and all measured
+  rerank fits for coverage analysis, including low-fit abstentions. `sr gaps`
+  consumes those measurements and counts missing evidence by field. Ledger
+  schema 3 captures the evidence atomically with its outcome, preserves the first
+  completed delivery, replaces failed retries as a unit, and retires evidence
+  with its event. New ledgers start at the current schema; existing ledgers use
+  explicit migration with the existing backup and generation checks. Historical
+  unknowns are never backfilled from a ranking decision.
 - An optional FrankenTUI viewer opens on the controlling terminal, keeps JSON
   output separate, and supports bounded historical refresh, five-second watch,
   resize, evidence inspection, and terminal restoration on exit or interruption.

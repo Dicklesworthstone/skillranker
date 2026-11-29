@@ -224,6 +224,76 @@ fn gaps_cli_uses_real_retained_evidence_and_keeps_proposals_separate() {
 }
 
 #[test]
+fn gaps_cli_uses_captured_measurements_and_discloses_missing_history() {
+    let (dir, conn) = initialized_ledger();
+    let now = now_ms() - 1_000;
+    for id in ["measured", "partial", "missing-fit", "historical"] {
+        add_event(&conn, id, "abstain", "low-fit", now);
+    }
+    for (id, complete, phase) in [
+        ("measured", true, "testing"),
+        ("partial", false, "debugging"),
+        ("missing-fit", true, "testing"),
+    ] {
+        conn.execute(
+            "INSERT INTO ranking_evidence (event_id, needs_skill, context_complete, phase)
+             VALUES (?1, 0.8, ?2, ?3)",
+            params![id, complete, phase],
+        )
+        .unwrap();
+    }
+    for id in ["measured", "partial"] {
+        conn.execute(
+            "INSERT INTO ranking_candidates (event_id, stage, skill_id, skill_version,
+             raw_probability, fit_score, excluded) VALUES (?1, 'rerank', 'skill', 'v1', 0.8, 0.1, 1)",
+            [id],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let output = run(&["gaps"], &dir);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["total_events_inspected"], 4);
+    assert_eq!(report["degraded_context_excluded"], 1);
+    assert_eq!(report["unknown_context_events"], 1);
+    assert_eq!(report["missing_estimate_events"], 2);
+    assert_eq!(report["suspected_gap_events"], 1);
+    assert_eq!(
+        report["clusters"][0]["category"],
+        "high-need-no-fitting-candidate"
+    );
+    assert_eq!(report["clusters"][0]["phase"], "testing");
+    assert_eq!(
+        report["clusters"][0]["example_event_ids"],
+        json!(["measured"])
+    );
+    assert_eq!(report["source"]["schema_version"], 3);
+    assert_eq!(report["source"]["upgrade_required_for_new_evidence"], false);
+    assert_eq!(report["source"]["unrecorded_fields"], json!([]));
+    assert_eq!(
+        report["source"]["missing_evidence_events"],
+        json!({"needs_skill": 1, "context_complete": 1, "phase": 1})
+    );
+
+    let table = Command::new(env!("CARGO_BIN_EXE_sr"))
+        .args(["gaps", "--table", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(table.status.success());
+    let text = String::from_utf8(table.stdout).unwrap();
+    assert!(text.contains("need=1 context=1 phase=1"), "{text}");
+    assert!(text.contains("phase=testing"), "{text}");
+    assert!(!text.contains("metadata does not record"), "{text}");
+}
+
+#[test]
 fn bounded_ledger_history_reports_truncation() {
     let (dir, mut conn) = initialized_ledger();
     let tx = conn.transaction().unwrap();

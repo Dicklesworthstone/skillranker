@@ -33,12 +33,13 @@ pub use ledger::{
     NewCalibration, NewFeedbackProposal, NewJudgment, NewObservation, NewProviderAttempt,
     NewRankingCandidate, NewRankingEvent, NewRosterSnapshot, ObservationMetrics,
     PairedCorrectionRequest, PendingMigration, ProposalStatus, ProviderMetrics, PrunePreview,
-    PruneReport, RetainedStats, SessionCursor, SingleFeedbackRequest, SkillStatSummary,
-    SnapshotMember, StatsValueReport, TurnMetrics, default_ledger_directory,
+    PruneReport, RankingEvidence, RetainedStats, SessionCursor, SingleFeedbackRequest,
+    SkillStatSummary, SnapshotMember, StatsValueReport, TurnMetrics, default_ledger_directory,
     find_latest_preceding_emission, format_unix_ms, get_session_cursor, get_session_observations,
     init_ledger, ledger_stats, ledger_status, open_ledger, parse_cutoff_to_unix_ms,
     read_event_snooze_scope, record_acknowledgment, record_emission,
-    record_observations_with_cursor, record_ranking, record_ranking_with_attempts, submit_feedback,
+    record_observations_with_cursor, record_ranking, record_ranking_with_attempts,
+    record_ranking_with_evidence, submit_feedback,
 };
 
 use crate::blocking::{BlockingLeafKind, remaining_busy_wait, run_blocking_leaf};

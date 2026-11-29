@@ -35,8 +35,9 @@ pub mod inspection;
 
 pub const LEDGER_FILE: &str = "ledger.sqlite3";
 pub const LEDGER_APPLICATION_ID: i64 = 0x53524C47; // SRLG: SkillRanker Ledger
+/// Oldest schema this binary can read and record without migrating it.
 pub const LEDGER_SCHEMA_VERSION: u32 = 1;
-pub const LEDGER_SCHEMA_ID: &str = "sr-ledger-v1";
+pub const LEDGER_SCHEMA_ID: &str = "sr-ledger-v3";
 pub const LEDGER_QUOTA_BYTES: u64 = 256 * 1024 * 1024;
 pub const LEDGER_MAINTENANCE_RESERVE_BYTES: u64 = 16 * 1024 * 1024;
 pub const LEDGER_MUTATION_RESERVE_BYTES: u64 = 4 * 1024 * 1024;
@@ -404,7 +405,8 @@ impl fmt::Debug for LedgerStore {
     }
 }
 
-pub const LEDGER_TARGET_SCHEMA_VERSION: u32 = 2;
+pub const LEDGER_TARGET_SCHEMA_VERSION: u32 = 3;
+pub const RANKING_EVIDENCE_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -589,6 +591,9 @@ pub struct GapEventEvidence {
     pub event_id: String,
     pub decision: String,
     pub reason: String,
+    pub needs_skill: Option<f64>,
+    pub context_complete: Option<bool>,
+    pub phase: Option<String>,
     pub max_fit: Option<f64>,
     pub negative_feedback: bool,
 }
@@ -601,6 +606,7 @@ pub struct GapProposalEvidence {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct LedgerGapEvidence {
+    pub schema_version: u32,
     pub as_of_unix_ms: i64,
     pub cutoff_unix_ms: i64,
     pub events: Vec<GapEventEvidence>,
@@ -1013,7 +1019,21 @@ pub const MIGRATION_V1_TO_V2: MigrationStep = MigrationStep {
 ) STRICT;",
 };
 
-pub const AVAILABLE_MIGRATIONS: &[MigrationStep] = &[MIGRATION_V1_TO_V2];
+pub const MIGRATION_V2_TO_V3: MigrationStep = MigrationStep {
+    from_version: 2,
+    to_version: 3,
+    name: "v3-retain-ranking-evidence",
+    checksum: "7085aba9ed471aafb530994db34c81fc816b995a933b98b72310d0aafb5fabfd",
+    description: "Retain measured need, context completeness, and phase for coverage analysis",
+    ddl: "CREATE TABLE ranking_evidence (
+    event_id TEXT PRIMARY KEY REFERENCES ranking_events(event_id) ON DELETE CASCADE,
+    needs_skill REAL CHECK(needs_skill IS NULL OR (needs_skill >= 0 AND needs_skill <= 1)),
+    context_complete INTEGER CHECK(context_complete IS NULL OR context_complete IN (0, 1)),
+    phase TEXT CHECK(phase IS NULL OR phase IN ('planning', 'implementing', 'debugging', 'testing', 'reviewing', 'releasing', 'conversing', 'other'))
+) STRICT;",
+};
+
+pub const AVAILABLE_MIGRATIONS: &[MigrationStep] = &[MIGRATION_V1_TO_V2, MIGRATION_V2_TO_V3];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CursorKind {
@@ -1495,6 +1515,42 @@ pub struct NewRankingEvent {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub snapshot_id: Option<String>,
+}
+
+/// Validated stage estimates and assessed context quality, never reconstructed
+/// from choice probabilities or the eventual decision. Unknown fields stay NULL.
+/// Kept separate from the event so old callers and historical rows remain honest.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RankingEvidence {
+    pub needs_skill: Option<f64>,
+    pub context_complete: Option<bool>,
+    pub phase: Option<String>,
+}
+
+impl RankingEvidence {
+    fn validate(&self) -> Result<(), StoreError> {
+        if self
+            .needs_skill
+            .is_some_and(|need| !need.is_finite() || !(0.0..=1.0).contains(&need))
+            || self.phase.as_deref().is_some_and(|phase| {
+                !matches!(
+                    phase,
+                    "planning"
+                        | "implementing"
+                        | "debugging"
+                        | "testing"
+                        | "reviewing"
+                        | "releasing"
+                        | "conversing"
+                        | "other"
+                )
+            })
+        {
+            return Err(StoreError::InvalidRecord);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2459,6 +2515,17 @@ fn read_stamp(connection: &Connection) -> Result<LedgerStamp, StoreError> {
             return Err(StoreError::IncompatibleSchema);
         }
     }
+    let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version >= RANKING_EVIDENCE_SCHEMA_VERSION {
+        let has_evidence: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ranking_evidence')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_evidence {
+            return Err(StoreError::IncompatibleSchema);
+        }
+    }
     let (incarnation, schema_gen, data_gen, schema): (Vec<u8>, i64, i64, String) = connection.query_row(
         "SELECT incarnation, schema_generation, data_generation, schema_id FROM store_meta WHERE singleton=1",
         [],
@@ -2524,8 +2591,18 @@ fn initialize(
         "INSERT INTO schema_migrations VALUES (1, ?1, unixepoch('subsec') * 1000)",
         ["v1-initial-schema"],
     )?;
+    // Initialization is absent-only, so a new store can start at the current
+    // schema. Existing stores return above and require explicit migration.
+    for step in AVAILABLE_MIGRATIONS {
+        check_work(clock, cx)?;
+        tx.execute_batch(step.ddl)?;
+        tx.execute(
+            "INSERT INTO schema_migrations VALUES (?1, ?2, unixepoch('subsec') * 1000)",
+            params![step.to_version, step.checksum],
+        )?;
+    }
     tx.pragma_update(None, "application_id", LEDGER_APPLICATION_ID)?;
-    tx.pragma_update(None, "user_version", LEDGER_SCHEMA_VERSION)?;
+    tx.pragma_update(None, "user_version", LEDGER_TARGET_SCHEMA_VERSION)?;
     refresh_busy_limit(&tx, clock, cx)?;
     tx.commit()?;
     Ok(InitStatus::Created)
@@ -2934,8 +3011,21 @@ impl LedgerStore {
         }
         let cutoff_unix_ms = as_of_unix_ms.saturating_sub(DEFAULT_RETENTION_MS);
         let snapshot = self.connection.unchecked_transaction()?;
+        check_stamp(&snapshot, self.stamp)?;
+        let schema_version: u32 =
+            snapshot.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let (evidence_fields, evidence_join) = if schema_version >= RANKING_EVIDENCE_SCHEMA_VERSION
+        {
+            (
+                "m.needs_skill, m.context_complete, m.phase",
+                "LEFT JOIN ranking_evidence m ON m.event_id = e.event_id",
+            )
+        } else {
+            // Reading an older compatible ledger does not migrate or infer.
+            ("NULL, NULL, NULL", "")
+        };
         let mut events = {
-            let mut stmt = snapshot.prepare(
+            let sql = format!(
                 "SELECT e.event_id, e.decision, e.reason,
                     (SELECT MAX(c.fit_score) FROM ranking_candidates c
                      WHERE c.event_id = e.event_id AND c.stage = 'rerank'),
@@ -2943,12 +3033,14 @@ impl LedgerStore {
                            WHERE j.attributed_event_id = e.event_id
                              AND j.created_at_unix_ms <= ?2
                            GROUP BY j.skill_id
-                           HAVING MIN(j.label = 'harmful') = 1)
-                 FROM ranking_events e
+                           HAVING MIN(j.label = 'harmful') = 1),
+                    {evidence_fields}
+                 FROM ranking_events e {evidence_join}
                  WHERE e.created_at_unix_ms >= ?1 AND e.created_at_unix_ms <= ?2
                    AND NOT (e.decision = 'unavailable' AND e.exposure_state = 'generated' AND e.reason = ?3)
-                 ORDER BY e.created_at_unix_ms DESC, e.event_id ASC LIMIT ?4",
-            )?;
+                 ORDER BY e.created_at_unix_ms DESC, e.event_id ASC LIMIT ?4"
+            );
+            let mut stmt = snapshot.prepare(&sql)?;
             let rows = stmt.query_map(
                 params![
                     cutoff_unix_ms,
@@ -2963,6 +3055,9 @@ impl LedgerStore {
                         reason: row.get(2)?,
                         max_fit: row.get(3)?,
                         negative_feedback: row.get(4)?,
+                        needs_skill: row.get(5)?,
+                        context_complete: row.get(6)?,
+                        phase: row.get(7)?,
                     })
                 },
             )?;
@@ -3001,6 +3096,7 @@ impl LedgerStore {
         check_work(clock, cx)?;
         drop(snapshot);
         Ok(LedgerGapEvidence {
+            schema_version,
             as_of_unix_ms,
             cutoff_unix_ms,
             events,
@@ -3097,10 +3193,7 @@ impl LedgerStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_work(clock, cx)?;
 
-        let current_stamp = read_stamp(&tx)?;
-        if current_stamp.schema_generation != self.stamp.schema_generation {
-            return Err(MigrationError::Store(StoreError::StaleGeneration));
-        }
+        check_stamp(&tx, self.stamp)?;
 
         let mut applied = Vec::new();
         let pending: Vec<&MigrationStep> = AVAILABLE_MIGRATIONS
@@ -3119,8 +3212,8 @@ impl LedgerStore {
         }
 
         tx.execute(
-            "UPDATE store_meta SET schema_generation = schema_generation + 1 WHERE singleton = 1",
-            [],
+            "UPDATE store_meta SET schema_generation = schema_generation + 1, schema_id = ?1 WHERE singleton = 1",
+            [LEDGER_SCHEMA_ID],
         )?;
         tx.pragma_update(None, "user_version", target)?;
         refresh_busy_limit(&tx, clock, cx)?;
@@ -4607,10 +4700,41 @@ impl LedgerStore {
         attempts: &[NewProviderAttempt],
         expected_stamp: LedgerStamp,
     ) -> Result<(), StoreError> {
+        self.record_ranking_event_with_evidence(
+            clock,
+            cx,
+            event,
+            candidates,
+            snapshot,
+            attempts,
+            None,
+            expected_stamp,
+        )
+    }
+
+    /// Keep the outcome and its measured evidence in the same fenced transaction.
+    /// Compatible older stores still record events, but cannot retain these new
+    /// fields until an explicit migration. Duplicate completed deliveries keep
+    /// their original evidence, while each invocation's paid attempts still settle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_ranking_event_with_evidence(
+        &mut self,
+        clock: EntryClock,
+        cx: &Cx,
+        event: &NewRankingEvent,
+        candidates: &[NewRankingCandidate],
+        snapshot: Option<&NewRosterSnapshot>,
+        attempts: &[NewProviderAttempt],
+        evidence: Option<&RankingEvidence>,
+        expected_stamp: LedgerStamp,
+    ) -> Result<(), StoreError> {
         if self.read_only {
             return Err(StoreError::Permissions);
         }
         check_work(clock, cx)?;
+        if let Some(evidence) = evidence {
+            evidence.validate()?;
+        }
         if attempts
             .iter()
             .any(|attempt| attempt.owner_event_id != event.event_id)
@@ -4678,6 +4802,7 @@ impl LedgerStore {
                 event.snapshot_id,
             ],
         )?;
+        let mut accepted_outcome = inserted > 0;
         if inserted == 0 {
             // Either a duplicate delivery of the same event, or this invocation's own
             // in-flight row being finalised. Both are the same turn, which the identity
@@ -4738,10 +4863,49 @@ impl LedgerStore {
                         stored.4,
                     ],
                 )?;
+                accepted_outcome = true;
+                // A retry supersedes the unfinished outcome as a unit. Its
+                // measurements cannot be combined with candidates from a
+                // different invocation of the same delivered event.
+                tx.execute(
+                    "DELETE FROM ranking_candidates WHERE event_id = ?1",
+                    [&event.event_id],
+                )?;
             }
         }
 
-        for cand in candidates {
+        if accepted_outcome {
+            let schema_version: u32 =
+                tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if schema_version >= RANKING_EVIDENCE_SCHEMA_VERSION {
+                match evidence {
+                    Some(evidence) => {
+                        tx.execute(
+                            "INSERT INTO ranking_evidence (event_id, needs_skill, context_complete, phase)
+                             VALUES (?1, ?2, ?3, ?4)
+                             ON CONFLICT(event_id) DO UPDATE SET
+                                 needs_skill = excluded.needs_skill,
+                                 context_complete = excluded.context_complete,
+                                 phase = excluded.phase",
+                            params![
+                                event.event_id,
+                                evidence.needs_skill,
+                                evidence.context_complete,
+                                evidence.phase,
+                            ],
+                        )?;
+                    }
+                    None => {
+                        tx.execute(
+                            "DELETE FROM ranking_evidence WHERE event_id = ?1",
+                            [&event.event_id],
+                        )?;
+                    }
+                }
+            }
+        }
+
+        for cand in candidates.iter().filter(|_| accepted_outcome) {
             tx.execute(
                 "INSERT INTO ranking_candidates (
                     event_id, stage, skill_id, skill_version, raw_probability,
@@ -6474,6 +6638,27 @@ pub fn record_ranking_with_attempts(
     snapshot: Option<&NewRosterSnapshot>,
     attempts: &[NewProviderAttempt],
 ) -> Result<bool, StoreError> {
+    record_ranking_with_evidence(
+        invocation, clock, cx, access, location, event, candidates, snapshot, attempts, None,
+    )
+}
+
+/// Record the final outcome, attempts, and real stage/context evidence atomically.
+/// Retains the same optional-storage, deadline, and migration policy as ordinary
+/// ranking recording; missing estimates are never manufactured for old schemas.
+#[allow(clippy::too_many_arguments)]
+pub fn record_ranking_with_evidence(
+    invocation: &ProcessInvocation,
+    clock: EntryClock,
+    cx: &Cx,
+    access: LedgerAccess,
+    location: LedgerLocation,
+    event: &NewRankingEvent,
+    candidates: &[NewRankingCandidate],
+    snapshot: Option<&NewRosterSnapshot>,
+    attempts: &[NewProviderAttempt],
+    evidence: Option<&RankingEvidence>,
+) -> Result<bool, StoreError> {
     if access == LedgerAccess::Disabled {
         return Ok(false);
     }
@@ -6482,6 +6667,7 @@ pub fn record_ranking_with_attempts(
     let candidates = candidates.to_vec();
     let snapshot = snapshot.cloned();
     let attempts = attempts.to_vec();
+    let evidence = evidence.cloned();
     let res = run_blocking_leaf_with_clock(
         invocation,
         clock,
@@ -6496,13 +6682,14 @@ pub fn record_ranking_with_attempts(
                 }
             };
             let stamp = store.stamp();
-            store.record_ranking_event_with_attempts(
+            store.record_ranking_event_with_evidence(
                 clock,
                 &child,
                 &event,
                 &candidates,
                 snapshot.as_ref(),
                 &attempts,
+                evidence.as_ref(),
                 stamp,
             )?;
             Ok(true)

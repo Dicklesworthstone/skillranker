@@ -4,7 +4,8 @@
   "tier": "rust-product-integration",
   "targets": [
     "p9_gate",
-    "gaps_evidence"
+    "gaps_evidence",
+    "ranking_gap_evidence"
   ],
   "cases": [
     {

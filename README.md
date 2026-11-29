@@ -1267,10 +1267,15 @@ not make the two files a single atomic transaction.
 `sr gaps` reports measured coverage and retrieval signals from retained ledger
 history or a supplied observation file. Missing estimates remain unknown: a
 high-need/low-fit signal requires both measured scores and explicitly complete
-context. Ledger metadata does not contain need scores, context completeness, or
-phase, so the report identifies those omissions. Conflicting usefulness judgments
-do not become negative-feedback claims, and prospective alternative proposals
-appear separately from historical ranking outcomes. Ledger reports cover the
+context. New rankings retain validated need and phase estimates, assessed context
+completeness, and rerank fits, including the fits that led to abstention. A failed
+stage leaves its measurements unknown. Reports count missing evidence separately
+for each field; older rows keep their original unknowns. New ledgers include this
+storage automatically. Existing ledgers require `sr ledger migrate --apply` with
+the same ledger directory before new rankings can retain the additional fields;
+ranking and reporting never migrate a store automatically. Conflicting usefulness
+judgments do not become negative-feedback claims, and prospective alternative
+proposals appear separately from historical ranking outcomes. Ledger reports cover the
 last 30 days, cap events at 1,000 and proposals at 200, and identify truncation.
 Missing or unreadable storage produces an error. Supplied JSON is limited to
 16 MiB and 10,000 unique observations; rendered reports are bounded to 2 MiB.

@@ -45,6 +45,20 @@ fn test_invocation() -> (ProcessInvocation, Cx) {
     (invocation, cx)
 }
 
+/// Recreate the actual v1 catalog in a newly initialized private fixture. Merely
+/// changing user_version would leave the new tables behind and test no migration.
+fn make_v1_fixture(dir: &std::path::Path) {
+    let conn = Connection::open(dir.join(LEDGER_FILE)).unwrap();
+    conn.execute_batch(
+        "DROP TABLE ranking_evidence;
+         DROP TABLE ledger_audit_log;
+         DELETE FROM schema_migrations WHERE version > 1;
+         UPDATE store_meta SET schema_id = 'sr-ledger-v1';
+         PRAGMA user_version = 1;",
+    )
+    .unwrap();
+}
+
 fn snapshot_fixture(id: &str) -> NewRosterSnapshot {
     NewRosterSnapshot {
         snapshot_id: id.into(),
@@ -126,7 +140,7 @@ fn absent_only_init_creates_schema_and_reinit_is_idempotent_without_reset() {
     // 2. Initialize creates current schema
     let init1 = init_ledger(&invocation, &cx, LedgerLocation::Directory(dir.clone())).unwrap();
     assert_eq!(init1.status, InitStatus::Created);
-    assert_eq!(init1.schema_version, 1);
+    assert_eq!(init1.schema_version, LEDGER_TARGET_SCHEMA_VERSION);
 
     // 3. Open store and record some data
     let open_res = open_ledger(
@@ -177,7 +191,7 @@ fn absent_only_init_creates_schema_and_reinit_is_idempotent_without_reset() {
     // 4. Repeating init on compatible store reports already current and does NOT empty history or reset cursors
     let init2 = init_ledger(&invocation, &cx, LedgerLocation::Directory(dir.clone())).unwrap();
     assert_eq!(init2.status, InitStatus::AlreadyCurrent);
-    assert_eq!(init2.schema_version, 1);
+    assert_eq!(init2.schema_version, LEDGER_TARGET_SCHEMA_VERSION);
     assert_eq!(init2.incarnation, init1.incarnation);
 
     let open_res2 = open_ledger(
@@ -326,6 +340,7 @@ fn migration_preview_then_apply_creates_wal_inclusive_backup_and_coordinates_gen
 
     // 1. Initialize v1 ledger
     init_ledger(&invocation, &cx, LedgerLocation::Directory(dir.clone())).unwrap();
+    make_v1_fixture(&dir);
 
     // 2. Open store and record live data into WAL without checkpointing
     let open_res = open_ledger(
@@ -359,22 +374,33 @@ fn migration_preview_then_apply_creates_wal_inclusive_backup_and_coordinates_gen
     let preview = store.migrate_preview().unwrap();
     assert_eq!(preview.current_version, 1);
     assert_eq!(preview.target_version, LEDGER_TARGET_SCHEMA_VERSION);
-    assert_eq!(preview.pending_migrations.len(), 1);
+    assert_eq!(preview.pending_migrations.len(), 2);
     assert_eq!(preview.pending_migrations[0].version, 2);
     assert_eq!(preview.pending_migrations[0].name, "v2-add-audit-log");
     assert!(!preview.pending_migrations[0].checksum.is_empty());
+    assert_eq!(preview.pending_migrations[1].version, 3);
+    assert_eq!(
+        preview.pending_migrations[1].name,
+        "v3-retain-ranking-evidence"
+    );
     assert!(preview.required_headroom_bytes > 0);
 
     // 4. Apply migration
     let report = store.migrate_apply(invocation.clock(), &cx).unwrap();
     assert_eq!(report.from_version, 1);
-    assert_eq!(report.to_version, 2);
-    assert_eq!(report.applied_migrations, vec!["v2-add-audit-log"]);
+    assert_eq!(report.to_version, LEDGER_TARGET_SCHEMA_VERSION);
+    assert_eq!(
+        report.applied_migrations,
+        vec!["v2-add-audit-log", "v3-retain-ranking-evidence"]
+    );
     assert!(report.backup_bytes > 0);
     assert!(report.backup_path.exists());
 
     // Verify current store state
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(
+        store.schema_version().unwrap(),
+        LEDGER_TARGET_SCHEMA_VERSION
+    );
     let post_stamp = store.stamp();
     assert_eq!(
         post_stamp.schema_generation,
@@ -415,6 +441,7 @@ fn migration_preflight_quota_failure_aborts_before_mutation_or_backup() {
     let (invocation, cx) = test_invocation();
 
     init_ledger(&invocation, &cx, LedgerLocation::Directory(dir.clone())).unwrap();
+    make_v1_fixture(&dir);
 
     let open_res = open_ledger(
         &invocation,
@@ -510,7 +537,7 @@ fn cli_ledger_subcommands_e2e() {
     assert_eq!(out.status.code(), Some(0));
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(val["status"], "created");
-    assert_eq!(val["schema_version"], 1);
+    assert_eq!(val["schema_version"], LEDGER_TARGET_SCHEMA_VERSION);
 
     // 3. Re-init reports already_current
     let out = Command::new(bin)
@@ -520,9 +547,13 @@ fn cli_ledger_subcommands_e2e() {
     assert_eq!(out.status.code(), Some(0));
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(val["status"], "already_current");
-    assert_eq!(val["schema_version"], 1);
+    assert_eq!(val["schema_version"], LEDGER_TARGET_SCHEMA_VERSION);
 
-    // 4. Status reports ready with upgrade_available: 2 because target is 2
+    // Exercise explicit upgrade from a real legacy catalog; init itself creates
+    // the current schema and never silently upgrades an existing store.
+    make_v1_fixture(&dir);
+
+    // 4. Status reports the compatible legacy schema and the available upgrade.
     let out = Command::new(bin)
         .args(["ledger", "status", "--dir", dir_str, "--json"])
         .output()
@@ -531,8 +562,8 @@ fn cli_ledger_subcommands_e2e() {
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(val["status"], "ready");
     assert_eq!(val["schema_version"], 1);
-    assert_eq!(val["target_version"], 2);
-    assert_eq!(val["upgrade_available"], 2);
+    assert_eq!(val["target_version"], LEDGER_TARGET_SCHEMA_VERSION);
+    assert_eq!(val["upgrade_available"], LEDGER_TARGET_SCHEMA_VERSION);
 
     let out_hr = Command::new(bin)
         .args(["ledger", "status", "--dir", dir_str])
@@ -541,7 +572,7 @@ fn cli_ledger_subcommands_e2e() {
     assert_eq!(out_hr.status.code(), Some(0));
     let text = String::from_utf8(out_hr.stdout).unwrap();
     assert!(text.contains("Ledger Status: ready"));
-    assert!(text.contains("Upgrade Available: 2"));
+    assert!(text.contains("Upgrade Available: 3"));
 
     // 5. Migrate preview (without --apply)
     let out = Command::new(bin)
@@ -551,8 +582,8 @@ fn cli_ledger_subcommands_e2e() {
     assert_eq!(out.status.code(), Some(0));
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(val["current_version"], 1);
-    assert_eq!(val["target_version"], 2);
-    assert_eq!(val["pending_migrations"].as_array().unwrap().len(), 1);
+    assert_eq!(val["target_version"], LEDGER_TARGET_SCHEMA_VERSION);
+    assert_eq!(val["pending_migrations"].as_array().unwrap().len(), 2);
 
     // 6. Migrate apply
     let out = Command::new(bin)
@@ -562,8 +593,9 @@ fn cli_ledger_subcommands_e2e() {
     assert_eq!(out.status.code(), Some(0));
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(val["from_version"], 1);
-    assert_eq!(val["to_version"], 2);
+    assert_eq!(val["to_version"], LEDGER_TARGET_SCHEMA_VERSION);
     assert_eq!(val["applied_migrations"][0], "v2-add-audit-log");
+    assert_eq!(val["applied_migrations"][1], "v3-retain-ranking-evidence");
 
     // 7. Status now reports ready with no upgrade_available
     let out = Command::new(bin)
@@ -573,8 +605,8 @@ fn cli_ledger_subcommands_e2e() {
     assert_eq!(out.status.code(), Some(0));
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(val["status"], "ready");
-    assert_eq!(val["schema_version"], 2);
-    assert_eq!(val["target_version"], 2);
+    assert_eq!(val["schema_version"], LEDGER_TARGET_SCHEMA_VERSION);
+    assert_eq!(val["target_version"], LEDGER_TARGET_SCHEMA_VERSION);
     assert!(val.get("upgrade_available").is_none() || val["upgrade_available"].is_null());
 }
 
@@ -639,7 +671,7 @@ fn incompatible_schema_store_reports_needs_migration_in_status() {
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(val["status"], "needs_migration");
     assert_eq!(val["schema_version"], 0);
-    assert_eq!(val["upgrade_available"], 2);
+    assert_eq!(val["upgrade_available"], LEDGER_TARGET_SCHEMA_VERSION);
 
     let out_hr = Command::new(bin)
         .args(["ledger", "status", "--dir", dir_str])
@@ -648,5 +680,5 @@ fn incompatible_schema_store_reports_needs_migration_in_status() {
     assert_eq!(out_hr.status.code(), Some(0));
     let text = String::from_utf8(out_hr.stdout).unwrap();
     assert!(text.contains("Ledger Status: needs_migration"));
-    assert!(text.contains("Upgrade Available: 2"));
+    assert!(text.contains("Upgrade Available: 3"));
 }

@@ -862,7 +862,8 @@ async fn execute_pipeline_supplied(
                 return Ok(doc);
             };
             recording.event.elapsed_ms = clock.now().as_millis();
-            progress.evaluated.ledger_recorded = crate::storage::record_ranking_with_attempts(
+            let evidence = progress.evaluated.ranking_evidence();
+            progress.evaluated.ledger_recorded = crate::storage::record_ranking_with_evidence(
                 invocation,
                 *clock,
                 cx,
@@ -872,6 +873,7 @@ async fn execute_pipeline_supplied(
                 &recording.candidates,
                 Some(&recording.snapshot),
                 &recording.attempts,
+                Some(&evidence),
             )
             .unwrap_or(false);
             if progress.evaluated.ledger_recorded {
@@ -1671,6 +1673,7 @@ async fn rank_once(
         source_gaps: transcript_gaps,
         ..Quality::default()
     };
+    progress.evaluated.context_assessed = true;
 
     // Combine explicit skill directives from CLI flags, context, and anchor.
     // Exclusions come from trusted configuration and from any turn's
@@ -2716,6 +2719,7 @@ async fn rank_once(
         wire_variant,
     )
     .map_err(|e| failure(e.kind(), format!("Wide build failed: {e:?}")))?;
+    progress.evaluated.quality.history_windowed |= wide_builder.trimming().dropped_messages > 0;
 
     if let Some(frozen) = progress
         .capture
@@ -3318,6 +3322,7 @@ async fn rank_once(
         wire_variant,
     )
     .map_err(|e| failure(e.kind(), format!("Rerank build failed: {e:?}")))?;
+    progress.evaluated.quality.history_windowed |= rerank_builder.trimming().dropped_messages > 0;
 
     if let Some(frozen) = progress
         .capture
@@ -3560,6 +3565,54 @@ async fn rank_once(
         loaded_state,
     );
 
+    // Retain the estimates that led to abstention as well as recommendation.
+    // In particular, a low-fit decision needs its real Fits values; recording
+    // only returned skills would erase the evidence coverage analysis needs.
+    let wide_raw = raw_skill_probabilities(
+        wide_response.answers.get(wide::WHICH),
+        wide_builder.options(),
+    );
+    let rerank_raw = raw_skill_probabilities(
+        rerank_response.answers.get(rerank::RERANK),
+        rerank_builder.options(),
+    );
+    let mut ranking_candidates = Vec::new();
+    for s in &shortlisted {
+        ranking_candidates.push(crate::storage::NewRankingCandidate {
+            event_id: record_identity.event_id.clone(),
+            stage: crate::storage::CandidateStage::Wide,
+            skill_id: s.skill.binding.id.as_str().to_string(),
+            skill_version: s.skill.record.source_content.as_str().to_string(),
+            raw_probability: wide_raw.get(&s.skill.binding.id).copied(),
+            normalized_probability: Some(s.wide_probability),
+            fit_score: None,
+            rank_score: None,
+            rank_position: None,
+            excluded: false,
+            exclusion_reason: None,
+        });
+    }
+    for (skill, estimate) in &rerank_outcome.candidates {
+        let exclusion = evaluation
+            .removed
+            .iter()
+            .find(|(id, _)| *id == skill.binding.id)
+            .map(|(_, reason)| *reason);
+        ranking_candidates.push(crate::storage::NewRankingCandidate {
+            event_id: record_identity.event_id.clone(),
+            stage: crate::storage::CandidateStage::Rerank,
+            skill_id: skill.binding.id.as_str().to_string(),
+            skill_version: skill.record.source_content.as_str().to_string(),
+            raw_probability: rerank_raw.get(&skill.binding.id).copied(),
+            normalized_probability: Some(estimate.rerank),
+            fit_score: Some(estimate.fit),
+            rank_score: None,
+            rank_position: None,
+            excluded: exclusion.is_some(),
+            exclusion_reason: exclusion.map(|reason| reason.as_str().to_string()),
+        });
+    }
+
     if let Some(verdict) = evaluation.verdict {
         match verdict {
             Verdict::Abstain(reason) => {
@@ -3574,7 +3627,7 @@ async fn rank_once(
                     mode_channel,
                     clock.now().as_millis(),
                     &progress.metrics,
-                    &[],
+                    &ranking_candidates,
                     attempt_evidence(
                         session.as_ref(),
                         &wide_req_fp,
@@ -3641,7 +3694,7 @@ async fn rank_once(
                     mode_channel,
                     clock.now().as_millis(),
                     &progress.metrics,
-                    &[],
+                    &ranking_candidates,
                     attempt_evidence(
                         session.as_ref(),
                         &wide_req_fp,
@@ -3688,70 +3741,18 @@ async fn rank_once(
         )
     })?;
 
-    // 16. Build Ranked OutputDocument
-    let event_id_str = record_identity.event_id.clone();
-
-    // Scoring uses renormalized probabilities; the ledger keeps the values the
-    // provider actually returned beside them.
-    let wide_raw = raw_skill_probabilities(
-        wide_response.answers.get(wide::WHICH),
-        wide_builder.options(),
-    );
-    let rerank_raw = raw_skill_probabilities(
-        rerank_response.answers.get(rerank::RERANK),
-        rerank_builder.options(),
-    );
-    let mut ranking_candidates = Vec::new();
-    for s in &shortlisted {
-        ranking_candidates.push(crate::storage::NewRankingCandidate {
-            event_id: event_id_str.clone(),
-            stage: crate::storage::CandidateStage::Wide,
-            skill_id: s.skill.binding.id.as_str().to_string(),
-            skill_version: s.skill.record.source_content.as_str().to_string(),
-            raw_probability: wide_raw.get(&s.skill.binding.id).copied(),
-            normalized_probability: Some(s.wide_probability),
-            fit_score: None,
-            rank_score: None,
-            rank_position: None,
-            excluded: false,
-            exclusion_reason: None,
-        });
-    }
+    // Attach final scores only where local scoring actually returned a skill.
+    // All other validated candidate estimates remain available without claiming
+    // that those candidates were recommended or given a final rank.
     for (i, scored) in scored_ranking.returned.iter().enumerate() {
         let el = &evaluation.eligible[scored.index];
-        ranking_candidates.push(crate::storage::NewRankingCandidate {
-            event_id: event_id_str.clone(),
-            stage: crate::storage::CandidateStage::Rerank,
-            skill_id: el.skill.binding.id.as_str().to_string(),
-            skill_version: el.skill.record.source_content.as_str().to_string(),
-            raw_probability: rerank_raw.get(&el.skill.binding.id).copied(),
-            normalized_probability: Some(el.rerank),
-            fit_score: Some(el.fit),
-            rank_score: Some(scored.rank_score),
-            rank_position: Some((i + 1) as u32),
-            excluded: false,
-            exclusion_reason: None,
-        });
-    }
-    for (id, reason) in &evaluation.removed {
-        let version = shortlisted
-            .iter()
-            .find(|s| s.skill.binding.id == *id)
-            .map(|s| s.skill.record.source_content.as_str().to_string())
-            .unwrap_or_default();
-        ranking_candidates.push(crate::storage::NewRankingCandidate {
-            event_id: event_id_str.clone(),
-            stage: crate::storage::CandidateStage::Rerank,
-            skill_id: id.as_str().to_string(),
-            skill_version: version,
-            raw_probability: None,
-            normalized_probability: None,
-            fit_score: None,
-            rank_score: None,
-            rank_position: None,
-            excluded: true,
-            exclusion_reason: Some(reason.as_str().to_string()),
-        });
+        if let Some(candidate) = ranking_candidates.iter_mut().find(|candidate| {
+            candidate.stage == crate::storage::CandidateStage::Rerank
+                && candidate.skill_id == el.skill.binding.id.as_str()
+        }) {
+            candidate.rank_score = Some(scored.rank_score);
+            candidate.rank_position = Some((i + 1) as u32);
+        }
     }
 
     progress.pending_ledger = prepare_ledger_record(
@@ -5044,6 +5045,9 @@ impl Quality {
 #[derive(Clone, Default)]
 struct Evaluated {
     quality: Quality,
+    /// `Quality::default()` is an output fallback, not observed input evidence.
+    /// Set only once normalized context and its task anchor have been assessed.
+    context_assessed: bool,
     /// The ledger effect is disabled for this run (`--no-ledger`,
     /// `--no-persist` or `--dry-run`). Otherwise recording is unavailable:
     /// this build has no observation ledger yet.
@@ -5079,6 +5083,22 @@ struct Evaluated {
 }
 
 impl Evaluated {
+    fn ranking_evidence(&self) -> crate::storage::RankingEvidence {
+        let quality = &self.quality;
+        crate::storage::RankingEvidence {
+            needs_skill: self.needs_skill,
+            phase: self.phase.clone(),
+            context_complete: self.context_assessed.then_some(
+                quality.summary == crate::output::ContextQuality::Complete
+                    && quality.prompt_complete
+                    && quality.task_anchor_known
+                    && !quality.history_windowed
+                    && !quality.attachments_omitted
+                    && !quality.source_gaps,
+            ),
+        }
+    }
+
     /// `disabled` when an effect flag turned persistence off, `recorded` when a
     /// qualified store actually backed this run, `unavailable` otherwise. It
     /// reported `unavailable` unconditionally before, which said nothing true
@@ -5391,6 +5411,7 @@ fn finalize_failed_recording(
                 error.1,
                 invocation.clock().now().as_millis(),
                 &progress.metrics,
+                &progress.evaluated.ranking_evidence(),
             ),
             Ok(true)
         )
@@ -5405,6 +5426,7 @@ fn record_failed_attempts(
     reason: &str,
     elapsed_ms: u64,
     metrics: &ExecutionMetrics,
+    evidence: &crate::storage::RankingEvidence,
 ) -> Result<bool, crate::storage::StoreError> {
     let event = crate::storage::NewRankingEvent {
         event_id: recording.event_id.clone(),
@@ -5450,7 +5472,7 @@ fn record_failed_attempts(
         .work_budget()
         .map_err(crate::storage::StoreError::Runtime)?;
     let cleanup_cx = invocation.runtime().request_cx_with_budget(budget);
-    crate::storage::record_ranking_with_attempts(
+    crate::storage::record_ranking_with_evidence(
         invocation,
         clock,
         &cleanup_cx,
@@ -5460,6 +5482,7 @@ fn record_failed_attempts(
         &[],
         None,
         &recording.attempts,
+        Some(evidence),
     )
 }
 

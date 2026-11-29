@@ -1698,15 +1698,47 @@ fn gaps_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<String
                         })
                 });
         let evidence = finish_invocation(invocation, result)?;
+        let total = evidence.events.len();
+        let missing_need = evidence
+            .events
+            .iter()
+            .filter(|event| event.needs_skill.is_none())
+            .count();
+        let missing_context = evidence
+            .events
+            .iter()
+            .filter(|event| event.context_complete.is_none())
+            .count();
+        let missing_phase = evidence
+            .events
+            .iter()
+            .filter(|event| event.phase.is_none())
+            .count();
+        let unrecorded_fields: Vec<_> = [
+            ("needs_skill", missing_need),
+            ("context_complete", missing_context),
+            ("phase", missing_phase),
+        ]
+        .into_iter()
+        .filter_map(|(field, missing)| (missing == total).then_some(field))
+        .collect();
         let source = json!({
             "kind": "ledger",
+            "schema_version": evidence.schema_version,
             "as_of_unix_ms": evidence.as_of_unix_ms,
             "cutoff_unix_ms": evidence.cutoff_unix_ms,
             "events_truncated": evidence.events_truncated,
             "proposals_truncated": evidence.proposals_truncated,
             "event_limit": crate::storage::ledger::GAP_EVENT_LIMIT,
             "proposal_limit": crate::storage::ledger::GAP_PROPOSAL_LIMIT,
-            "unrecorded_fields": ["needs_skill", "context_complete", "phase"],
+            "unrecorded_fields": unrecorded_fields,
+            "missing_evidence_events": {
+                "needs_skill": missing_need,
+                "context_complete": missing_context,
+                "phase": missing_phase,
+            },
+            "upgrade_required_for_new_evidence": evidence.schema_version
+                < crate::storage::ledger::RANKING_EVIDENCE_SCHEMA_VERSION,
         });
         let events = evidence
             .events
@@ -1715,11 +1747,11 @@ fn gaps_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<String
                 event_id: event.event_id,
                 decision: event.decision,
                 reason: event.reason,
-                needs_skill: None,
+                needs_skill: event.needs_skill,
                 max_fit: event.max_fit,
                 negative_feedback: event.negative_feedback,
-                context_complete: None,
-                phase: None,
+                context_complete: event.context_complete,
+                phase: event.phase,
             })
             .collect();
         let proposals = serde_json::to_value(evidence.prospective_proposals).map_err(|_| {
@@ -1795,7 +1827,15 @@ fn gaps_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<String
         out.push_str("Partial history: the bounded report omits older retained records.\n");
     }
     if source["kind"] == "ledger" {
-        out.push_str("Ledger metadata does not record need scores, context completeness, or phases; those remain unknown.\n");
+        out.push_str(&format!(
+            "Missing recorded evidence: need={} context={} phase={}; missing values remain unknown.\n",
+            source["missing_evidence_events"]["needs_skill"],
+            source["missing_evidence_events"]["context_complete"],
+            source["missing_evidence_events"]["phase"],
+        ));
+        if source["upgrade_required_for_new_evidence"] == true {
+            out.push_str("This ledger predates ranking-evidence capture. Run sr ledger migrate --apply with the same ledger directory to retain measurements for new rankings.\n");
+        }
     }
     out.push_str(&format!("{}\n", report.notice));
     if out.len() > crate::output::MAX_OUTPUT_BYTES {
