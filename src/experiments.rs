@@ -5,8 +5,8 @@
 //! 3. Content-digest-bound description overlays;
 //! 4. Roster description quality diagnostics (`sr doctor --descriptions`) and
 //!    suspected coverage-gap analysis (`sr gaps`);
-//! 5. Nine-row inline TUI inspection, watch-generation fencing, non-TTY refusal,
-//!    and clean terminal-state recovery (`p9_frankentui`);
+//! 5. Historical inspection with explicit headless keys and an optional
+//!    controlling-terminal viewer (`p9_frankentui`);
 //! 6. Explicit per-feature P9 gate dispositions (`p9_acceptance_gate`).
 
 use crate::limits::{RERANK_BODY_EXCERPT_SCALARS, RERANK_DESCRIPTION_SCALARS};
@@ -717,25 +717,29 @@ pub fn analyze_coverage_gaps(events: &[GapObservationInput]) -> CoverageGapsRepo
 }
 
 // =============================================================================
-// 5. Nine-Row Inline FrankenTUI Inspection & Safe Selection (sr-roadmap-l1i.10.6..10.8)
+// 5. Historical Inspection Model (sr-roadmap-l1i.10.6..10.8)
 // =============================================================================
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TuiCandidateRow {
     pub rank: usize,
     pub skill_id: String,
-    pub invocation_name: String,
-    pub rank_score: f64,
-    pub fit: f64,
+    pub invocation_name: Option<String>,
+    pub rank_score: Option<f64>,
+    pub fit: Option<f64>,
     pub source: String,
+    pub content_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TuiState {
+    pub event_id: Option<String>,
+    pub recorded_at_unix_ms: Option<u64>,
     pub decision: String,
-    pub phase: String,
-    pub needs_skill: f64,
-    pub choice_confidence: f64,
+    pub reason: String,
+    pub phase: Option<String>,
+    pub needs_skill: Option<f64>,
+    pub choice_confidence: Option<f64>,
     pub freshness: String,
     pub watch_enabled: bool,
     pub show_evidence: bool,
@@ -743,123 +747,137 @@ pub struct TuiState {
     pub last_refresh_ms: u64,
     pub selected_skill: Option<TuiCandidateRow>,
     pub candidates: Vec<TuiCandidateRow>,
-    pub terminal_restored: bool,
+}
+
+impl Default for TuiState {
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 
 impl TuiState {
-    pub fn sample_default() -> Self {
+    /// Missing evidence is unavailable, never an example recommendation.
+    pub fn empty() -> Self {
         Self {
-            decision: "ranked".into(),
-            phase: "debugging".into(),
-            needs_skill: 0.82,
-            choice_confidence: 0.78,
-            freshness: "fresh".into(),
+            event_id: None,
+            recorded_at_unix_ms: None,
+            decision: "unavailable".into(),
+            reason: "no-recorded-ranking".into(),
+            phase: None,
+            needs_skill: None,
+            choice_confidence: None,
+            freshness: "unknown".into(),
             watch_enabled: false,
             show_evidence: false,
             active_generation: 1,
-            last_refresh_ms: 1_000,
+            last_refresh_ms: 0,
             selected_skill: None,
-            candidates: vec![
-                TuiCandidateRow {
-                    rank: 1,
-                    skill_id: "sk-rust-triage".into(),
-                    invocation_name: "rust-test-triage".into(),
-                    rank_score: 0.64,
-                    fit: 0.88,
-                    source: "project".into(),
-                },
-                TuiCandidateRow {
-                    rank: 2,
-                    skill_id: "sk-cargo-nextest".into(),
-                    invocation_name: "cargo-nextest-runner".into(),
-                    rank_score: 0.24,
-                    fit: 0.71,
-                    source: "user".into(),
-                },
-                TuiCandidateRow {
-                    rank: 3,
-                    skill_id: "sk-asan-debug".into(),
-                    invocation_name: "sanitizer-diagnostics".into(),
-                    rank_score: 0.12,
-                    fit: 0.59,
-                    source: "project".into(),
-                },
-            ],
-            terminal_restored: false,
+            candidates: Vec::new(),
         }
     }
 
-    /// Render the inline FrankenTUI layout in at most `max_rows.clamp(3, 9)` lines.
-    /// Sanitizes all dynamic text so control characters cannot escape the pane.
+    /// Bounded historical inspection text; this does not operate a terminal.
     pub fn render_inline(&self, max_rows: usize) -> Vec<String> {
         let cap = max_rows.clamp(3, 9);
+        let clean =
+            |text: &str| crate::output::table::sanitize_terminal_text(text).replace('\n', " ");
+        let metric = |value: Option<f64>| match value {
+            Some(value) if value.is_finite() && (0.0..=1.0).contains(&value) => {
+                format!("{value:.2}")
+            }
+            _ => "unknown".into(),
+        };
         let mut lines = Vec::with_capacity(cap);
         lines.push(format!(
-            "SkillRanker TUI [decision={} phase={} gen={} watch={} fresh={}]",
-            crate::output::table::sanitize_terminal_text(&self.decision),
-            crate::output::table::sanitize_terminal_text(&self.phase),
-            self.active_generation,
-            if self.watch_enabled { "on" } else { "off" },
-            crate::output::table::sanitize_terminal_text(&self.freshness),
+            "SkillRanker history [decision={} phase={} freshness={}]",
+            clean(&self.decision),
+            clean(self.phase.as_deref().unwrap_or("unknown")),
+            clean(&self.freshness),
         ));
         if cap >= 4 {
             lines.push(format!(
-                "Gate needs_skill={:.2} choice_confidence={:.2} evidence={}",
-                self.needs_skill,
-                self.choice_confidence,
-                if self.show_evidence {
-                    "expanded"
-                } else {
-                    "compact"
-                }
+                "Recorded gate={} choice_confidence={}",
+                metric(self.needs_skill),
+                metric(self.choice_confidence),
+            ));
+        }
+        if self.show_evidence && cap >= 5 {
+            lines.push(format!(
+                "Event={} recorded_at={} reason={}",
+                clean(self.event_id.as_deref().unwrap_or("unknown")),
+                self.recorded_at_unix_ms
+                    .map_or_else(|| "unknown".into(), |time| time.to_string()),
+                clean(&self.reason),
             ));
         }
         let body_slots = cap.saturating_sub(lines.len() + 1);
-        for cand in self.candidates.iter().take(body_slots.min(5)) {
+        for candidate in self.candidates.iter().take(body_slots.min(5)) {
+            let target = candidate.invocation_name.as_deref().map_or_else(
+                || format!("unresolved ({})", clean(&candidate.skill_id)),
+                clean,
+            );
             let marker = if self
                 .selected_skill
                 .as_ref()
-                .is_some_and(|s| s.skill_id == cand.skill_id)
+                .is_some_and(|selected| selected.skill_id == candidate.skill_id)
             {
                 "*"
             } else {
                 " "
             };
             lines.push(format!(
-                "{marker}[{}] {:<24} score={:.2} fit={:.2} ({})",
-                cand.rank,
-                crate::output::table::sanitize_terminal_text(&cand.invocation_name),
-                cand.rank_score,
-                cand.fit,
-                crate::output::table::sanitize_terminal_text(&cand.source),
+                "{marker}[{}] {} score={} fit={} ({})",
+                candidate.rank,
+                target,
+                metric(candidate.rank_score),
+                metric(candidate.fit),
+                clean(&candidate.source),
             ));
+        }
+        if self.candidates.is_empty() && lines.len() + 1 < cap {
+            lines.push("No recorded candidates".into());
         }
         while lines.len() + 1 < cap {
             lines.push(String::from("  ---"));
         }
         lines.push(String::from(
-            "Keys: [1-5] select target (no auto-exec)  [r] refresh  [w] watch(>=5s)  [e] evidence  [q] quit",
+            "Keys: [1-5] select historical reference  [e] evidence  [q] quit; no skill execution",
         ));
         lines.truncate(cap);
         lines
     }
 
-    /// Apply a key action or watch refresh with generation fencing and 5-second
-    /// minimum watch interval. Returns `true` when the user exits (`q`).
-    pub fn handle_key(&mut self, key: char, now_ms: u64) -> bool {
+    /// Select only a recorded rank with an exact historical snapshot binding.
+    /// The protected ledger reader supplies names and hashes only for matches.
+    /// Selection and quit end the script; neither changes terminal state.
+    pub fn handle_key(&mut self, key: char, _now_ms: u64) -> bool {
         match key {
             '1'..='5' => {
-                let idx = (key as usize) - ('1' as usize);
-                if let Some(cand) = self.candidates.get(idx).cloned() {
-                    self.selected_skill = Some(cand);
+                if !matches!(self.decision.as_str(), "ranked" | "explicit")
+                    || !self.event_id.as_ref().is_some_and(|id| !id.is_empty())
+                {
+                    return false;
                 }
-                false
-            }
-            'r' => {
-                self.active_generation += 1;
-                self.last_refresh_ms = now_ms;
-                self.freshness = "refreshed".into();
-                false
+                let rank = (key as usize) - ('0' as usize);
+                let mut matches = self.candidates.iter().filter(|row| row.rank == rank);
+                let Some(candidate) = matches.next() else {
+                    return false;
+                };
+                if matches.next().is_some()
+                    || candidate.skill_id.is_empty()
+                    || !candidate
+                        .invocation_name
+                        .as_ref()
+                        .is_some_and(|name| !name.is_empty())
+                    || !candidate
+                        .content_hash
+                        .as_ref()
+                        .is_some_and(|hash| !hash.is_empty())
+                {
+                    return false;
+                }
+                self.selected_skill = Some(candidate.clone());
+                true
             }
             'w' => {
                 self.watch_enabled = !self.watch_enabled;
@@ -869,16 +887,33 @@ impl TuiState {
                 self.show_evidence = !self.show_evidence;
                 false
             }
-            'q' => {
-                self.terminal_restored = true;
-                true
-            }
+            'q' => true,
             _ => false,
         }
     }
 
-    /// Attempt a watch-triggered update. Enforces the 5,000 ms minimum interval
-    /// and rejects stale generations (`candidate_generation <= active_generation`).
+    /// Replace all historical evidence after one bounded refresh. A new
+    /// abstention or failed read must not retain the previous candidates.
+    pub fn apply_refreshed_state(
+        &mut self,
+        generation: u64,
+        now_ms: u64,
+        mut next: Self,
+    ) -> Result<bool, &'static str> {
+        if generation <= self.active_generation {
+            return Err("stale-generation-ignored");
+        }
+        next.watch_enabled = self.watch_enabled;
+        next.show_evidence = self.show_evidence;
+        next.selected_skill = None;
+        next.active_generation = generation;
+        next.last_refresh_ms = now_ms;
+        *self = next;
+        Ok(true)
+    }
+
+    /// Model-only row update fencing. Row-only
+    /// updates cannot inherit a previous event's verified snapshot binding.
     pub fn apply_watch_update(
         &mut self,
         candidate_generation: u64,
@@ -896,10 +931,52 @@ impl TuiState {
         }
         self.active_generation = candidate_generation;
         self.last_refresh_ms = now_ms;
+        self.selected_skill = None;
+        self.event_id = None;
+        self.recorded_at_unix_ms = None;
+        self.phase = None;
+        self.needs_skill = None;
+        self.choice_confidence = None;
         self.candidates = new_candidates;
-        self.freshness = "watch-updated".into();
+        self.freshness = "unverified-update".into();
         Ok(true)
     }
+}
+
+/// Validate before any history read. Interactive refresh/watch belong to the
+/// optional terminal driver and cannot be simulated by a headless key script.
+pub fn validate_tui_headless_input(
+    headless_keys: Option<&str>,
+    max_rows: usize,
+) -> Result<&str, ExperimentError> {
+    let keys = headless_keys.ok_or_else(|| {
+        ExperimentError::InvalidInput("headless inspection requires explicit --keys".into())
+    })?;
+    if !(3..=9).contains(&max_rows) {
+        return Err(ExperimentError::InvalidInput(
+            "--rows must be an integer from 3 to 9".into(),
+        ));
+    }
+    if keys.len() > 1_024 {
+        return Err(ExperimentError::InvalidInput(
+            "--keys exceeds the 1024-byte headless input limit".into(),
+        ));
+    }
+    if keys.contains(['r', 'w']) {
+        return Err(ExperimentError::InvalidInput(
+            "refresh and watch are unavailable in headless inspection; run sr tui again to read newer history"
+                .into(),
+        ));
+    }
+    if keys
+        .chars()
+        .any(|key| !matches!(key, '1'..='5' | 'e' | 'q'))
+    {
+        return Err(ExperimentError::InvalidInput(
+            "--keys accepts only 1-5, e (evidence), and q (quit)".into(),
+        ));
+    }
+    Ok(keys)
 }
 
 pub fn run_tui_session(
@@ -911,40 +988,59 @@ pub fn run_tui_session(
 }
 
 pub fn run_tui_session_with_state(
-    is_tty: bool,
+    _is_tty: bool,
     headless_keys: Option<&str>,
     max_rows: usize,
     initial_state: Option<TuiState>,
 ) -> Result<Value, ExperimentError> {
-    if !is_tty && headless_keys.is_none() {
-        return Err(ExperimentError::NonTty(
-            "sr tui requires an interactive terminal (TTY); use `sr rank --table` or `sr rank --json` for non-interactive output".into(),
-        ));
-    }
-    let mut state = initial_state.unwrap_or_else(TuiState::sample_default);
-    let keys = headless_keys.unwrap_or("q");
-    let mut now_ms = 2_000_u64;
-    for ch in keys.chars() {
-        now_ms += 1_000;
-        if state.handle_key(ch, now_ms) {
+    let keys = validate_tui_headless_input(headless_keys, max_rows)?;
+    let mut state = initial_state.unwrap_or_default();
+    // An injected state cannot claim selection or active background work that
+    // this headless invocation has not performed.
+    state.selected_skill = None;
+    state.watch_enabled = false;
+    for key in keys.chars() {
+        if state.handle_key(key, 0) {
             break;
         }
     }
-    state.terminal_restored = true;
+    Ok(tui_session_document(&state, max_rows, "headless", None))
+}
+
+/// Terminal cleanup is measured by the optional driver, never by the reducer.
+/// A headless caller supplies None because it never changes terminal modes.
+pub(crate) fn tui_session_document(
+    state: &TuiState,
+    max_rows: usize,
+    mode: &str,
+    terminal_state_restored: Option<bool>,
+) -> Value {
     let rendered_lines = state.render_inline(max_rows);
-    Ok(json!({
+    json!({
         "schema": TUI_SCHEMA,
+        "mode": mode,
+        "historical": true,
+        "actionable": false,
+        "event_id": state.event_id,
+        "recorded_at_unix_ms": state.recorded_at_unix_ms,
+        "decision": state.decision,
+        "reason": state.reason,
+        "phase": state.phase,
+        "needs_skill": state.needs_skill,
+        "choice_confidence": state.choice_confidence,
+        "freshness": state.freshness,
         "row_count": rendered_lines.len(),
-        "max_rows": max_rows.clamp(3, 9),
+        "max_rows": max_rows,
         "rendered_lines": rendered_lines,
         "selected_skill": state.selected_skill,
+        "candidates": state.candidates,
         "watch_enabled": state.watch_enabled,
         "show_evidence": state.show_evidence,
         "active_generation": state.active_generation,
-        "terminal_state_restored": state.terminal_restored,
-        "escape_cleanup_sequence": "\\u001b[?25h\\u001b[0m",
+        "terminal_state_changed": terminal_state_restored.is_some(),
+        "terminal_state_restored": terminal_state_restored,
         "loader_executed": false,
-    }))
+    })
 }
 
 pub fn p9_experiment_dispositions() -> Value {
@@ -987,10 +1083,15 @@ pub fn p9_experiment_dispositions() -> Value {
             {
                 "id": "p9_frankentui",
                 "bead": "sr-roadmap-l1i.10.7",
-                "disposition": "shipped-feature-gated-tui",
+                "disposition": if cfg!(all(feature = "tui", unix)) {
+                    "interactive-historical-inspection"
+                } else {
+                    "headless-historical-inspection"
+                },
+                "interactive_tui_available": cfg!(all(feature = "tui", unix)),
                 "default_production_selector_changed": false,
                 "budget_neutral": true,
-                "summary": "Optional 9-row inline TUI (`--features tui`) with non-TTY refusal, 5s watch coalescing, generation fencing, and clean terminal restoration."
+                "summary": "Explicit --keys inspects recorded history. Optional tui builds provide controlling-terminal refresh/watch and measured cleanup. All selections are snapshot-bound historical references."
             }
         ]
     })

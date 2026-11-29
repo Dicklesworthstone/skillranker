@@ -26,9 +26,17 @@ fn a_planned_command_names_the_phase_it_waits_for() {
         skillranker::capabilities::planned_command_phase("tui"),
         None
     );
-    let (code, value) = run(&["gaps", "--json"]);
-    assert_eq!(code, Some(0), "{value}");
-    assert_eq!(value["schema"], "sr.gaps.v1", "{value}");
+    let missing = std::env::temp_dir().join(format!(
+        "sr-planned-gaps-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let (code, value) = run(&["gaps", "--json", "--dir", missing.to_str().unwrap()]);
+    assert_eq!(code, Some(9), "{value}");
+    assert_eq!(value["error"]["kind"], "storage-failure", "{value}");
 }
 
 #[test]
@@ -81,13 +89,29 @@ fn an_unknown_command_is_still_an_ordinary_usage_error() {
 fn an_implemented_command_is_never_reported_as_planned() {
     // capabilities lists rank, roster, doctor, demo, replay, ledger, gaps and tui
     // with a phase too; none of them may be refused as unbuilt.
-    for command in ["capabilities", "roster", "doctor", "gaps"] {
+    for command in ["capabilities", "roster", "doctor"] {
         let (code, _) = run(&[command, "--json"]);
         assert_eq!(code, Some(0), "{command} is implemented");
     }
-    let (tui_code, tui_val) = run(&["tui", "--keys", "1q", "--json"]);
-    assert_eq!(tui_code, Some(0), "{tui_val}");
-    assert_eq!(tui_val["schema"], "sr.tui.v1");
+    // Headless historical inspection must reach a real store, not a demo.
+    let missing = std::env::temp_dir().join(format!(
+        "sr-planned-tui-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let (tui_code, tui_val) = run(&[
+        "tui",
+        "--keys",
+        "1q",
+        "--dir",
+        missing.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(tui_code, Some(9), "{tui_val}");
+    assert_eq!(tui_val["error"]["kind"], "storage-failure");
 }
 
 #[test]
@@ -113,5 +137,24 @@ fn planned_flag_spelling_is_not_a_global_argument_scan() {
                 .contains("planned for phase"),
             "{value}"
         );
+    }
+}
+
+#[test]
+fn tui_validates_headless_input_before_opening_history() {
+    let missing = "/missing-skillranker-tui-input-validation";
+    for args in [
+        vec!["tui", "--keys", "r", "--dir", missing, "--json"],
+        vec!["tui", "--keys", "w", "--dir", missing, "--json"],
+        vec![
+            "tui", "--keys", "q", "--rows", "2", "--dir", missing, "--json",
+        ],
+        vec![
+            "tui", "--keys", "q", "--rows", "10", "--dir", missing, "--json",
+        ],
+    ] {
+        let (code, value) = run(&args);
+        assert_eq!(code, Some(2), "{value}");
+        assert_eq!(value["error"]["kind"], "invalid-usage", "{value}");
     }
 }

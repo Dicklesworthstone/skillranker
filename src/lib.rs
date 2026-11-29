@@ -36,3 +36,6 @@ pub mod sqlite_engine;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod storage;
 pub mod subprocess;
+
+#[cfg(all(feature = "tui", unix))]
+pub mod tui;

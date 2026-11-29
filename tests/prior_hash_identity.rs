@@ -69,11 +69,24 @@ fn digest_spellings_share_evidence_without_crossing_policy_or_revision_boundarie
             0.0,
         );
     }
-    assert_eq!(current_prior_delta(&snapshot, "sk-useful", &"b".repeat(64)), 0.0);
+    assert_eq!(
+        current_prior_delta(&snapshot, "sk-useful", &"b".repeat(64)),
+        0.0
+    );
     assert_eq!(current_prior_delta(&snapshot, "other-skill", HASH), 0.0);
     let serialized = snapshot.to_serialized();
-    assert!(serialized.pooled.iter().all(|cell| cell.content_hash == HASH));
-    assert!(serialized.by_phase.iter().all(|cell| cell.content_hash == HASH));
+    assert!(
+        serialized
+            .pooled
+            .iter()
+            .all(|cell| cell.content_hash == HASH)
+    );
+    assert!(
+        serialized
+            .by_phase
+            .iter()
+            .all(|cell| cell.content_hash == HASH)
+    );
     let cell = serialized
         .pooled
         .iter()

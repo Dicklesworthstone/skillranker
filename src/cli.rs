@@ -13,7 +13,7 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--json] [--limit N] [--cursor TOKEN]\n       sr roster --snapshot FILE | --diff FILE\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S]] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--json | --table]\n       sr tui [--dir DIR] [--keys KEYS] [--rows N] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
+const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--json] [--limit N] [--cursor TOKEN]\n       sr roster --snapshot FILE | --diff FILE\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S]] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
 
 const EVAL_HELP: &str = "sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S]] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n\nEvaluate recorded or synthetic replay batches against local or comparison policies with bounded runtime and explicit accounting.\nWith --labels, score a labeled case frame against independent judgments, optionally over a stratified sample frozen before labels are joined.\n";
 
@@ -23,7 +23,7 @@ const STATS_HELP: &str = "sr stats [--since DURATION] [--by-skill] [--dir DIR] [
 
 const GAPS_HELP: &str = "sr gaps [--dir DIR] [--input FILE] [--json | --table]\n\nReport suspected coverage or retrieval gaps from retained evidence. High-need/low-fit signals require measured estimates and complete context; unknown context and prospective proposals are reported separately.\n";
 
-const TUI_HELP: &str = "sr tui [--dir DIR] [--keys KEYS] [--rows N] [--json]\n\nOpen the nine-row inline FrankenTUI viewer to inspect relative rank scores, fit, freshness, and evidence without executing any skill loader.\n";
+const TUI_HELP: &str = "sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n\nInspect retained historical rankings in the optional interactive viewer, or use --keys for a headless script. Use --event when history contains multiple sessions or branches. Keys: 1-5 select a snapshot-bound historical reference, e shows recorded evidence, q exits; the interactive viewer also supports r to reread history and w to watch at intervals of at least five seconds. Unknown measurements remain null; selection never executes a skill.\n";
 
 const BUDGET_HELP: &str = "sr budget [--max-attempts N --window 1h [--apply]] [--json]\n\nInspect the optional shared HTTP-attempt allowance and its accounting health, or preview and, with --apply, configure it: 1 to 10,000 admissions per fixed one-hour UTC window for each endpoint origin, across this user's local sr processes. No network request is made.\n";
 const SNOOZE_HELP: &str = "sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n\nPreview, then with --apply write, a temporary advisory snooze in the recorded event's workspace, session and agent branch. DURATION is 1m to 24h (e.g. 30m, 2h). Explicit skill requests still resolve; a snooze is not a usefulness label.\n";
@@ -1039,14 +1039,21 @@ fn command() -> Command {
                     Arg::new("dir")
                         .long("dir")
                         .value_name("DIR")
-                        .help("Custom ledger directory to inspect latest ranking event")
+                        .help("Ledger directory containing historical ranking evidence")
+                        .action(ArgAction::Set),
+                )
+                .arg(
+                    Arg::new("event")
+                        .long("event")
+                        .value_name("EVENT_ID")
+                        .help("Inspect this retained event instead of requiring an unambiguous session")
                         .action(ArgAction::Set),
                 )
                 .arg(
                     Arg::new("keys")
                         .long("keys")
                         .value_name("KEYS")
-                        .help("Headless key sequence for non-interactive inspection (e.g. '1ewrq')")
+                        .help("Headless historical inspection keys: 1-5, e, q (e.g. 'eq')")
                         .action(ArgAction::Set),
                 )
                 .arg(
@@ -1802,114 +1809,203 @@ fn gaps_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<String
     Ok(crate::output::table::sanitize_terminal_text(&out))
 }
 
-fn load_latest_tui_state_from_ledger(
+fn load_tui_state_from_ledger(
     clock: &EntryClock,
-    dir: &str,
-) -> Result<Option<crate::experiments::TuiState>, Failure> {
+    location: crate::storage::LedgerLocation,
+    query: crate::storage::ledger::inspection::InspectionQuery,
+) -> Result<
+    (
+        crate::experiments::TuiState,
+        Option<crate::storage::ledger::inspection::InspectionScope>,
+    ),
+    Failure,
+> {
     use crate::experiments::{TuiCandidateRow, TuiState};
+    use crate::storage::ledger::inspection::{
+        InspectionQuery, InspectionRead, inspect_recorded_ranking,
+    };
+    let explicit_event = matches!(&query, InspectionQuery::Event(_));
     let invocation = crate::runtime::ProcessInvocation::from_clock(*clock)
         .map_err(|_| (6u8, "timeout", "Local runtime unavailable".into()))?;
-    let mut loaded: Option<TuiState> = None;
-    if let Ok(cx) = invocation.request_cx()
-        && let Ok(
-            crate::storage::LedgerOpen::Ready(store) | crate::storage::LedgerOpen::ReadOnly(store),
-        ) = crate::storage::open_ledger(
-            &invocation,
-            &cx,
-            crate::storage::LedgerAccess::ExistingOnly,
-            crate::storage::LedgerLocation::Directory(PathBuf::from(dir)),
-        )
-        && let Ok(conn) = rusqlite::Connection::open_with_flags(
-            store.database_path(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-    {
-        let busy_ms = clock
-            .remaining_until_expiry()
-            .as_millis()
-            .min(crate::limits::DEFAULT_SQLITE_BUSY_WAIT_MS);
-        let _ = conn.busy_timeout(std::time::Duration::from_millis(busy_ms));
-        if let Ok((event_id, decision)) = conn.query_row(
-            "SELECT event_id, decision FROM ranking_events ORDER BY created_at_unix_ms DESC LIMIT 1",
-            [],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        ) {
-            let mut candidates = Vec::new();
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT skill_id, COALESCE(rank_score, normalized_probability, raw_probability, 0.0), COALESCE(fit_score, 0.0)
-                 FROM ranking_candidates
-                 WHERE event_id = ?1 AND excluded = 0
-                 ORDER BY COALESCE(rank_position, 999) ASC, COALESCE(rank_score, raw_probability, 0.0) DESC
-                 LIMIT 5",
+    let result = invocation
+        .request_cx()
+        .map_err(|_| (6u8, "timeout", "Runtime context unavailable".into()))
+        .and_then(|cx| {
+            inspect_recorded_ranking(&invocation, &cx, location.clone(), query).map_err(
+                |error| match error {
+                    crate::storage::StoreError::Missing => (
+                        9u8,
+                        "storage-failure",
+                        "No ledger exists at the requested location; initialize it before inspection"
+                            .into(),
+                    ),
+                    crate::storage::StoreError::Cancelled
+                    | crate::storage::StoreError::Runtime(_) => (
+                        6u8,
+                        "timeout",
+                        "The historical inspection exceeded its deadline".into(),
+                    ),
+                    error => (
+                        9u8,
+                        "storage-failure",
+                        storage_failure("Cannot inspect recorded ranking", &error, &location),
+                    ),
+                },
             )
-                && let Ok(rows) = stmt.query_map([&event_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, f64>(1)?,
-                        row.get::<_, f64>(2)?,
-                    ))
+        });
+    match finish_invocation(invocation, result)? {
+        InspectionRead::Empty if explicit_event => Err((
+            3u8,
+            "missing-session",
+            "The selected event has no retained ranking record".into(),
+        )),
+        InspectionRead::Empty => Ok((TuiState::empty(), None)),
+        InspectionRead::Ambiguous => Err((
+            3u8,
+            "ambiguous-session",
+            "The ledger contains multiple workspaces, sessions, or branches; select --event EVENT_ID"
+                .into(),
+        )),
+        InspectionRead::Found(record) => {
+            let mut state = TuiState::empty();
+            state.event_id = Some(record.event_id);
+            state.recorded_at_unix_ms = Some(record.recorded_at_unix_ms);
+            state.decision = record.decision;
+            state.reason = record.reason;
+            state.freshness = "historical-recorded".into();
+            state.candidates = record
+                .candidates
+                .into_iter()
+                .map(|candidate| TuiCandidateRow {
+                    rank: candidate.rank,
+                    skill_id: candidate.skill_id,
+                    invocation_name: candidate.invocation_name,
+                    content_hash: candidate.content_hash,
+                    rank_score: candidate.rank_score,
+                    fit: candidate.fit,
+                    source: candidate.source,
                 })
-            {
-                for (idx, item) in rows.flatten().enumerate() {
-                    candidates.push(TuiCandidateRow {
-                        rank: idx + 1,
-                        skill_id: item.0.clone(),
-                        invocation_name: item.0,
-                        rank_score: item.1,
-                        fit: item.2,
-                        source: "ledger".into(),
-                    });
-                }
-            }
-            let mut state = TuiState::sample_default();
-            state.decision = decision;
-            state.freshness = "ledger-latest".into();
-            if !candidates.is_empty() {
-                state.candidates = candidates;
-            }
-            loaded = Some(state);
+                .collect();
+            Ok((state, Some(record.scope)))
         }
     }
-    finish_invocation(invocation, Ok(loaded))
 }
 
 fn tui_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<String, Failure> {
+    use crate::storage::ledger::inspection::InspectionQuery;
     timely(clock)?;
-    let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
     let keys = matches.get_one::<String>("keys").map(String::as_str);
-    let max_rows = match matches.get_one::<String>("rows") {
-        Some(text) => text.parse::<usize>().map_err(|_| {
+    let max_rows = matches
+        .get_one::<String>("rows")
+        .map_or(Ok(9), |text| text.parse::<usize>())
+        .map_err(|_| {
             (
                 2u8,
                 "invalid-usage",
                 "--rows must be an integer from 3 to 9".into(),
             )
-        })?,
-        None => 9,
-    };
-    let initial_state = match matches.get_one::<String>("dir") {
-        Some(dir) => load_latest_tui_state_from_ledger(clock, dir)?,
-        None => None,
-    };
-    let val = crate::experiments::run_tui_session_with_state(is_tty, keys, max_rows, initial_state)
-        .map_err(|err| {
-            let kind = err.kind();
-            (kind.exit_code() as u8, kind.as_str(), err.to_string())
         })?;
-    timely(clock)?;
-    if matches.get_flag("json") || !is_tty {
-        return Ok(format!("{val:#}\n"));
+    if !(3..=9).contains(&max_rows) {
+        return Err((
+            2u8,
+            "invalid-usage",
+            "--rows must be an integer from 3 to 9".into(),
+        ));
     }
-    let mut out = String::new();
-    if let Some(lines) = val["rendered_lines"].as_array() {
-        for line in lines {
-            if let Some(text) = line.as_str() {
-                out.push_str(text);
-                out.push('\n');
+    let map_error = |error: crate::experiments::ExperimentError| {
+        let kind = error.kind();
+        (kind.exit_code() as u8, kind.as_str(), error.to_string())
+    };
+    if keys.is_some() {
+        crate::experiments::validate_tui_headless_input(keys, max_rows).map_err(map_error)?;
+    } else {
+        #[cfg(all(feature = "tui", unix))]
+        crate::tui::validate_terminal().map_err(map_error)?;
+        #[cfg(not(all(feature = "tui", unix)))]
+        return Err((
+            2u8,
+            "invalid-usage",
+            "Interactive inspection requires a build with --features tui; use --keys for headless inspection"
+                .into(),
+        ));
+    }
+    let query = match matches.get_one::<String>("event") {
+        Some(id) => {
+            if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+                return Err((
+                    2u8,
+                    "invalid-usage",
+                    "--event requires a nonempty event ID of at most 256 bytes".into(),
+                ));
             }
+            InspectionQuery::Event(id.clone())
         }
-    }
-    Ok(crate::output::table::sanitize_terminal_text(&out))
+        None => InspectionQuery::Unambiguous,
+    };
+    let location = match matches.get_one::<String>("dir") {
+        Some(dir) => crate::storage::LedgerLocation::Directory(PathBuf::from(dir)),
+        None => crate::storage::LedgerLocation::Platform,
+    };
+    let (initial_state, scope) =
+        load_tui_state_from_ledger(clock, location.clone(), query.clone())?;
+    let value = if keys.is_some() {
+        let value = crate::experiments::run_tui_session_with_state(
+            false,
+            keys,
+            max_rows,
+            Some(initial_state),
+        )
+        .map_err(map_error)?;
+        timely(clock)?;
+        value
+    } else {
+        #[cfg(all(feature = "tui", unix))]
+        {
+            // Once chosen, refreshes stay bound to this workspace, session and
+            // agent branch. Every read gets its own bounded invocation clock.
+            let mut refresh_query = scope.map_or(query, InspectionQuery::LatestInScope);
+            crate::tui::run_interactive(initial_state, max_rows, move || {
+                let refresh_clock = EntryClock::capture()
+                    .map_err(|_| "Historical refresh clock unavailable".to_owned())?;
+                let (next, scope) = load_tui_state_from_ledger(
+                    &refresh_clock,
+                    location.clone(),
+                    refresh_query.clone(),
+                )
+                .map_err(|(_, _, message)| message)?;
+                if let Some(scope) = scope {
+                    refresh_query = InspectionQuery::LatestInScope(scope);
+                }
+                Ok(next)
+            })
+            .map_err(map_error)?
+        }
+        #[cfg(not(all(feature = "tui", unix)))]
+        {
+            let _ = (initial_state, scope);
+            return Err((
+                2u8,
+                "invalid-usage",
+                "Interactive inspection unavailable".into(),
+            ));
+        }
+    };
+    // Interactive viewing can outlive the ranking deadline. The terminal driver
+    // has restored the terminal before this separate stdout publication.
+    let bytes = crate::output::encode(&value).map_err(|_| {
+        (
+            7u8,
+            "output-limit",
+            "Historical inspection exceeds the output limit".into(),
+        )
+    })?;
+    String::from_utf8(bytes).map_err(|_| {
+        (
+            7u8,
+            "output-limit",
+            "Cannot encode historical inspection".into(),
+        )
+    })
 }
 
 fn calibrate_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<String, Failure> {

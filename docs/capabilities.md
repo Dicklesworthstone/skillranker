@@ -9,7 +9,7 @@
 | `planned_flags` | Flags the parser knows but refuses until their phase ships (currently empty; all documented flags are implemented) |
 | `adapters` | Adapter support, identity and visibility semantics, tested and unverified versions, and conformance evidence |
 | `schemas` | Output, configuration, roster import/listing/snapshot/diff, retrieval and question-policy versions |
-| `features` | Compiled Cargo features and whether each is implemented (`tui` is implemented and feature-gated on `tui`) |
+| `features` | Compiled Cargo features and available behavior: headless TUI inspection is always available; interactive TUI inspection requires the `tui` feature on Unix |
 | `limits` | Every default resource limit, with its name, unit and maximum |
 | `exit_codes` | Success, plus every error kind with its exit code |
 

@@ -39,6 +39,9 @@ SUMMARY = re.compile(
 TEST_FN = re.compile(r"#\[test\]\s*(?:#\[[^\]]*\]\s*)*fn\s+([a-z0-9_]+)\s*\(")
 IGNORED_FN = re.compile(r"#\[ignore[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*fn\s+([a-z0-9_]+)\s*\(")
 ALL = "all"
+# Catalogs use bounded ASCII Cargo feature names, never CLI switches or selectors.
+FEATURE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]{0,127}")
+MAX_FEATURES = 32
 
 
 # Structured product evidence is separate from the runner-mechanics schema.
@@ -124,6 +127,7 @@ def product_identity(catalog_path):
     import hashlib
     import os
     import subprocess
+    features = load_catalog(catalog_path)["features"]
     env = {key: os.environ[key] for key in ('PATH', 'HOME') if key in os.environ}
     def git(*args):
         result = subprocess.run(['/usr/bin/git', '-c', 'core.fsmonitor=false', *args],
@@ -154,7 +158,7 @@ def product_identity(catalog_path):
     digest = lambda p: hashlib.sha256(bounded_bytes(p, MAX_ARTIFACT)).hexdigest()
     return {'git_commit': commit, 'local_inputs_sha256': hashlib.sha256(canonical_bytes(hashes)).hexdigest(),
             'lock_sha256': hashes['Cargo.lock'], 'toolchain_sha256': hashes['rust-toolchain.toml'],
-            'catalog_sha256': digest(catalog_path), 'features': [],
+            'catalog_sha256': digest(catalog_path), 'features': features,
             'fixture_sha256': hashes['tests/fixtures/jev-tls/provider_server.py'],
             'remote_inputs_verified': False}
 
@@ -306,8 +310,17 @@ def product_artifact_record(catalog_path, directory, exit_code):
 
 def load_catalog(path):
     catalog = artifact_json(bounded_bytes(path, MAX_ARTIFACT))
-    if catalog.get("schema_version") != 1 or catalog.get("tier") != "rust-product-integration":
+    if (not isinstance(catalog, dict) or catalog.get("schema_version") != 1
+            or catalog.get("tier") != "rust-product-integration"):
         raise ValueError("unsupported catalog")
+    features = catalog.get("features", [])
+    if (not isinstance(features, list) or len(features) > MAX_FEATURES
+            or any(not isinstance(feature, str) or not FEATURE_NAME.fullmatch(feature)
+                   for feature in features)):
+        raise ValueError("invalid catalog features")
+    if len(features) != len(set(features)):
+        raise ValueError("duplicate catalog features")
+    catalog["features"] = features
     ids = [case["id"] for case in catalog["cases"]]
     if len(ids) != len(set(ids)) or not catalog["targets"]:
         raise ValueError("duplicate case IDs or no targets")
@@ -470,6 +483,10 @@ def main(argv):
         for target in load_catalog(argv[2])["targets"]:
             print(target)
         return 0
+    if len(argv) == 3 and argv[1] == "features":
+        for feature in load_catalog(argv[2])["features"]:
+            print(feature)
+        return 0
     if len(argv) == 4 and argv[1] == "evaluate":
         catalog = load_catalog(argv[2])
         records = evaluate(catalog, bounded_bytes(argv[3], MAX_LOG).decode("utf-8", errors="replace"))
@@ -480,7 +497,7 @@ def main(argv):
                           "cases": len(records), "passed": passed,
                           "status": "passed" if passed == len(records) else "failed"}))
         return 0 if passed == len(records) else 1
-    print("usage: product_cases.py check CATALOG | targets CATALOG | evaluate CATALOG LOG | snapshot CATALOG DIR | record CATALOG DIR EXIT",
+    print("usage: product_cases.py check CATALOG | targets CATALOG | features CATALOG | evaluate CATALOG LOG | snapshot CATALOG DIR | record CATALOG DIR EXIT",
           file=sys.stderr)
     return 2
 

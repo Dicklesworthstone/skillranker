@@ -359,7 +359,7 @@ schemas, and optional features available in the installed build.
 | `sr doctor --json` | Inspect local configuration and readiness | `sr doctor --json` |
 | `sr doctor --config` | Explain effective non-secret values and their sources | `sr doctor --config` |
 | `sr capabilities --json` | Describe commands, schemas, features, limits, and exits | `sr capabilities --json` |
-| `sr tui` | Open the inline viewer | `sr tui` |
+| `sr tui` | Inspect retained historical rankings | `sr tui --keys eq --json` |
 
 ### Hooks, feedback, and analysis
 
@@ -1766,28 +1766,55 @@ a post-turn notification is not interchangeable with a pre-turn recommendation h
 
 ## Inline TUI
 
+Inspect retained ranking evidence in an inline terminal viewer:
+
 ```bash
+# Enable optional terminal support when building from this checkout.
+cargo install --path . --locked --features tui
 sr tui
+sr tui --dir /path/to/ledger --event EVENT_ID
 ```
 
-The optional FrankenTUI display uses an inline layout of roughly nine rows in a
-dedicated pane or terminal. It shows relative rank score, fit, source, freshness,
-and decision status. Small terminals use fewer rows and readable text.
+The viewer uses the controlling terminal and stays open until you select a
+historical reference or exit. It shows the recorded decision, relative rank
+score, fit, source, event identity, and timestamp. Unrecorded metrics display
+as `unknown` and remain `null` in JSON. Empty history, abstentions, and unavailable
+decisions have no selectable candidates. The default location is the platform
+ledger; `--dir` selects another initialized ledger.
 
 | Key | Action |
 |---|---|
-| `1`–`5` | Select a locally resolved skill target |
-| `r` | Request a refresh |
-| `w` | Toggle bounded transcript watch |
-| `e` | Show distributions and supporting evidence |
-| `q` | Exit and restore terminal state |
+| `1`–`5` | Select that recorded rank when a complete retained snapshot uniquely binds its skill, invocation name, and revision |
+| `r` | Reread the latest retained decision in the selected session and branch |
+| `w` | Toggle polling of recorded history, with at least five seconds between refreshes |
+| `e` | Include recorded event identity, timestamp, and decision reason |
+| `q` / Escape | Exit the viewer |
 
-Selection never invokes a loader or shell command. Machine-readable selection
-output stays separate from terminal rendering. Watch mode permits one active
-ranking per session, coalesces changes, and enforces a minimum five-second interval.
-A superseded result cannot replace a newer generation's display.
-The TUI stays open until you exit. Each accepted refresh starts a new bounded
-evaluation; the three-second ranking deadline is not the lifetime of the viewer.
+An explicit `--event` selects the initial retained event and establishes the
+workspace, session, and agent branch for subsequent refreshes. Without it, the
+ledger must contain one unambiguous retained scope. Refreshes stay in that scope
+even when other sessions become newer. Each read has a fresh bounded deadline;
+the ranking deadline does not limit how long you can inspect the viewer.
+
+Selection emits a historical reference with `historical: true` and
+`actionable: false`. It does not establish current roster membership or
+loadability. The command never executes a loader or shell, makes provider calls,
+or marks a suggestion as delivered. Terminal rendering stays separate from
+stdout, so you can pipe the resulting JSON. The viewer restores terminal modes
+before publishing its result, including when interrupted.
+
+Headless inspection works without the optional terminal feature:
+
+```bash
+sr tui --keys eq --json
+sr tui --dir /path/to/ledger --event EVENT_ID --keys e2 --json
+```
+
+A headless script accepts `1`–`5`, `e`, and `q`; refresh and watch require the
+interactive viewer. Headless inspection leaves terminal state untouched and
+reports `terminal_state_restored: null`. Use `--rows` to select three to nine
+logical rows; the interactive viewer also clips to the available display cells.
+`sr capabilities --json` reports whether interactive support is compiled in.
 
 ## Architecture
 

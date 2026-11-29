@@ -31,6 +31,8 @@ use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+pub mod inspection;
+
 pub const LEDGER_FILE: &str = "ledger.sqlite3";
 pub const LEDGER_APPLICATION_ID: i64 = 0x53524C47; // SRLG: SkillRanker Ledger
 pub const LEDGER_SCHEMA_VERSION: u32 = 1;

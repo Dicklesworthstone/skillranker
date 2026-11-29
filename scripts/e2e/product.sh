@@ -27,6 +27,10 @@ set --
 for target in $(python3 -I -B scripts/e2e/product_cases.py targets "$catalog"); do
     set -- "$@" --test "$target"
 done
+catalog_features=$(python3 -I -B scripts/e2e/product_cases.py features "$catalog")
+for feature in $catalog_features; do
+    set -- "$@" --features "$feature"
+done
 printf '{"schema_version":1,"suite":"%s","tier":"rust-product-integration","stage":"started"}\n' "$suite"
 # No test-name filter: every positive and negative test in these targets runs.
 # RCH keeps its job/source/worker diagnostics in the files below. Exit 103 is an

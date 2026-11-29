@@ -4,6 +4,10 @@
 
 ### Added
 
+- An optional FrankenTUI viewer opens on the controlling terminal, keeps JSON
+  output separate, and supports bounded historical refresh, five-second watch,
+  resize, evidence inspection, and terminal restoration on exit or interruption.
+  Refreshes remain pinned to the chosen workspace, session, and agent branch.
 - An offline corpus-to-frame exporter connects validated adjudicated primary
   cases and explicitly recorded outcomes to `sr eval`. It preserves failures
   and unknown judgments, checks case/roster/split bindings, and publishes private
@@ -15,6 +19,12 @@
 - Ranking rechecks the active prior snapshot after final asynchronous roster
   revalidation, then enforces the publication deadline again. A calibration
   change during that final read cannot silently publish an older prior result.
+- Historical TUI inspection reads one bounded, retained ledger snapshot and
+  requires explicit event selection when sessions or branches are ambiguous.
+  It preserves unknown measurements and binds selectable names to the recorded
+  skill revision. Empty and abstained results never become sample recommendations.
+  Headless inspection requires explicit keys and reports that it leaves terminal
+  state unchanged; it cannot pretend to refresh or watch history.
 - Learned priors canonicalize bare and `blake3:`-prefixed BLAKE3 digests
   across training, snapshots, and live lookup. Equivalent spellings cannot hide
   duplicate judgments or cells; opaque legacy revision keys and policy isolation

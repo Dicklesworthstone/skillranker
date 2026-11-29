@@ -165,7 +165,17 @@ pub fn registry() -> Value {
             "roster_previews": "separate wide request and complete local inventory bindings",
         },
         "features": {
-            "tui": {"compiled": cfg!(feature = "tui"), "implemented": true},
+            "tui": {
+                "compiled": cfg!(feature = "tui"),
+                "implemented": true,
+                "headless_inspection": true,
+                "interactive_available": cfg!(all(feature = "tui", unix)),
+                "headless_requires_explicit_keys": true,
+                "refresh": "pinned-session-and-agent-branch",
+                "source": "retained-ledger",
+                "historical_references_actionable": false,
+                "provider_calls": false,
+            },
         },
         "limits": limits,
         "exit_codes": {"success": 0, "errors": errors},

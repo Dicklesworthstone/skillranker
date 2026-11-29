@@ -2,8 +2,14 @@
   "schema_version": 1,
   "suite": "tui",
   "tier": "rust-product-integration",
+  "features": [
+    "tui"
+  ],
   "targets": [
-    "tui_contract"
+    "tui_contract",
+    "tui_inspection",
+    "tui_runtime",
+    "planned_commands"
   ],
   "cases": [
     {
@@ -12,7 +18,8 @@
         "tui_clean_recovery"
       ],
       "tests": [
-        "tui_contract::tui_rendering_and_recovery"
+        "tui_contract::empty_history_never_becomes_a_sample_recommendation",
+        "planned_commands::tui_validates_headless_input_before_opening_history"
       ]
     },
     {
@@ -21,7 +28,7 @@
         "tui_clean_recovery"
       ],
       "tests": [
-        "tui_contract::tui_rendering_and_recovery"
+        "tui_runtime::controlling_terminal_keys_refresh_resize_and_signals_restore_real_modes"
       ]
     }
   ]

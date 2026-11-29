@@ -1,7 +1,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 //! Phase P9 acceptance gate: bounded Quill passage retrieval, multi-query RRF
 //! overflow fusion, content-hash-bound description overlays, description
-//! diagnostics, coverage-gap analysis, FrankenTUI inspection, and explicit
+//! diagnostics, coverage-gap analysis, historical inspection, and explicit
 //! per-feature dispositions (sr-roadmap-l1i.10.13).
 //!
 //! Satisfies contract boundary `p9_acceptance_gate` mapped in
@@ -10,7 +10,7 @@
 use skillranker::experiments::{
     DescriptionOverlaySpec, GapObservationInput, SkillDescriptionEntry, analyze_coverage_gaps,
     apply_description_overlay, fuse_overflow_rankings, inspect_roster_descriptions,
-    p9_experiment_dispositions, run_tui_session, select_skill_passage_excerpt,
+    p9_experiment_dispositions, select_skill_passage_excerpt,
 };
 use skillranker::roster::retrieval::QueryInput;
 use skillranker::runtime::ProcessInvocation;
@@ -140,10 +140,32 @@ fn all_p9_contracts_verified() {
     assert_eq!(gaps.suspected_gap_events, 1);
     assert_eq!(gaps.clusters[0].category, "high-need-no-fitting-candidate");
 
-    // 5. FrankenTUI session & explicit per-feature P9 dispositions.
-    let tui_out = run_tui_session(true, Some("2q"), 9).unwrap();
-    assert_eq!(tui_out["terminal_state_restored"], true);
-    assert_eq!(tui_out["selected_skill"]["skill_id"], "sk-cargo-nextest");
+    // 5. Explicit historical inspection; no terminal or loader execution.
+    let state = skillranker::experiments::TuiState {
+        event_id: Some("recorded-p9-event".into()),
+        decision: "ranked".into(),
+        reason: "ranked".into(),
+        freshness: "recorded".into(),
+        candidates: vec![skillranker::experiments::TuiCandidateRow {
+            rank: 2,
+            skill_id: "recorded-p9-skill".into(),
+            invocation_name: Some("historical-skill".into()),
+            rank_score: Some(0.75),
+            fit: Some(0.80),
+            source: "claude_code.project".into(),
+            content_hash: Some("c".repeat(64)),
+        }],
+        ..skillranker::experiments::TuiState::empty()
+    };
+    let tui_out =
+        skillranker::experiments::run_tui_session_with_state(false, Some("2q"), 9, Some(state))
+            .unwrap();
+    assert_eq!(tui_out["selected_skill"]["skill_id"], "recorded-p9-skill");
+    assert_eq!(tui_out["historical"], true);
+    assert_eq!(tui_out["actionable"], false);
+    assert_eq!(tui_out["terminal_state_changed"], false);
+    assert!(tui_out["terminal_state_restored"].is_null());
+    assert_eq!(tui_out["loader_executed"], false);
 
     let dispositions = p9_experiment_dispositions();
     assert_eq!(dispositions["phase"], "P9");
@@ -151,4 +173,20 @@ fn all_p9_contracts_verified() {
     assert_eq!(items.len(), 5);
     assert!(items.iter().all(|item| item["budget_neutral"] == true
         && item["default_production_selector_changed"] == false));
+    let tui = items
+        .iter()
+        .find(|item| item["id"] == "p9_frankentui")
+        .unwrap();
+    assert_eq!(
+        tui["disposition"],
+        if cfg!(all(feature = "tui", unix)) {
+            "interactive-historical-inspection"
+        } else {
+            "headless-historical-inspection"
+        }
+    );
+    assert_eq!(
+        tui["interactive_tui_available"],
+        cfg!(all(feature = "tui", unix))
+    );
 }

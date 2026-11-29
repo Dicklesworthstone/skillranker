@@ -1593,7 +1593,11 @@ member_beads = ["sr-roadmap-l1i.10.7"]
 phase = "P9"
 title = "Build optional nine-row FrankenTUI inspection and safe selection"
 unit_property_tests = [
-    "tests/tui_contract.rs::tui_rendering_and_recovery"
+    "tests/tui_contract.rs::empty_history_never_becomes_a_sample_recommendation",
+    "tests/tui_contract.rs::selection_uses_recorded_rank_and_preserves_its_historical_binding",
+    "tests/tui_contract.rs::selection_refuses_missing_or_ambiguous_snapshot_evidence",
+    "tests/tui_contract.rs::headless_input_cannot_pretend_to_refresh_or_watch",
+    "tests/tui_runtime.rs::controlling_terminal_keys_refresh_resize_and_signals_restore_real_modes"
 ]
 e2e_suite = "tui"
 e2e_cases = ["non-tty-fallback", "terminal-state-restored"]
