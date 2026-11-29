@@ -158,6 +158,17 @@ pub fn registry() -> Value {
             "replay_computation": crate::replay::frozen::COMPUTATION_VERSION,
         },
         "evaluation": {
+            "calibration_export": {
+                "implemented": true,
+                "flag": "--calibration-output",
+                "artifact_schema_version": crate::learning::CALIBRATION_INPUT_SCHEMA_VERSION,
+                "preparation_only": true,
+                "requires": ["dataset", "labels", "replay-evidence"],
+                "source": "independent-labels-and-frozen-replay-evidence",
+                "provider_calls": false,
+                "policy_applied": false,
+                "holdout_evaluated": false,
+            },
             "wire_variants": ["option-order", "option-handle-renaming"],
             "wire_variant_source": "prespecified skill Choice reversal or opaque-handle bijection; stable identities/content unchanged",
             "roster_variants": ["decoy-roster", "lookalike-roster", "hostile-description-roster"],

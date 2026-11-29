@@ -67,6 +67,7 @@ class ExportTest(unittest.TestCase):
         self.assertEqual([r["key"]["case_id"] for r in rows], ["positive", "negative", "failed", "unknown"])
         self.assertEqual(rows[0]["split"], "train")
         self.assertEqual(rows[2]["decision"], "unavailable")
+        self.assertTrue(all(row["near_miss"] is False for row in rows))
         self.assertEqual([l["case_id"] for l in labels], ["positive", "negative", "failed"])
         self.assertEqual(labels[1]["acceptable_skills"], [])
         self.assertTrue(labels[1]["no_skill_needed"])
@@ -75,6 +76,16 @@ class ExportTest(unittest.TestCase):
         for name, digest in receipt["files"].items():
             self.assertEqual(hashlib.sha256((self.output / name).read_bytes()).hexdigest(), digest)
             self.assertEqual((self.output / name).stat().st_mode & 0o777, 0o600)
+
+    def test_near_miss_annotation_comes_from_the_independent_case_kind(self):
+        self.cases[0]["case_kind"] = "near_miss_advisory"
+        self.cases[0]["near_miss_skill_ids"] = ["s_tempt"]
+        self.records[0]["case_digest"] = bridge.canonical_digest(self.cases[0])
+        self.run_export()
+        rows = [json.loads(line) for line in (self.output / "dataset.jsonl").read_text().splitlines()]
+        self.assertTrue(rows[0]["near_miss"])
+        self.assertTrue(all(row["near_miss"] is False for row in rows[1:]))
+        self.assertEqual(bridge.verify_export(self.output)["primary_cases"], 4)
 
     def test_missing_primary_cannot_turn_into_a_failure(self):
         self.records.pop()

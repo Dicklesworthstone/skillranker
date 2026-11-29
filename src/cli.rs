@@ -13,11 +13,11 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--json] [--limit N] [--cursor TOKEN]\n       sr roster --snapshot FILE | --diff FILE\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S]] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
+const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--json] [--limit N] [--cursor TOKEN]\n       sr roster --snapshot FILE | --diff FILE\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S]] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
 
-const EVAL_HELP: &str = "sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S]] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n\nEvaluate recorded or synthetic replay batches against local or comparison policies with bounded runtime and explicit accounting.\nWith --labels, score a labeled case frame against independent judgments, optionally over a stratified sample frozen before labels are joined.\n";
+const EVAL_HELP: &str = "sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S]] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--json | --table]\n\nEvaluate recorded or synthetic replay batches against local or comparison policies with bounded runtime and explicit accounting.\nWith --labels, score a labeled case frame against independent judgments, optionally over a stratified sample frozen before labels are joined.\nWith --replay-evidence and --calibration-output, join independently judged labels to frozen replay evidence and publish a private schema-2 calibration artifact. The destination must not exist. Preparation uses no provider, applies no policy, and does not evaluate holdout quality; preview the artifact with sr calibrate --evaluation FILE.\n";
 
-const CALIBRATE_HELP: &str = "sr calibrate --evaluation FILE [--apply] [--dir DIR] [--json | --table]\n       sr calibrate --rollback POLICY_REVISION [--apply] [--dir DIR] [--json | --table]\n       sr calibrate --monitor FILE [--apply] [--dir DIR] [--json | --table]\n\nPreview and, with --apply, promote or roll back managed ranking-policy fields using separated training/validation/holdout evidence, or update the sequential composite-risk monitor.\n";
+const CALIBRATE_HELP: &str = "sr calibrate --evaluation FILE [--apply] [--dir DIR] [--json | --table]\n       sr calibrate --rollback POLICY_REVISION [--apply] [--dir DIR] [--json | --table]\n       sr calibrate --monitor FILE [--apply] [--dir DIR] [--json | --table]\n\nPreview and, with --apply, promote or roll back managed ranking-policy fields using separated training/validation/holdout evidence, or update the sequential composite-risk monitor.\nPrepare an evaluation artifact with sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE.\n";
 
 const STATS_HELP: &str = "sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n\nReport observation and operational metrics across honest cohorts (evaluations, suggestions, abstentions, latency, loads, judgments, tokens, and cost).\n";
 
@@ -350,6 +350,39 @@ fn command() -> Command {
                         .value_name("FILE")
                         .help("Independent judged labels; the dataset is then a labeled case frame")
                         .conflicts_with_all(["policy", "compare-policy", "timeout-ms"])
+                        .action(ArgAction::Set),
+                )
+                .arg(
+                    Arg::new("replay-evidence")
+                        .long("replay-evidence")
+                        .value_name("FILE")
+                        .help("Frozen replay JSONL bound to the labeled frame for calibration")
+                        .requires_all(["labels", "calibration-output"])
+                        .action(ArgAction::Set),
+                )
+                .arg(
+                    Arg::new("calibration-output")
+                        .long("calibration-output")
+                        .value_name("FILE")
+                        .help("Publish a private calibration artifact at a new path")
+                        .requires_all(["labels", "replay-evidence"])
+                        .conflicts_with_all([
+                            "online",
+                            "allow-network",
+                            "sample-size",
+                            "seed",
+                            "policy",
+                            "compare-policy",
+                            "timeout-ms",
+                            "max-runtime-ms",
+                            "explain",
+                            "max-requests",
+                            "robustness",
+                            "roster",
+                            "decoy-roster",
+                            "lookalike-roster",
+                            "hostile-roster",
+                        ])
                         .action(ArgAction::Set),
                 )
                 .arg(
@@ -4468,6 +4501,15 @@ fn eval_frame_command(
     dataset_str: &str,
     labels_str: &str,
 ) -> Result<String, Failure> {
+    if let Some(destination) = eval_matches.get_one::<String>("calibration-output") {
+        return eval_calibration_export_command(
+            clock,
+            eval_matches,
+            dataset_str,
+            labels_str,
+            destination,
+        );
+    }
     let parse_count = |name: &str| -> Result<Option<u64>, Failure> {
         eval_matches
             .get_one::<String>(name)
@@ -4538,6 +4580,82 @@ fn eval_frame_command(
     })?;
     timely(clock)?;
     render_eval_report(report, eval_matches)
+}
+
+/// Prepare frozen evidence for a later calibration preview. Publication is the
+/// only effect, after every input and the complete output receipt are valid.
+fn eval_calibration_export_command(
+    clock: &EntryClock,
+    eval_matches: &clap::ArgMatches,
+    dataset_str: &str,
+    labels_str: &str,
+    destination: &str,
+) -> Result<String, Failure> {
+    let replay_str = eval_matches
+        .get_one::<String>("replay-evidence")
+        .ok_or_else(|| {
+            (
+                2,
+                "invalid-usage",
+                "Calibration preparation requires --replay-evidence".into(),
+            )
+        })?;
+    timely(clock)?;
+    let cases = std::io::BufReader::new(open_eval_input(dataset_str, "dataset")?);
+    timely(clock)?;
+    let labels = std::io::BufReader::new(open_eval_input(labels_str, "labels")?);
+    timely(clock)?;
+    let replays = std::io::BufReader::new(open_eval_input(replay_str, "replay evidence")?);
+    timely(clock)?;
+    let prepared =
+        crate::evaluation::calibration::prepare_calibration_export(cases, labels, replays, clock)
+            .map_err(|err| {
+                let kind = err.kind();
+                (kind.exit_code() as u8, kind.as_str(), err.to_string())
+            })?;
+    timely(clock)?;
+    let bytes = prepared.encoded_artifact().map_err(|err| {
+        let kind = err.kind();
+        (kind.exit_code() as u8, kind.as_str(), err.to_string())
+    })?;
+    timely(clock)?;
+    let document = prepared.preparation_report(&bytes).map_err(|err| {
+        let kind = err.kind();
+        (kind.exit_code() as u8, kind.as_str(), err.to_string())
+    })?;
+    let json_output = eval_matches.get_flag("json")
+        || (!eval_matches.get_flag("table") && !io::stdout().is_terminal());
+    let rendered = if json_output {
+        let wire = document
+            .to_json()
+            .map_err(|err| (2, "output-error", err.to_string()))?;
+        format!("{}\n", String::from_utf8_lossy(&wire))
+    } else {
+        let receipt = prepared.receipt(&bytes);
+        format!(
+            "Calibration artifact prepared\nArtifact schema: {}\nArtifact digest: {}\nCases: {}\nTraining judgments: {}\nTraining sources: {}\nOperational failures: {}\nPolicy applied: no\nHoldout evaluated: no\n",
+            receipt.artifact_schema_version,
+            receipt.artifact_digest,
+            receipt.cases,
+            receipt.training_judgments,
+            receipt.training_sources,
+            receipt.operational_failures,
+        )
+    };
+    // Serialization and receipt rendering must also finish before publication.
+    timely(clock)?;
+    crate::storage::export::export_private_atomic(
+        Path::new(destination),
+        &bytes,
+        crate::storage::export::ExportConfig {
+            max_bytes: crate::limits::EVALUATION_DATASET_BYTES.max(),
+        },
+    )
+    .map_err(|err| {
+        let kind = err.kind();
+        (kind.exit_code() as u8, kind.as_str(), err.to_string())
+    })?;
+    Ok(rendered)
 }
 
 /// Rank labeled cases fresh with Jev, then score them. Consent, the credential,

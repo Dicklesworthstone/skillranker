@@ -1,0 +1,430 @@
+#![cfg(unix)]
+//! Independently judged frozen frames become consumable calibration artifacts
+//! without scoring holdout outcomes or overwriting a previous private export.
+
+#[path = "support/calibration_fixture.rs"]
+mod calibration_fixture;
+
+use calibration_fixture::{fixture, reseal, unavailable};
+use serde::Serialize;
+use serde_json::{Value, json};
+use skillranker::evaluation::calibration::{
+    PreparedCalibrationExport, prepare_calibration_export,
+};
+use skillranker::evaluation::{EvaluationCaseRecord, EvaluationError, EvaluationSplit, JudgedLabel};
+use skillranker::learning::{CalibrationArtifact, run_calibration_from_bytes};
+use skillranker::limits::DurationMillis;
+use skillranker::replay::ReplayCase;
+use skillranker::runtime::EntryClock;
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone)]
+struct Cohort {
+    frame: Vec<Value>,
+    labels: Vec<JudgedLabel>,
+    replays: Vec<ReplayCase>,
+}
+
+fn cohort() -> Cohort {
+    let mut cohort = Cohort {
+        frame: Vec::new(),
+        labels: Vec::new(),
+        replays: Vec::new(),
+    };
+    for (split, start) in [
+        (EvaluationSplit::Train, 1000_u64),
+        (EvaluationSplit::Validation, 2000),
+        (EvaluationSplit::Holdout, 3000),
+    ] {
+        for index in 0..3 {
+            let (mut record, mut label, mut replay) = fixture(3, &[0, 1, 2]);
+            let sequence = cohort.frame.len();
+            let case_id = format!("case-{sequence}");
+            let timestamp = start + index * 10;
+            record.key.case_id = case_id.clone();
+            record.key.family_id = format!("family-{sequence}");
+            record.split = split;
+            label.case_id = case_id.clone();
+            label.created_at_unix_ms = timestamp + 1;
+            if index == 1 {
+                label.acceptable_skills.clear();
+                label.no_skill_needed = true;
+            } else if index == 2 {
+                label.acceptable_skills = BTreeSet::from(["s_01".into()]);
+            }
+            replay.case_id = case_id;
+            replay.local_evidence.as_of_unix_ms = timestamp;
+            replay.created_at_unix_ms = timestamp + 100;
+            replay.historical_decision["event_id"] = json!(format!("observed-event-{sequence}"));
+            reseal(&mut replay);
+            let mut frame = serde_json::to_value(record).unwrap();
+            frame["near_miss"] = json!(index == 2);
+            cohort.frame.push(frame);
+            cohort.labels.push(label);
+            cohort.replays.push(replay);
+        }
+    }
+    cohort
+}
+
+fn jsonl<T: Serialize>(records: &[T]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for record in records {
+        serde_json::to_writer(&mut bytes, record).unwrap();
+        bytes.push(b'\n');
+    }
+    bytes
+}
+
+fn clock() -> EntryClock {
+    EntryClock::capture_with(
+        DurationMillis::new("calibration_test_total", 60_000, 60_000).unwrap(),
+        DurationMillis::new("calibration_test_cleanup", 200, 60_000).unwrap(),
+    )
+    .unwrap()
+}
+
+fn prepare(cohort: &Cohort) -> Result<PreparedCalibrationExport, EvaluationError> {
+    prepare_calibration_export(
+        jsonl(&cohort.frame).as_slice(),
+        jsonl(&cohort.labels).as_slice(),
+        jsonl(&cohort.replays).as_slice(),
+        &clock(),
+    )
+}
+
+#[test]
+fn calibration_export_is_bound_consumable_and_does_not_score_the_holdout() {
+    let prepared = prepare(&cohort()).unwrap();
+    let bytes = prepared.encoded_artifact().unwrap();
+    let receipt = prepared.receipt(&bytes);
+    assert_eq!(receipt.schema, "sr.calibration_export.v1");
+    assert_eq!(receipt.artifact_schema_version, 2);
+    assert_eq!(receipt.cases, 9);
+    assert_eq!(receipt.training_judgments, 9);
+    assert_eq!(receipt.training_sources, 3);
+    assert_eq!(receipt.frame_id, "frame-1");
+    assert_eq!(receipt.baseline_policy_id, "policy-1");
+    assert_eq!(receipt.artifact_digest, blake3::hash(&bytes).to_hex().to_string());
+    assert!(!receipt.policy_applied);
+    assert!(!receipt.holdout_evaluated);
+
+    let document = prepared.preparation_report(&bytes).unwrap();
+    let report = document.as_value();
+    assert_eq!(report["mode"], "calibration-preparation");
+    assert_eq!(report["actionable"], false);
+    assert_eq!(report["calibration_export"]["holdout_evaluated"], false);
+    for quality_field in ["metrics", "baseline_holdout", "selected_holdout"] {
+        assert!(report.get(quality_field).is_none());
+    }
+
+    let artifact: CalibrationArtifact = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(artifact.cases.len(), 9);
+    assert_eq!(artifact.unfinished_cases, 0);
+    let events: BTreeSet<_> = artifact
+        .training_case_bindings
+        .iter()
+        .map(|binding| binding.event_id.as_str())
+        .collect();
+    assert_eq!(
+        events,
+        BTreeSet::from(["observed-event-0", "observed-event-1", "observed-event-2"])
+    );
+    assert!(
+        artifact
+            .training_judgments
+            .iter()
+            .all(|judgment| events.contains(judgment.event_id.as_str()))
+    );
+
+    // Holdout evaluation happens in the separate calibrate consumer.
+    let calibrated = run_calibration_from_bytes(&bytes).unwrap();
+    assert_eq!(calibrated.baseline_validation.total_cases, 3);
+    assert_eq!(calibrated.baseline_holdout.total_cases, 3);
+    assert_eq!(calibrated.prior_training_evidence.judgments_used, 9);
+    assert_eq!(calibrated.prior_training_evidence.bound_cases, 3);
+    assert_eq!(calibrated.prior_as_of_unix_ms, 1021);
+    assert!(!calibrated.applied);
+}
+
+#[test]
+fn calibration_export_keeps_declared_order_when_evidence_streams_are_reordered() {
+    let original = cohort();
+    let bytes = prepare(&original).unwrap().encoded_artifact().unwrap();
+    let mut reordered = original;
+    reordered.labels.reverse();
+    reordered.replays.reverse();
+    assert_eq!(
+        prepare(&reordered).unwrap().encoded_artifact().unwrap(),
+        bytes
+    );
+}
+
+#[test]
+fn calibration_export_retains_attempted_failures_with_unknown_measurements() {
+    let mut cohort = cohort();
+    let mut record: EvaluationCaseRecord =
+        serde_json::from_value(cohort.frame[4].clone()).unwrap();
+    unavailable(&mut record, &mut cohort.replays[4], false);
+    cohort.frame[4] = serde_json::to_value(record).unwrap();
+    cohort.frame[4]["near_miss"] = json!(false);
+    let prepared = prepare(&cohort).unwrap();
+    let bytes = prepared.encoded_artifact().unwrap();
+    assert_eq!(prepared.receipt(&bytes).cases, 9);
+    assert_eq!(prepared.receipt(&bytes).operational_failures, 1);
+    assert!(prepared.artifact.cases[4].operationally_unavailable);
+    assert_eq!(prepared.artifact.cases[4].needs_skill_gate, None);
+    assert_eq!(prepared.artifact.cases[4].none_probability, None);
+    let report = run_calibration_from_bytes(&bytes).unwrap();
+    assert_eq!(report.baseline_validation.total_cases, 3);
+    assert_eq!(report.baseline_validation.operational_failures, 1);
+    assert!(report.baseline_validation.total_loss >= 2);
+}
+
+#[test]
+fn calibration_export_refuses_missing_foreign_duplicate_and_leaking_evidence() {
+    for mutation in 0..12 {
+        let mut cohort = cohort();
+        match mutation {
+            0 => {
+                cohort.replays.truncate(8);
+            }
+            1 => {
+                cohort.replays[8] = cohort.replays[0].clone();
+            }
+            2 => {
+                cohort.replays[8].case_id = "foreign-case".into();
+                reseal(&mut cohort.replays[8]);
+            }
+            3 => {
+                cohort.replays[1].historical_decision["event_id"] =
+                    cohort.replays[0].historical_decision["event_id"].clone();
+                reseal(&mut cohort.replays[1]);
+            }
+            4 => {
+                cohort.labels.truncate(8);
+            }
+            5 => {
+                cohort.labels[8].case_id = "foreign-label".into();
+            }
+            6 => {
+                assert!(cohort.frame[0].as_object_mut().unwrap().remove("near_miss").is_some());
+            }
+            7 => {
+                cohort.frame[1]["key"]["family_id"] =
+                    cohort.frame[0]["key"]["family_id"].clone();
+            }
+            8 => {
+                cohort.frame[1]["key"]["policy_id"] = json!("different-policy");
+            }
+            9 => {
+                cohort.frame[0]["key"]["replicate"] = json!(1);
+            }
+            10 => {
+                cohort.labels[0].created_at_unix_ms = 2000;
+            }
+            _ => {
+                cohort.frame[0]["split"] = json!("adversarial");
+            }
+        }
+        assert!(prepare(&cohort).is_err(), "invalid cohort mutation {mutation}");
+    }
+}
+
+#[test]
+fn calibration_export_resolves_independent_label_revisions_and_rejects_conflicts() {
+    let mut cohort = cohort();
+    let mut latest = cohort.labels[0].clone();
+    latest.revision = 2;
+    latest.created_at_unix_ms += 1;
+    latest.acceptable_skills = BTreeSet::from(["s_02".into()]);
+    cohort.labels.push(latest.clone());
+    let prepared = prepare(&cohort).unwrap();
+    assert_eq!(prepared.artifact.cases[0].acceptable_skills, ["s_02"]);
+    let useful: Vec<_> = prepared
+        .artifact
+        .training_judgments
+        .iter()
+        .filter(|judgment| judgment.event_id == "observed-event-0" && judgment.useful)
+        .map(|judgment| judgment.skill_id.as_str())
+        .collect();
+    assert_eq!(useful, ["s_02"]);
+    latest.adjudicator = "conflicting-reviewer".into();
+    cohort.labels.push(latest);
+    assert!(prepare(&cohort).is_err());
+}
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+fn root() -> PathBuf {
+    let path = fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!(
+            "sr-calibration-export-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    for directory in ["home", "config", "workspace"] {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path.join(directory))
+            .unwrap();
+    }
+    path
+}
+
+fn private_write(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn write_inputs(root: &Path, cohort: &Cohort) {
+    for (name, bytes) in [
+        ("frame.jsonl", jsonl(&cohort.frame)),
+        ("labels.jsonl", jsonl(&cohort.labels)),
+        ("replays.jsonl", jsonl(&cohort.replays)),
+    ] {
+        private_write(&root.join("workspace").join(name), &bytes);
+    }
+}
+
+fn command(root: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sr"));
+    command
+        .env_clear()
+        .env("HOME", root.join("home"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .current_dir(root.join("workspace"));
+    command
+}
+
+fn export_command(root: &Path, destination: &str) -> Command {
+    let mut command = command(root);
+    command.args([
+        "eval", "--dataset", "frame.jsonl", "--labels", "labels.jsonl",
+        "--replay-evidence", "replays.jsonl", "--calibration-output", destination,
+        "--json",
+    ]);
+    command
+}
+
+fn run(mut command: Command) -> Output {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start calibration CLI");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            let output = child.wait_with_output().unwrap();
+            panic!("calibration CLI exceeded its bounded test time: {:?}", output.status);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn calibration_export_cli_writes_private_consumable_evidence_without_clobbering() {
+    let root = root();
+    write_inputs(&root, &cohort());
+    let output = run(export_command(&root, "calibration.json"));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["mode"], "calibration-preparation");
+    assert_eq!(receipt["calibration_export"]["cases"], 9);
+    assert_eq!(receipt["calibration_export"]["holdout_evaluated"], false);
+    let destination = root.join("workspace/calibration.json");
+    assert_eq!(fs::metadata(&destination).unwrap().permissions().mode() & 0o777, 0o600);
+    let bytes = fs::read(&destination).unwrap();
+    assert!(run_calibration_from_bytes(&bytes).is_ok());
+
+    let output = run(export_command(&root, "calibration.json"));
+    assert_ne!(output.status.code(), Some(0));
+    assert_eq!(fs::read(&destination).unwrap(), bytes);
+
+    let protected = root.join("workspace/protected.json");
+    private_write(&protected, b"preserve original\n");
+    symlink(&protected, root.join("workspace/linked.json")).unwrap();
+    let output = run(export_command(&root, "linked.json"));
+    assert_ne!(output.status.code(), Some(0));
+    assert_eq!(fs::read(&protected).unwrap(), b"preserve original\n");
+}
+
+#[test]
+fn calibration_export_cli_refuses_incomplete_frames_without_creating_an_artifact() {
+    let root = root();
+    let mut cohort = cohort();
+    cohort.replays.truncate(8);
+    write_inputs(&root, &cohort);
+    let output = run(export_command(&root, "rejected.json"));
+    assert_ne!(output.status.code(), Some(0));
+    assert!(!root.join("workspace/rejected.json").exists());
+
+    let cohort = self::cohort();
+    write_inputs(&root, &cohort);
+    let frame = String::from_utf8(jsonl(&cohort.frame)).unwrap();
+    private_write(
+        &root.join("workspace/frame.jsonl"),
+        frame.replacen('{', "{\"near_miss\":false,", 1).as_bytes(),
+    );
+    let output = run(export_command(&root, "duplicate-key.json"));
+    assert_ne!(output.status.code(), Some(0));
+    assert!(!root.join("workspace/duplicate-key.json").exists());
+}
+
+#[test]
+fn calibration_export_cli_rejects_partial_flags_and_other_evaluation_modes() {
+    let root = root();
+    write_inputs(&root, &cohort());
+    for flags in [
+        vec!["--online"],
+        vec!["--allow-network"],
+        vec!["--sample-size", "3"],
+        vec!["--seed", "7"],
+        vec!["--policy", "missing-policy.json"],
+        vec!["--compare-policy", "missing-policy.json"],
+        vec!["--timeout-ms", "1000"],
+        vec!["--max-runtime-ms", "1000"],
+        vec!["--explain"],
+    ] {
+        let mut command = export_command(&root, "conflict.json");
+        command.args(&flags);
+        let output = run(command);
+        assert_eq!(output.status.code(), Some(2), "conflicting flags {flags:?}");
+        assert!(!root.join("workspace/conflict.json").exists());
+    }
+    for missing in ["labels", "replay-evidence", "calibration-output"] {
+        let mut command = command(&root);
+        command.args(["eval", "--dataset", "frame.jsonl", "--json"]);
+        if missing != "labels" {
+            command.args(["--labels", "labels.jsonl"]);
+        }
+        if missing != "replay-evidence" {
+            command.args(["--replay-evidence", "replays.jsonl"]);
+        }
+        if missing != "calibration-output" {
+            command.args(["--calibration-output", "partial.json"]);
+        }
+        let output = run(command);
+        assert_eq!(output.status.code(), Some(2), "missing {missing}");
+        assert!(!root.join("workspace/partial.json").exists());
+    }
+}

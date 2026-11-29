@@ -7,7 +7,9 @@
     "learning_evidence_contract",
     "learning_apply_contract",
     "learning_training_provenance",
-    "p8_gate"
+    "p8_gate",
+    "calibration_replay_evidence",
+    "calibration_export_contract"
   ],
   "cases": [
     {

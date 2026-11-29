@@ -167,7 +167,12 @@ def export(manifest_path, cases_path, recorded_path, output, revision):
             "notes": "Corrupted or absent export receipt invalidates this corpus/frame binding.",
         })
     payloads = {
-        "dataset.jsonl": b"".join(encode(recorded[c]) for c in primary),
+        # Preserve the independently declared case kind; never infer a near miss
+        # from a selector's output, score, or mistake.
+        "dataset.jsonl": b"".join(
+            encode({**recorded[c], "near_miss": cases[c]["case_kind"] == "near_miss_advisory"})
+            for c in primary
+        ),
         "labels.jsonl": b"".join(encode(label) for label in labels),
     }
     require(all(len(body) <= MAX_CASES_BYTES for body in payloads.values()), "export exceeds byte bound")

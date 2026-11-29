@@ -4,6 +4,13 @@
 
 ### Added
 
+- `sr eval --calibration-output` prepares a directly consumable calibration artifact
+  from a complete independently labeled frame and frozen replay evidence. The
+  export verifies original candidate sets, roster revisions, outcomes, and source
+  events; preserves unknown measurements and operational failures; and publishes
+  a private file without clobbering another export. Preparation never tunes a
+  policy or scores the holdout. Corpus frame exports retain explicit near-miss
+  annotations for this workflow.
 - Ranking retains validated need, phase, context completeness, and all measured
   rerank fits for coverage analysis, including low-fit abstentions. `sr gaps`
   consumes those measurements and counts missing evidence by field. Ledger
@@ -24,6 +31,14 @@
 
 ### Fixed
 
+- Calibration refuses a new promotion when the active managed policy differs
+  from the baseline actually evaluated, preserving existing revision retries and
+  recovery. A result that only beats the default cannot silently replace a
+  superior active policy.
+- Calibration preserves missing gate and rerank-sentinel measurements as unknown.
+  Actual operational failures still receive loss 2; unobserved successful stages
+  remain non-estimable. Export and calibration share the same cohort validation
+  without evaluating holdout outcomes during preparation.
 - Calibration schema 2 binds every prior judgment to a declared training case,
   family, captured skill revision, policy, label, and optional phase. Evaluation
   cases, future labels, unused bindings, and duplicate source contributions are

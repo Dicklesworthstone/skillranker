@@ -1,0 +1,402 @@
+//! Prepare calibration from an independently labeled frame and frozen replays.
+//! This boundary performs no inference, policy tuning, or configuration changes.
+
+use super::calibration_replay::calibration_case_from_replay;
+use super::{
+    EvaluationCaseRecord, EvaluationError, EvaluationSplit, JudgedLabel, parse_bounded_json,
+    resolve_label_revisions,
+};
+use crate::learning::{
+    CURRENT_PRIOR_POLICY_VERSION, CalibrationArtifact, CalibrationSplit, PriorJudgmentRecord,
+    PriorTrainingCaseBinding, validate_calibration_artifact,
+};
+use crate::limits::{EVALUATION_CASE_RECORDS, EVALUATION_DATASET_BYTES, EVALUATION_DATASET_DEPTH};
+use crate::replay::ReplayCase;
+use crate::runtime::EntryClock;
+use crate::storage::export::DEFAULT_MAX_CASE_BYTES;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, Read, Write};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationExportReceipt {
+    pub schema: String,
+    pub artifact_schema_version: u32,
+    pub artifact_digest: String,
+    pub frame_id: String,
+    pub baseline_policy_id: String,
+    pub cases: usize,
+    pub training_judgments: usize,
+    pub training_sources: usize,
+    pub operational_failures: usize,
+    pub policy_applied: bool,
+    pub holdout_evaluated: bool,
+}
+
+pub struct PreparedCalibrationExport {
+    pub artifact: CalibrationArtifact,
+    frame_id: String,
+    baseline_policy_id: String,
+}
+
+fn invalid(message: &str) -> EvaluationError {
+    EvaluationError::InvalidField(message.into())
+}
+
+fn check_clock(clock: &EntryClock) -> Result<(), EvaluationError> {
+    clock
+        .admit_new_work()
+        .map(|_| ())
+        .map_err(|_| EvaluationError::DeadlineExceeded)
+}
+
+fn bounded_id(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+}
+
+/// Bound allocation before reading, with a clock check around every record.
+fn read_record<R: BufRead>(
+    reader: &mut R,
+    line: &mut String,
+    total: &mut usize,
+    clock: &EntryClock,
+) -> Result<usize, EvaluationError> {
+    check_clock(clock)?;
+    line.clear();
+    let remaining = EVALUATION_DATASET_BYTES.max().saturating_sub(*total);
+    let allowance = remaining.min(DEFAULT_MAX_CASE_BYTES);
+    let read = reader
+        .take(allowance.saturating_add(1) as u64)
+        .read_line(line)?;
+    if read > allowance {
+        return Err(EvaluationError::OversizedDataset {
+            len: read,
+            max: allowance,
+        });
+    }
+    *total = total.saturating_add(read);
+    check_clock(clock)?;
+    Ok(read)
+}
+
+fn read_frame<R: BufRead>(
+    mut reader: R,
+    clock: &EntryClock,
+) -> Result<Vec<(EvaluationCaseRecord, bool)>, EvaluationError> {
+    let mut result = Vec::new();
+    let mut total = 0;
+    let mut line = String::new();
+    let mut cases = BTreeSet::new();
+    let mut families = BTreeSet::new();
+    let mut namespace = None;
+    while read_record(&mut reader, &mut line, &mut total, clock)? != 0 {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if result.len() >= EVALUATION_CASE_RECORDS.max() {
+            return Err(EvaluationError::RecordLimitReached {
+                count: result.len() + 1,
+                max: EVALUATION_CASE_RECORDS.max(),
+            });
+        }
+        let value = parse_bounded_json(line.as_bytes(), EVALUATION_DATASET_DEPTH.max())?;
+        // Coverage is a prespecified annotation, never inferred from a model's
+        // fit, confidence, error, or closeness to a threshold.
+        let near_miss = value
+            .get("near_miss")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| invalid("calibration frame records require an explicit near_miss boolean"))?;
+        let record: EvaluationCaseRecord = serde_json::from_value(value)
+            .map_err(|_| invalid("malformed calibration frame record"))?;
+        if record.schema_version != crate::output::SCHEMA_VERSION {
+            return Err(EvaluationError::UnsupportedVersion(record.schema_version));
+        }
+        if [
+            &record.key.frame_id,
+            &record.key.family_id,
+            &record.key.case_id,
+            &record.key.policy_id,
+        ]
+        .into_iter()
+        .any(|id| !bounded_id(id))
+            || record.key.replicate != 0
+        {
+            return Err(invalid(
+                "calibration requires bounded complete identities and primary replicate zero",
+            ));
+        }
+        if record.split == EvaluationSplit::Adversarial {
+            return Err(invalid(
+                "diagnostic adversarial cases cannot enter calibration splits",
+            ));
+        }
+        if !cases.insert(record.key.case_id.clone())
+            || !families.insert(record.key.family_id.clone())
+        {
+            return Err(EvaluationError::CardinalityViolation(
+                "calibration requires one primary case per independent family and distinct case IDs"
+                    .into(),
+            ));
+        }
+        let identity = (record.key.frame_id.clone(), record.key.policy_id.clone());
+        if namespace.as_ref().is_some_and(|expected| expected != &identity) {
+            return Err(invalid(
+                "calibration evidence must share one frozen frame and baseline policy",
+            ));
+        }
+        namespace = Some(identity);
+        result.push((record, near_miss));
+    }
+    if result.is_empty() {
+        return Err(invalid("calibration requires a nonempty declared cohort"));
+    }
+    Ok(result)
+}
+
+fn read_labels<R: BufRead>(
+    mut reader: R,
+    clock: &EntryClock,
+) -> Result<BTreeMap<String, JudgedLabel>, EvaluationError> {
+    let mut labels = Vec::new();
+    let mut total = 0;
+    let mut line = String::new();
+    while read_record(&mut reader, &mut line, &mut total, clock)? != 0 {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if labels.len() >= EVALUATION_CASE_RECORDS.max() {
+            return Err(EvaluationError::RecordLimitReached {
+                count: labels.len() + 1,
+                max: EVALUATION_CASE_RECORDS.max(),
+            });
+        }
+        let value = parse_bounded_json(line.as_bytes(), EVALUATION_DATASET_DEPTH.max())?;
+        let label: JudgedLabel = serde_json::from_value(value)
+            .map_err(|_| invalid("malformed independent calibration label"))?;
+        if label.schema_version != crate::output::SCHEMA_VERSION {
+            return Err(EvaluationError::UnsupportedVersion(label.schema_version));
+        }
+        if !bounded_id(&label.case_id)
+            || !bounded_id(&label.adjudicator)
+            || label.revision == 0
+        {
+            return Err(invalid(
+                "calibration labels require bounded identities and a positive revision",
+            ));
+        }
+        labels.push(label);
+    }
+    let resolved = resolve_label_revisions(&labels)?;
+    check_clock(clock)?;
+    Ok(resolved)
+}
+
+/// Prepare the complete declared cohort without selecting a policy or scoring
+/// holdout outcomes. Replay bodies are consumed one at a time, retaining only
+/// bounded numerical cases rather than the whole collection of provider bodies.
+pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
+    cases: C,
+    labels: L,
+    mut replays: R,
+    clock: &EntryClock,
+) -> Result<PreparedCalibrationExport, EvaluationError> {
+    let frame = read_frame(cases, clock)?;
+    let records: BTreeMap<_, _> = frame
+        .iter()
+        .map(|(record, near_miss)| (record.key.case_id.as_str(), (record, *near_miss)))
+        .collect();
+    let labels = read_labels(labels, clock)?;
+    if labels.len() != records.len()
+        || labels.keys().any(|id| !records.contains_key(id.as_str()))
+    {
+        return Err(EvaluationError::CardinalityViolation(
+            "calibration needs a resolved independent label for every case, without foreign labels"
+                .into(),
+        ));
+    }
+
+    let mut extracted = BTreeMap::new();
+    let mut recorded_events = BTreeSet::new();
+    let mut total = 0;
+    let mut line = String::new();
+    while read_record(&mut replays, &mut line, &mut total, clock)? != 0 {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if extracted.len() >= frame.len() {
+            return Err(EvaluationError::CardinalityViolation(
+                "replay evidence exceeds the declared calibration cohort".into(),
+            ));
+        }
+        let replay = ReplayCase::from_json_bytes(line.trim().as_bytes())
+            .map_err(|_| invalid("invalid frozen calibration replay evidence"))?;
+        let (record, near_miss) = records.get(replay.case_id.as_str()).ok_or_else(|| {
+            EvaluationError::CardinalityViolation(
+                "replay evidence contains a foreign calibration case".into(),
+            )
+        })?;
+        if extracted.contains_key(&replay.case_id) {
+            return Err(EvaluationError::CardinalityViolation(
+                "replay evidence repeats a calibration case".into(),
+            ));
+        }
+        let label = labels.get(&replay.case_id)
+            .ok_or_else(|| invalid("calibration label disappeared from the validated cohort"))?;
+        let case = calibration_case_from_replay(record, label, *near_miss, &replay)?;
+        let event_id = replay.historical_decision["event_id"]
+            .as_str()
+            .filter(|id| bounded_id(id))
+            .ok_or_else(|| invalid("calibration requires a bounded historical event identity"))?;
+        if !recorded_events.insert(event_id.to_owned()) {
+            return Err(EvaluationError::CardinalityViolation(
+                "one recorded ranking event cannot become multiple calibration cases".into(),
+            ));
+        }
+        extracted.insert(replay.case_id.clone(), (case, event_id.to_owned()));
+    }
+    if extracted.len() != frame.len() {
+        return Err(EvaluationError::CardinalityViolation(
+            "every declared calibration case requires its own replay evidence".into(),
+        ));
+    }
+
+    let mut artifact = CalibrationArtifact {
+        schema_version: 2,
+        policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
+        min_split_cases: 3,
+        unfinished_cases: 0,
+        training_judgments: Vec::new(),
+        training_case_bindings: Vec::new(),
+        candidate_policies: Vec::new(),
+        cases: Vec::with_capacity(frame.len()),
+    };
+    // Preserve declared order so reordering the evidence stream cannot change
+    // the artifact's identity or the fitted prior snapshot.
+    for (record, _) in &frame {
+        check_clock(clock)?;
+        let (case, event_id) = extracted.remove(&record.key.case_id)
+            .ok_or_else(|| invalid("calibration evidence disappeared from the validated cohort"))?;
+        let label = labels.get(&record.key.case_id)
+            .ok_or_else(|| invalid("calibration label disappeared from the validated cohort"))?;
+        if case.split == CalibrationSplit::Training {
+            let start = artifact.training_judgments.len();
+            for candidate in case.candidates.iter().filter(|candidate| candidate.eligible) {
+                artifact.training_judgments.push(PriorJudgmentRecord {
+                    event_id: event_id.clone(),
+                    skill_id: candidate.skill_id.clone(),
+                    content_hash: candidate.content_hash.clone(),
+                    policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
+                    phase: case.phase.clone(),
+                    useful: label.acceptable_skills.contains(&candidate.skill_id),
+                    label_source: "independent_judgment".into(),
+                    judged_at_unix_ms: label.created_at_unix_ms,
+                });
+            }
+            if artifact.training_judgments.len() > start {
+                artifact.training_case_bindings.push(PriorTrainingCaseBinding {
+                    event_id,
+                    case_id: case.case_id.clone(),
+                    family_id: case.family_id.clone(),
+                });
+            }
+        }
+        artifact.cases.push(case);
+    }
+    validate_calibration_artifact(&artifact)
+        .map_err(|error| invalid(&format!("calibration evidence is not ready: {error}")))?;
+    check_clock(clock)?;
+    Ok(PreparedCalibrationExport {
+        artifact,
+        frame_id: frame[0].0.key.frame_id.clone(),
+        baseline_policy_id: frame[0].0.key.policy_id.clone(),
+    })
+}
+
+impl PreparedCalibrationExport {
+    /// Serialize under the dataset cap before any destination is created.
+    pub fn encoded_artifact(&self) -> Result<Vec<u8>, EvaluationError> {
+        struct BoundedWriter {
+            bytes: Vec<u8>,
+            oversized: bool,
+        }
+        impl Write for BoundedWriter {
+            fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+                let next = self.bytes.len().saturating_add(input.len());
+                if next > EVALUATION_DATASET_BYTES.max() {
+                    self.oversized = true;
+                    return Err(std::io::Error::other(
+                        "calibration artifact exceeds its byte cap",
+                    ));
+                }
+                self.bytes.try_reserve(input.len()).map_err(|_| {
+                    std::io::Error::other("calibration artifact allocation unavailable")
+                })?;
+                self.bytes.extend_from_slice(input);
+                Ok(input.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = BoundedWriter {
+            bytes: Vec::new(),
+            oversized: false,
+        };
+        if serde_json::to_writer(&mut writer, &self.artifact).is_err()
+            || writer.write_all(b"\n").is_err()
+        {
+            if writer.oversized {
+                return Err(EvaluationError::OversizedDataset {
+                    len: EVALUATION_DATASET_BYTES.max().saturating_add(1),
+                    max: EVALUATION_DATASET_BYTES.max(),
+                });
+            }
+            return Err(invalid("cannot encode calibration artifact"));
+        }
+        Ok(writer.bytes)
+    }
+
+    pub fn receipt(&self, bytes: &[u8]) -> CalibrationExportReceipt {
+        CalibrationExportReceipt {
+            schema: "sr.calibration_export.v1".into(),
+            artifact_schema_version: self.artifact.schema_version,
+            artifact_digest: blake3::hash(bytes).to_hex().to_string(),
+            frame_id: self.frame_id.clone(),
+            baseline_policy_id: self.baseline_policy_id.clone(),
+            cases: self.artifact.cases.len(),
+            training_judgments: self.artifact.training_judgments.len(),
+            training_sources: self.artifact.training_case_bindings.len(),
+            operational_failures: self.artifact.cases.iter()
+                .filter(|case| case.operationally_unavailable).count(),
+            policy_applied: false,
+            holdout_evaluated: false,
+        }
+    }
+
+    /// Preparation exposes no quality measurements before policy selection.
+    pub fn preparation_report(
+        &self,
+        bytes: &[u8],
+    ) -> Result<crate::output::OutputDocument, EvaluationError> {
+        let cases = self.artifact.cases.len();
+        crate::output::OutputDocument::from_value(serde_json::json!({
+            "schema_version": crate::output::SCHEMA_VERSION,
+            "kind": "report",
+            "mode": "calibration-preparation",
+            "actionable": false,
+            "run_status": "complete",
+            "gate_status": "not-established",
+            "evidence_origin": "recorded",
+            "completeness": {
+                "cases_requested": cases,
+                "cases_completed": cases,
+                "stages_required": 0,
+                "stages_completed": 0,
+                "evidence_compatible": true
+            },
+            "calibration_export": self.receipt(bytes)
+        }))
+        .map_err(|_| invalid("invalid calibration preparation receipt"))
+    }
+}

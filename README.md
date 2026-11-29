@@ -374,7 +374,8 @@ schemas, and optional features available in the installed build.
 | `sr snooze` | Preview a scoped temporary advisory mute | `sr snooze EVENT_ID --skill SKILL_ID --for 30m` |
 | `sr budget` | Inspect or preview a shared HTTP-attempt allowance | `sr budget --max-attempts 100 --window 1h` |
 | `sr eval` | Replay a labeled evaluation artifact offline by default | `sr eval --dataset scratch/evaluation.json --explain` |
-| `sr calibrate` | Report a candidate threshold configuration | `sr calibrate --evaluation scratch/report.json` |
+| `sr eval --calibration-output FILE` | Prepare calibration from a complete labeled frame and frozen replay evidence | `sr eval --dataset scratch/frame.jsonl --labels scratch/labels.jsonl --replay-evidence scratch/replays.jsonl --calibration-output scratch/calibration.json` |
+| `sr calibrate` | Preview a policy using separated training, validation, and holdout evidence | `sr calibrate --evaluation scratch/calibration.json` |
 | `sr calibrate --rollback REVISION` | Preview restoration of managed policy fields | `sr calibrate --rollback POLICY_REVISION` |
 | `sr doctor --descriptions` | Check description quality locally | `sr doctor --descriptions` |
 | `sr gaps` | Report suspected coverage gaps | `sr gaps` |
@@ -1170,8 +1171,11 @@ sr observe --transcript scratch/session.jsonl --harness claude_code
 sr stats --since 7d --by-skill
 sr feedback EVENT_ID --skill SKILL_ID --verdict useful
 sr eval --dataset scratch/labeled-cases.jsonl --labels scratch/labels.jsonl
-sr calibrate --evaluation scratch/evaluation-report.json
-sr calibrate --evaluation scratch/evaluation-report.json --apply
+sr eval --dataset scratch/labeled-cases.jsonl --labels scratch/labels.jsonl \
+  --replay-evidence scratch/replays.jsonl \
+  --calibration-output scratch/calibration.json --json
+sr calibrate --evaluation scratch/calibration.json
+sr calibrate --evaluation scratch/calibration.json --apply
 ```
 
 When a different skill would have helped, record the correction directly:
@@ -1198,6 +1202,30 @@ identified evidence. Neither case establishes that the original selector missed
 an available candidate.
 For “not now,” use [snooze](#snooze-advice-without-changing-usefulness) instead of
 a negative usefulness label.
+
+The calibration export joins every frame case to its resolved independent label
+and original schema-2 replay capture. Supply replay cases as JSONL, one complete
+case per line. Each frame row must explicitly declare `near_miss: true` or
+`near_miss: false`; the corpus-to-frame exporter carries this annotation from
+the adjudicated case kind. The frame must contain one primary case per task
+family, use a single frame and baseline-policy identity, and cover separate
+training, validation, and holdout splits with positive, no-match, and near-miss
+cases in each. Missing, duplicate, foreign, synthetic, or incompatible replay
+evidence is refused.
+
+Export preserves every candidate offered to the detailed rerank, including its
+revision, local eligibility, measured fit, probability, and phase mass. It checks
+that the recorded wide distribution would produce the baseline shortlist of
+eight, clamped to the available candidates. An unexecuted stage remains unknown;
+a real admitted operational failure stays in the cohort. It never reconstructs
+missing measurements from the displayed top-K suggestions.
+
+The command creates a private file without replacing an existing destination.
+Its receipt identifies the artifact digest, source frame, case count, training
+sources, and retained failures. Preparing the artifact makes no provider calls,
+changes no active policy, and does not score the holdout. Aggregate `sr eval`
+quality reports do not contain the candidate evidence needed by `sr calibrate`;
+use the artifact written by `--calibration-output`.
 
 Calibration uses independently judged positive, no-match, and near-miss cases,
 with separate training, validation, and final-test task families. Priors are fit
@@ -1285,6 +1313,11 @@ Rollback restores only managed ranking-policy fields after compatibility,
 digest, and conflict checks. It preserves current credentials, networking
 authorization, hook installation, feedback, and unrelated settings; it does not
 replace the entire configuration with an old file.
+
+A new policy can be applied only while the active managed policy matches the
+baseline evaluated by its report. Improvement over the default does not establish
+improvement over a different active policy. Exact retries and recovery of an
+already recorded revision remain supported.
 
 Repeated application preserves the original revision and backup. An unchanged
 active policy and prior snapshot make the same apply idempotent; conflicting

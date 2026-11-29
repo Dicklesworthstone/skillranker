@@ -9,6 +9,8 @@
 //! 6. Independent metrics computation with honest denominators and explicit unknown/unjudged tracking.
 
 pub mod batch;
+pub mod calibration;
+pub mod calibration_replay;
 pub mod design_weighted;
 pub mod numerics;
 pub mod review;
@@ -52,6 +54,7 @@ pub enum EvaluationError {
         max: usize,
     },
     ExcessiveDepth,
+    DeadlineExceeded,
     InvalidJson(String),
     DuplicateKey(String),
     UnsupportedVersion(u64),
@@ -78,6 +81,7 @@ impl EvaluationError {
             Self::OversizedDataset { .. } | Self::RecordLimitReached { .. } => {
                 ErrorKind::OversizedInput
             }
+            Self::DeadlineExceeded => ErrorKind::Timeout,
             Self::ExcessiveDepth
             | Self::InvalidJson(_)
             | Self::DuplicateKey(_)
@@ -111,6 +115,7 @@ impl fmt::Display for EvaluationError {
                 write!(f, "evaluation record limit exceeded ({count} > {max})")
             }
             Self::ExcessiveDepth => f.write_str("evaluation input exceeds maximum nesting depth"),
+            Self::DeadlineExceeded => f.write_str("evaluation preparation exceeded its deadline"),
             Self::InvalidJson(msg) => write!(f, "invalid evaluation JSON: {msg}"),
             Self::DuplicateKey(key) => write!(f, "duplicate JSON key in evaluation record: {key}"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported evaluation schema version: {v}"),
