@@ -331,7 +331,7 @@ evidence for every dimension on the installed version; protocol fixtures and
 official schema documentation alone cannot authorize it. Cass remains an
 explicit archive source. Native Codex, omp/pi, and Grok integrations each need
 their own support record. Explicit file input is available for self-contained
-Codex legacy rollouts with `--harness codex` and Pi Rust JSONL v3 with
+Codex legacy and paginated rollouts with `--harness codex` and Pi Rust JSONL v3 with
 `--harness pi_agent_rust`; these manual transcript contracts do not qualify
 automatic hooks or other Pi implementations. Incompatible identity or visibility semantics disable
 advice. The [adapter contract](docs/adapter-contract.md) defines these checks.
@@ -850,7 +850,7 @@ imports. `observe` requires a ready ledger and never calls a provider. This manu
 input contract covers the pinned Pi Rust JSONL v3 format; session discovery,
 automatic hooks, RPC streams, and other Pi implementations have separate contracts.
 
-#### Read an explicit Codex legacy rollout
+#### Read an explicit Codex rollout
 
 ```bash
 sr rank --transcript /path/to/rollout.jsonl --harness codex \
@@ -866,22 +866,33 @@ authorized by configured `roster.roots`. The
 [Codex input guide](docs/adapter-codex-legacy.md) covers roster preparation and
 the pinned source contract.
 
-The reader supports complete, self-contained legacy root rollouts. Canonical
-user-message events supply the actual request; model-facing user/developer
-injections do not acquire user authority. Rollback restores the surviving
-conversation and separates its branch scope. Compaction keeps the actual request
-and readable summary while retiring old content and load proof.
+The reader supports complete, self-contained legacy and paginated root rollouts.
+Canonical user events or paginated `UserMessage` items supply the actual request;
+model-facing user/developer injections do not acquire user authority. Native
+turn/item ownership keeps late completions with their original turn. Exact
+repeated canonical snapshots retain the same context, ranking identity, and
+observation, while substantive status updates advance the evidence.
 
-Generic function output has unknown success status. Only an exact durable MCP
-completion can prove the result, and it must match the call, qualified tool,
-arguments, source order, and lifecycle segment. An explicitly registered skill
-tool can therefore progress from attempted to loaded without duplicating its
-observation. Appended completion evidence also advances the native ranking leaf.
+Legacy rollback restores the surviving conversation and separates its branch
+scope. Readable compaction keeps the actual request and summary while retiring
+old content and load proof. Native task starts and terminal events close
+attribution windows without inventing user text.
 
-Ranking and observation refuse unfinished or windowed histories, unpaired tool
-results, paginated/external histories, and unsupported lifecycle formats before
-durable use. This manual input does not discover sessions, infer Codex's skill
-inventory, install hooks, or qualify native adapter conformance.
+In legacy histories, generic function output has unknown success status. An
+exact durable MCP completion can prove a load when call, qualified tool,
+arguments, source order, and lifecycle scope match. A receipt delivered after
+the raw result preserves load evidence with unknown temporal adoption.
+
+Paginated canonical tool statuses can establish successful loads directly.
+Their UI result bodies remain useful tool context, but do not prove the full
+skill revision was delivered to the model. The reader therefore keeps those
+skills eligible and leaves timed adoption unknown for completed-only records.
+`--no-tools` removes their tool-context output from provider disclosure.
+
+Ranking and observation refuse unfinished or windowed histories, unpaired legacy
+results, external/inherited histories, paginated rollback/revert, and unsupported
+lifecycle forms before durable use. This manual input does not discover sessions,
+infer Codex's skill inventory, install hooks, or qualify native conformance.
 
 Project signals use language/framework filenames, allowlisted tools on a trusted
 PATH, and bounded repository-relative dirty paths. Absolute workspace paths and

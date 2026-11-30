@@ -1,5 +1,5 @@
 #![cfg(unix)]
-//! Real CLI journeys for explicit, self-contained Codex legacy rollouts.
+//! Real CLI journeys for explicit, self-contained Codex legacy and paginated rollouts.
 //! Configured inventory is exported through the CLI; tool success requires the
 //! exact durable MCP receipt and an explicitly registered direct skill tool.
 
@@ -411,7 +411,7 @@ fn exact_mcp_receipt_upgrades_one_attempted_observation_without_fabricating_gene
     assert_eq!(attempted[0].2, "attempted");
     assert!(attempted[0].1.starts_with("native:"));
     assert!(attempted[0].1.contains("codex"));
-    assert!(attempted[0].1.contains("legacy-jsonl-1"));
+    assert!(attempted[0].1.contains("rollout-jsonl-2"));
     assert!(!fixture.preview(&[])["provider_request"].is_null());
 
     // Matching output bytes alone, another tool's receipt, changed arguments,
@@ -665,7 +665,7 @@ fn missing_roster_foreign_workspace_and_incomplete_or_external_history_cannot_pe
 
     let unsupported = CodexError::UnsupportedHistory.kind();
     for (field, value) in [
-        ("history_mode", json!("paginated")),
+        ("history_mode", json!("unsupported-future-mode")),
         (
             "history_base",
             json!({"thread_id":"external", "end_byte_offset":100}),
@@ -678,4 +678,365 @@ fn missing_roster_foreign_workspace_and_incomplete_or_external_history_cannot_pe
         fixture.assert_refused(unsupported.as_str(), unsupported.exit_code() as i32);
     }
     assert_eq!(fixture.counts(), (0, 0, 0));
+}
+
+fn paginated_item(turn: &str, item: Value) -> Value {
+    record(
+        "event_msg",
+        json!({
+            "type": "item_completed",
+            "thread_id": "same-session",
+            "turn_id": turn,
+            "item": item,
+            "started_at_ms": null,
+            "completed_at_ms": 0
+        }),
+    )
+}
+
+fn paginated_user(turn: &str, id: &str, text: &str) -> Value {
+    paginated_item(
+        turn,
+        json!({
+            "type": "UserMessage",
+            "id": id,
+            "content": [{"type": "text", "text": text, "text_elements": []}]
+        }),
+    )
+}
+
+fn paginated_base(fixture: &Fixture) -> Vec<Value> {
+    let mut rows = fixture.base();
+    rows[0]["payload"]["history_mode"] = json!("paginated");
+    rows[1]["payload"]["root_turn_id"] = json!("turn-1");
+    rows[2] = paginated_user("turn-1", "user-1", PROMPT);
+    rows
+}
+
+fn paginated_skill(turn: &str, status: &str, body: Option<&str>) -> Value {
+    paginated_item(
+        turn,
+        json!({
+            "type": "McpToolCall",
+            "id": "load-1",
+            "server": "skills",
+            "tool": "rust_review",
+            "arguments": {},
+            "status": status,
+            "result": body.map(|text| json!({
+                "content": [{"type": "text", "text": text}],
+                "isError": false
+            }))
+        }),
+    )
+}
+
+#[test]
+fn paginated_cli_preserves_canonical_request_assistant_evidence_and_native_capabilities() {
+    let fixture = Fixture::new();
+    let mut rows = paginated_base(&fixture);
+    rows.push(paginated_item(
+        "turn-1",
+        json!({
+            "type": "AgentMessage", "id": "assistant-1",
+            "content": [{"type": "Text", "text": "PAGINATED_ASSISTANT_EVIDENCE"}]
+        }),
+    ));
+    fixture.write(&rows);
+    let preview = fixture.preview(&[]);
+    let request = provider_request(&preview);
+    assert_eq!(request["state"]["latest_user_request"], PROMPT);
+    assert!(request.to_string().contains("PAGINATED_ASSISTANT_EVIDENCE"));
+    assert!(!request.to_string().contains("CLAUDE_INVENTORY_PRIVATE"));
+
+    let capability = fixture.ok(&["capabilities", "--json"]);
+    let input = &capability["native_transcript_inputs"]["codex"];
+    assert_eq!(input["source_contract"], "rollout-jsonl-2");
+    assert_eq!(input["history_modes"], json!(["legacy", "paginated"]));
+    assert_eq!(input["hooks"], false);
+    assert_eq!(input["installed_harness_qualified"], false);
+    assert_eq!(fixture.counts(), (0, 0, 0));
+}
+
+#[test]
+fn paginated_native_mcp_snapshot_upgrades_one_observation_and_survives_replay() {
+    let fixture = Fixture::new();
+    let mut rows = paginated_base(&fixture);
+    rows.push(paginated_skill("turn-1", "inProgress", None));
+    fixture.write(&rows);
+    fixture.observe(&[]);
+    let attempted = fixture.observations();
+    assert_eq!(attempted.len(), 1);
+    assert_eq!(attempted[0].2, "attempted");
+
+    rows.push(paginated_skill(
+        "turn-1",
+        "completed",
+        Some(&fixture.skill_text),
+    ));
+    fixture.write(&rows);
+    fixture.observe(&[]);
+    let loaded = fixture.observations();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].0, attempted[0].0);
+    assert_eq!(loaded[0].1, attempted[0].1);
+    assert_eq!(loaded[0].2, "loaded");
+    let attribution: Option<String> = fixture
+        .connection()
+        .query_row("SELECT attributed_event_id FROM observations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(
+        attribution.is_none(),
+        "combined completion is not an invocation clock"
+    );
+
+    let before_duplicate = fixture.rank(&["--offline", "--require-skill", SKILL_TOOL]);
+
+    rows.push(rows.last().unwrap().clone());
+    fixture.write(&rows);
+    fixture.observe(&[]);
+    assert_eq!(fixture.observations(), loaded);
+    let after_duplicate = fixture.rank(&["--offline", "--require-skill", SKILL_TOOL]);
+    assert_eq!(before_duplicate["event_id"], after_duplicate["event_id"]);
+    assert_eq!(fixture.counts(), (1, 1, 1));
+
+    let preview = fixture.preview(&[]);
+    assert_ne!(
+        preview["local_decision"]["reason"], "already-loaded",
+        "{preview}"
+    );
+    assert!(
+        !preview["provider_request"].is_null(),
+        "canonical UI output cannot prove the full reference reached model context"
+    );
+}
+
+#[test]
+fn paginated_late_completion_keeps_the_newer_actual_user_request() {
+    let fixture = Fixture::new();
+    let mut rows = paginated_base(&fixture);
+    rows.push(paginated_skill("turn-1", "inProgress", None));
+    rows.push(record(
+        "event_msg",
+        json!({
+            "type": "task_started", "turn_id": "turn-2", "root_turn_id": "turn-2"
+        }),
+    ));
+    let newer = "Review the build configuration and identify the next test.";
+    rows.push(paginated_user("turn-2", "user-2", newer));
+    fixture.write(&rows);
+    let before = fixture.parsed();
+    let first = fixture.rank(&["--offline", "--require-skill", SKILL_TOOL]);
+
+    rows.push(paginated_skill(
+        "turn-1",
+        "completed",
+        Some(&fixture.skill_text),
+    ));
+    fixture.write(&rows);
+    let after = fixture.parsed();
+    assert_eq!(after.context.current_request.text.as_str(), newer);
+    assert_eq!(
+        after.context.current_request,
+        before.context.current_request
+    );
+    let second = fixture.rank(&["--offline", "--require-skill", SKILL_TOOL]);
+    assert_ne!(
+        first["event_id"], second["event_id"],
+        "changed evidence invalidates the prior outcome"
+    );
+    fixture.observe(&[]);
+    assert_eq!(fixture.observations()[0].2, "loaded");
+}
+
+#[test]
+fn paginated_foreign_thread_conflicting_item_and_external_history_cannot_persist() {
+    let fixture = Fixture::new();
+    let valid = paginated_base(&fixture);
+    fixture.write(&valid);
+    assert_eq!(
+        provider_request(&fixture.preview(&[]))["state"]["latest_user_request"],
+        PROMPT
+    );
+    for case in [
+        "foreign-thread",
+        "foreign-turn",
+        "changed-user",
+        "external-history",
+        "rollback",
+    ] {
+        let mut rows = valid.clone();
+        match case {
+            "foreign-thread" => {
+                rows[2]["payload"]["thread_id"] = json!("another-session");
+            }
+            "foreign-turn" => {
+                rows[2]["payload"]["turn_id"] = json!("unseen-turn");
+            }
+            "changed-user" => {
+                rows.push(paginated_user(
+                    "turn-1",
+                    "user-1",
+                    "A changed instruction under a reused item ID.",
+                ));
+            }
+            "external-history" => {
+                rows[0]["payload"]["history_base"] = json!({
+                    "thread_id": "external", "end_byte_offset": 100
+                });
+            }
+            "rollback" => {
+                rows.push(record(
+                    "event_msg",
+                    json!({
+                        "type": "thread_rolled_back", "num_turns": 1
+                    }),
+                ));
+            }
+            _ => unreachable!(),
+        }
+        fixture.write(&rows);
+        for command in ["rank", "observe"] {
+            let output = fixture.run(&[
+                command,
+                "--transcript",
+                "rollout.jsonl",
+                "--harness",
+                "codex",
+                "--roster",
+                "codex-roster.json",
+                "--json",
+            ]);
+            assert!(!output.status.success(), "{command} accepted {case}");
+            let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                error["decision"], "unavailable",
+                "{command} / {case}: {error}"
+            );
+            assert!(
+                error["error"]["kind"].is_string(),
+                "{command} / {case}: {error}"
+            );
+            assert_eq!(fixture.counts(), (0, 0, 0));
+        }
+    }
+}
+
+fn at_source_time(mut row: Value, milliseconds: u64) -> Value {
+    let date = time::OffsetDateTime::from_unix_timestamp((milliseconds / 1_000) as i64).unwrap();
+    row["timestamp"] = json!(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        date.year(),
+        u8::from(date.month()),
+        date.day(),
+        date.hour(),
+        date.minute(),
+        date.second(),
+        milliseconds % 1_000
+    ));
+    row
+}
+
+fn legacy_timed_adoption_journey(scenario: &str) {
+    let fixture = Fixture::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let mut rows: Vec<_> = fixture
+        .base()
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| at_source_time(row, now - 5_000 + index as u64))
+        .collect();
+    fixture.write(&rows);
+    let ranking = fixture.rank(&["--offline", "--require-skill", SKILL_TOOL]);
+    let ranking_id = ranking["event_id"].as_str().unwrap();
+    // The real CLI created the scoped event and returned candidate. Seed the
+    // fixture's historical emission boundary, without making a live hook claim.
+    assert_eq!(
+        fixture.connection().execute(
+            "UPDATE ranking_events SET created_at_unix_ms=?1, exposure_state='emitted' WHERE event_id=?2",
+            rusqlite::params![(now - 3_000) as i64, ranking_id],
+        ).unwrap(),
+        1
+    );
+
+    if scenario == "new-task" {
+        rows.push(at_source_time(
+            record(
+                "event_msg",
+                json!({"type":"task_started", "turn_id":"turn-2"}),
+            ),
+            now - 2_500,
+        ));
+    }
+    let pair = fixture.skill_call("timed-load");
+    rows.push(at_source_time(pair[0].clone(), now - 2_000));
+    if scenario != "late-receipt" {
+        rows.push(at_source_time(receipt("timed-load", false), now - 1_500));
+    }
+    rows.push(at_source_time(pair[1].clone(), now - 1_000));
+    fixture.write(&rows);
+    fixture.observe(&[]);
+    let (observation_id, state, attribution): (String, String, Option<String>) = fixture
+        .connection()
+        .query_row(
+            "SELECT observation_id, evidence_state, attributed_event_id FROM observations",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        state,
+        if scenario == "late-receipt" {
+            "attempted"
+        } else {
+            "loaded"
+        }
+    );
+    assert_eq!(
+        attribution.as_deref(),
+        (scenario != "new-task").then_some(ranking_id),
+        "{scenario}"
+    );
+
+    if scenario == "late-receipt" {
+        rows.push(at_source_time(
+            user("Review a different task now."),
+            now - 750,
+        ));
+        rows.push(at_source_time(receipt("timed-load", false), now - 500));
+        fixture.write(&rows);
+        fixture.observe(&[]);
+        let (same_id, state, attribution): (String, String, Option<String>) = fixture
+            .connection()
+            .query_row(
+                "SELECT observation_id, evidence_state, attributed_event_id FROM observations",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(same_id, observation_id);
+        assert_eq!(state, "loaded");
+        assert!(
+            attribution.is_none(),
+            "late confirmation must clear provisional credit"
+        );
+        fixture.observe(&[]);
+    }
+    assert_eq!(fixture.observations().len(), 1);
+}
+
+#[test]
+fn legacy_codex_adoption_requires_an_emission_inside_its_native_task_boundary() {
+    legacy_timed_adoption_journey("ordered-receipt");
+    legacy_timed_adoption_journey("new-task");
+}
+
+#[test]
+fn legacy_codex_late_receipt_upgrades_the_load_without_crediting_the_old_prompt() {
+    legacy_timed_adoption_journey("late-receipt");
 }

@@ -1,12 +1,13 @@
-//! Explicit, bounded Codex legacy rollout input.
+//! Explicit, bounded Codex legacy and paginated rollout input.
 //!
-//! This independently implemented reader follows the persisted legacy JSONL
+//! This independently implemented reader follows the persisted JSONL
 //! contract at openai/codex f7184ab8493eee998df5920d8f27d4c204e04536.
-//! It is not a native hook or an inventory/visibility adapter. Paginated,
-//! externally based, inherited, and realtime histories are refused. No path
+//! It is not a native hook or an inventory/visibility adapter. Externally
+//! based, inherited, and realtime histories are refused. No path
 //! mentioned by the transcript is opened.
 //!
-//! Canonical legacy user_message events carry user authority. Model-facing
+//! Canonical legacy user_message events or paginated UserMessage items carry
+//! user authority. Paginated items are scoped to their native turn. Model-facing
 //! user/developer response items can contain injected context and are never
 //! promoted into current requests or deduplicated by text equality.
 
@@ -32,8 +33,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
 pub const HARNESS_ID: &str = "codex";
-pub const CONTRACT_VERSION: &str = "legacy-jsonl-1";
-pub const PARSER_VERSION: u32 = 1;
+pub const CONTRACT_VERSION: &str = "rollout-jsonl-2";
+pub const PARSER_VERSION: u32 = 2;
 
 pub(crate) fn ledger_session_id(workspace: &Path, session: &str) -> String {
     let identity = serde_json::json!([
@@ -100,7 +101,7 @@ impl std::fmt::Display for CodexError {
             Self::InvalidJson => "invalid Codex transcript JSON",
             Self::DuplicateKey => "duplicate Codex transcript field",
             Self::InvalidField => "invalid Codex transcript field",
-            Self::UnsupportedHistory => "Codex input requires a self-contained legacy root rollout; use normalized input for paginated, inherited, realtime, or externally based history",
+            Self::UnsupportedHistory => "Codex input requires a supported self-contained root rollout; use normalized input for inherited, realtime, externally based, or unsupported history mutations",
             Self::UnsupportedRecord => "unsupported Codex transcript record; use normalized input",
             Self::LimitExceeded => "Codex transcript exceeds an input bound",
             Self::WorkspaceMismatch => "Codex transcript belongs to a different workspace",
@@ -371,12 +372,14 @@ fn parse_window(
     if !workspace.is_absolute() || !Path::new(cwd).is_absolute() || Path::new(cwd) != workspace {
         return Err(CodexError::WorkspaceMismatch);
     }
-    if optional_text(meta, "history_mode")?.unwrap_or("legacy") != "legacy"
+    let history_mode = optional_text(meta, "history_mode")?.unwrap_or("legacy");
+    if !matches!(history_mode, "legacy" | "paginated")
         || [
             "history_base",
             "forked_from_id",
             "parent_thread_id",
             "subagent_history_start_ordinal",
+            "forked_from_ordinal_exclusive",
         ]
         .iter()
         .any(|key| present(meta, key))
@@ -414,6 +417,19 @@ fn parse_window(
             }
             offset += line.len();
         }
+    }
+    if history_mode == "paginated" {
+        return parse_paginated(
+            header_bytes,
+            lines,
+            workspace,
+            kind,
+            &session,
+            cwd,
+            start + end as u64,
+            truncated,
+            incomplete_tail,
+        );
     }
     let mut active: Vec<Record> = Vec::new();
     let mut branch_hasher = blake3::Hasher::new();
@@ -480,6 +496,10 @@ fn parse_window(
     let mut events: Vec<NormalizedEvent> = Vec::new();
     let mut request = None;
     let mut turn = None;
+    // Native task ownership is separate from the canonical submitted request.
+    // Startup/terminal events must not fabricate or replace user authority.
+    let mut native_turn: Option<TurnId> = None;
+    let mut native_turns = BTreeSet::new();
     let mut calls = BTreeMap::<String, NativeCall>::new();
     let mut result_ids = BTreeSet::new();
     let mut response_ids = BTreeSet::new();
@@ -526,6 +546,9 @@ fn parse_window(
             calls.clear();
             result_ids.clear();
             response_ids.clear();
+            if is_event(&record.value, "thread_rolled_back") {
+                native_turn = None;
+            }
             let summary = if top == "compacted" {
                 text(payload, "message")?
             } else {
@@ -539,6 +562,65 @@ fn parse_window(
                 Role::System,
                 EventKind::Compaction,
                 clean_text(Role::System, summary),
+                None,
+            );
+            continue;
+        }
+        if is_event(&record.value, "task_started") || is_event(&record.value, "turn_started") {
+            let owner =
+                TurnId::new(text(payload, "turn_id")?).map_err(|_| CodexError::InvalidIdentity)?;
+            if optional_text(payload, "root_turn_id")?.is_some_and(|root| root != owner.as_str())
+                || !native_turns.insert(owner.as_str().to_owned())
+            {
+                return Err(CodexError::InvalidIdentity);
+            }
+            native_turn = Some(owner.clone());
+            push_event(
+                &mut events,
+                record,
+                &branch,
+                &Some(owner),
+                Role::System,
+                EventKind::TaskBoundary,
+                PrivateText::default(),
+                None,
+            );
+            continue;
+        }
+        if is_event(&record.value, "task_complete")
+            || is_event(&record.value, "turn_complete")
+            || is_event(&record.value, "turn_aborted")
+        {
+            // Older/synthetic aborts may lack ownership. Refuse them instead
+            // of guessing whether they close this task or a concurrent one.
+            let owner = optional_text(payload, "turn_id")?.ok_or(CodexError::IncompleteHistory)?;
+            let owner = TurnId::new(owner).map_err(|_| CodexError::InvalidIdentity)?;
+            if optional_text(payload, "root_turn_id")?.is_some_and(|root| root != owner.as_str()) {
+                return Err(CodexError::InvalidIdentity);
+            }
+            if !native_turns.contains(owner.as_str()) {
+                return Err(CodexError::IncompleteHistory);
+            }
+            let current = native_turn.as_ref() == Some(&owner);
+            if current {
+                native_turn = None;
+            }
+            push_event(
+                &mut events,
+                record,
+                &branch,
+                &Some(owner),
+                Role::System,
+                if current {
+                    // Operational attribution closure, not deletion of the
+                    // conversation. An actual user/task boundary reopens it.
+                    EventKind::SessionEnd
+                } else {
+                    // A late older-turn terminal advances source identity but
+                    // cannot close the newer task merely by arriving later.
+                    EventKind::Message
+                },
+                PrivateText::default(),
                 None,
             );
             continue;
@@ -926,6 +1008,7 @@ fn media_attached(payload: &Value) -> Result<bool, CodexError> {
 
 struct NativeCall {
     offset: u64,
+    timestamp: i64,
     name: String,
     base_name: String,
     namespace: Option<String>,
@@ -934,6 +1017,7 @@ struct NativeCall {
 
 struct McpOutcome {
     offset: u64,
+    timestamp: i64,
     reset_offset: Option<u64>,
     status: ToolStatus,
     legacy_name: String,
@@ -972,6 +1056,7 @@ fn mcp_outcomes(records: &[Record]) -> Result<BTreeMap<String, McpOutcome>, Code
             .ok_or(CodexError::InvalidField)?;
         let status = match (result.get("Ok"), result.get("Err")) {
             (Some(value), None) if value.is_object() => {
+                mcp_result_content(value)?;
                 let failed = optional_bool(value, "isError")? || optional_bool(value, "is_error")?;
                 if failed {
                     ToolStatus::Failed
@@ -994,6 +1079,7 @@ fn mcp_outcomes(records: &[Record]) -> Result<BTreeMap<String, McpOutcome>, Code
             .cloned();
         let outcome = McpOutcome {
             offset: record.offset,
+            timestamp: record.timestamp,
             reset_offset,
             status,
             legacy_name: format!("mcp__{server}__{tool}"),
@@ -1053,6 +1139,7 @@ fn normalize_response(
     let mut kind = EventKind::Message;
     let mut body = PrivateText::default();
     let mut tool = None;
+    let mut source_timestamp = Some(record.timestamp);
     match text(payload, "type")? {
         "reasoning" | "additional_tools" => return Ok(()),
         "message" => {
@@ -1113,6 +1200,7 @@ fn normalize_response(
                 call.to_owned(),
                 NativeCall {
                     offset: record.offset,
+                    timestamp: record.timestamp,
                     name: qualified.clone(),
                     base_name: name.to_owned(),
                     namespace: optional_text(payload, "namespace")?.map(str::to_owned),
@@ -1154,19 +1242,30 @@ fn normalize_response(
                 Some(call) => call.name.clone(),
                 None => qualified_tool_name(payload, explicit.unwrap_or("unknown"))?,
             };
-            let status = call
-                .and_then(|call| outcomes.get(call))
-                .filter(|outcome| {
-                    known.is_some_and(|call| {
-                        outcome.offset > call.offset
-                            && outcome.reset_offset.is_none_or(|reset| call.offset > reset)
-                            && (call.name == outcome.legacy_name
-                                || call.name == outcome.namespaced_name)
-                            && call.arguments.is_some()
-                            && call.arguments == outcome.arguments
-                    })
+            let outcome = call.and_then(|call| outcomes.get(call)).filter(|outcome| {
+                known.is_some_and(|call| {
+                    outcome.offset > call.offset
+                        && outcome.reset_offset.is_none_or(|reset| call.offset > reset)
+                        && (call.name == outcome.legacy_name
+                            || call.name == outcome.namespaced_name)
+                        && call.arguments.is_some()
+                        && call.arguments == outcome.arguments
                 })
-                .map_or(ToolStatus::Unknown, |outcome| outcome.status);
+            });
+            let status = outcome.map_or(ToolStatus::Unknown, |outcome| outcome.status);
+            if status == ToolStatus::Succeeded
+                && !outcome.zip(known).is_some_and(|(outcome, call)| {
+                    outcome.offset < record.offset
+                        && call.timestamp <= outcome.timestamp
+                        && outcome.timestamp <= record.timestamp
+                })
+            {
+                // A later receipt still proves the call succeeded and leaves
+                // the raw model-facing result intact, but cannot retroactively
+                // make that earlier result a timed confirmation. Normal Codex
+                // writes the qualified receipt before the raw response output.
+                source_timestamp = None;
+            }
             let output = payload.get("output").ok_or(CodexError::InvalidField)?;
             let result = if let Some(raw) = output.as_str() {
                 raw.to_owned()
@@ -1200,7 +1299,880 @@ fn normalize_response(
         _ => return Err(CodexError::UnsupportedRecord),
     }
     push_event(events, record, branch, turn, role, kind, body, tool);
+    events.last_mut().expect("just appended").timestamp_unix_ms = source_timestamp;
     Ok(())
+}
+
+#[derive(Clone)]
+struct PaginatedTurn {
+    id: TurnId,
+    start: u64,
+    latest_user: Option<usize>,
+}
+
+struct PaginatedItem<'a> {
+    first: &'a Record,
+    latest: &'a Record,
+    turn: usize,
+    native_id: String,
+    started_at_ms: Option<i64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_paginated(
+    header: &[u8],
+    lines: VecDeque<(u64, &[u8])>,
+    workspace: &Path,
+    kind: CursorKind,
+    session: &SessionId,
+    cwd: &str,
+    byte_offset: u64,
+    truncated: bool,
+    incomplete_tail: bool,
+) -> Result<CodexSnapshot, CodexError> {
+    let mut records = Vec::with_capacity(lines.len());
+    let mut ordinal = None;
+    for (offset, bytes) in lines {
+        let value = decode_record(bytes)?;
+        validate_paginated_record(&value, workspace)?;
+        if let Some(value) = value.get("ordinal").filter(|value| !value.is_null()) {
+            let next = value.as_u64().ok_or(CodexError::InvalidField)?;
+            if ordinal.is_some_and(|previous| next <= previous) {
+                return Err(CodexError::InvalidIdentity);
+            }
+            ordinal = Some(next);
+        }
+        records.push(Record {
+            offset,
+            id: record_id(session.as_str(), offset, bytes)?,
+            timestamp: timestamp(&value)?,
+            value,
+        });
+    }
+
+    // Paginated storage keys items by (thread, turn, item), preserving their
+    // first ordinal when a later completed snapshot updates the same item.
+    // Turn ownership comes from explicit lifecycle records, never file recency.
+    let mut turns: Vec<PaginatedTurn> = Vec::new();
+    let mut turn_index = BTreeMap::<String, usize>::new();
+    let mut items: Vec<PaginatedItem<'_>> = Vec::new();
+    let mut item_index = BTreeMap::<(usize, String), usize>::new();
+    let mut checkpoints = Vec::new();
+    let mut checkpoint_owner = None;
+    let mut latest_relevant = None;
+    let mut opaque_checkpoint_pending = false;
+    for record in &records {
+        let payload = &record.value["payload"];
+        match text(&record.value, "type")? {
+            "compacted" => {
+                checkpoints.push(record);
+                checkpoint_owner = turns.len().checked_sub(1);
+                opaque_checkpoint_pending = false;
+                latest_relevant = Some(record);
+            }
+            "response_item" => {
+                opaque_checkpoint_pending |= matches!(
+                    text(payload, "type")?,
+                    "compaction" | "compaction_summary" | "context_compaction"
+                );
+            }
+            "event_msg" => match text(payload, "type")? {
+                "task_started" | "turn_started" => {
+                    let id = text(payload, "turn_id")?;
+                    let native = TurnId::new(id).map_err(|_| CodexError::InvalidIdentity)?;
+                    if optional_text(payload, "root_turn_id")?.is_some_and(|root| root != id)
+                        || turn_index.contains_key(id)
+                    {
+                        return Err(CodexError::InvalidIdentity);
+                    }
+                    turn_index.insert(id.to_owned(), turns.len());
+                    turns.push(PaginatedTurn {
+                        id: native,
+                        start: record.offset,
+                        latest_user: None,
+                    });
+                    latest_relevant = Some(record);
+                }
+                "task_complete" | "turn_complete" | "turn_aborted" => {
+                    let id = text(payload, "turn_id")?;
+                    if !turn_index.contains_key(id)
+                        || optional_text(payload, "root_turn_id")?.is_some_and(|root| root != id)
+                    {
+                        return Err(CodexError::IncompleteHistory);
+                    }
+                }
+                "thread_settings_applied" => {
+                    if optional_text(payload, "thread_id")?
+                        .is_some_and(|owner| owner != session.as_str())
+                    {
+                        return Err(CodexError::InvalidIdentity);
+                    }
+                }
+                "item_completed" => {
+                    if text(payload, "thread_id")? != session.as_str() {
+                        return Err(CodexError::InvalidIdentity);
+                    }
+                    let owner = text(payload, "turn_id")?;
+                    let turn = *turn_index.get(owner).ok_or(CodexError::IncompleteHistory)?;
+                    let item = &payload["item"];
+                    let item_type = text(item, "type")?;
+                    let native_id = text(item, "id")?;
+                    EventId::new(native_id).map_err(|_| CodexError::InvalidIdentity)?;
+                    let started_at_ms = paginated_times(record)?.0;
+                    let key = (turn, native_id.to_owned());
+                    let changed = if let Some(&index) = item_index.get(&key) {
+                        validate_paginated_upsert(items[index].latest, record)?;
+                        if items[index]
+                            .started_at_ms
+                            .zip(started_at_ms)
+                            .is_some_and(|(previous, next)| previous != next)
+                        {
+                            return Err(CodexError::InvalidIdentity);
+                        }
+                        items[index].started_at_ms = items[index].started_at_ms.or(started_at_ms);
+                        let changed = items[index].latest.value["payload"]["item"] != *item;
+                        if changed {
+                            items[index].latest = record;
+                        }
+                        changed
+                    } else {
+                        // A newly delivered user item for an older turn cannot
+                        // become the new request. It requires a richer history
+                        // import than this explicit root-file reader supports.
+                        if item_type == "UserMessage" && turn + 1 != turns.len() {
+                            return Err(CodexError::UnsupportedHistory);
+                        }
+                        let index = items.len();
+                        item_index.insert(key, index);
+                        items.push(PaginatedItem {
+                            first: record,
+                            latest: record,
+                            turn,
+                            native_id: native_id.to_owned(),
+                            started_at_ms,
+                        });
+                        if item_type == "UserMessage" {
+                            turns[turn].latest_user = Some(index);
+                        }
+                        true
+                    };
+                    if item_type == "ContextCompaction"
+                        && (checkpoints.last().is_none() || checkpoint_owner != Some(turn))
+                    {
+                        return Err(CodexError::IncompleteHistory);
+                    }
+                    if changed
+                        && !matches!(item_type, "Reasoning" | "HookPrompt" | "SubAgentActivity")
+                    {
+                        latest_relevant = Some(record);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    if opaque_checkpoint_pending {
+        return Err(CodexError::IncompleteHistory);
+    }
+    let current_user = turns
+        .last()
+        .and_then(|turn| turn.latest_user)
+        .ok_or(CodexError::MissingCurrentRequest)?;
+    let current_id = paginated_item_id(
+        session,
+        &turns[items[current_user].turn].id,
+        &items[current_user].native_id,
+    );
+    let complete = !truncated && !incomplete_tail;
+    let mut branch_hash = blake3::Hasher::new();
+    branch_hash.update(b"sr.codex.paginated-branch.v1\0");
+    branch_hash.update(blake3::hash(header).as_bytes());
+    let branch = complete.then(|| {
+        BranchId::new(format!("codex-branch-{}", branch_hash.finalize().to_hex()))
+            .expect("fixed derived branch")
+    });
+    let mut epoch = blake3::Hasher::new();
+    epoch.update(b"sr.codex.paginated-epoch.v1\0");
+    epoch.update(branch_hash.finalize().as_bytes());
+
+    // Preserve native creation order. Later snapshots replace an item's body
+    // at its original position, rather than manufacturing another user turn or
+    // another tool invocation. The source checkpoint below tracks the update.
+    let mut timeline: Vec<(u64, Option<usize>, &Record)> = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (item.first.offset, Some(index), item.first))
+        .collect();
+    timeline.extend(
+        checkpoints
+            .iter()
+            .map(|record| (record.offset, None, *record)),
+    );
+    timeline.sort_by_key(|entry| entry.0);
+    let mut events: Vec<NormalizedEvent> = Vec::new();
+    let mut request: Option<CurrentRequest> = None;
+    let mut latest_checkpoint: Option<&Record> = None;
+    let mut missing_tool_counterpart = false;
+    for (_, index, source) in timeline {
+        let Some(index) = index else {
+            epoch.update(source.id.as_str().as_bytes());
+            latest_checkpoint = Some(source);
+            for event in &mut events {
+                if request
+                    .as_ref()
+                    .is_some_and(|request| request.event_id == event.event_id)
+                {
+                    continue;
+                }
+                event.role = Role::System;
+                if event.kind != EventKind::Compaction {
+                    event.kind = EventKind::Message;
+                }
+                event.text = PrivateText::default();
+                event.tool = None;
+            }
+            push_event(
+                &mut events,
+                source,
+                &branch,
+                &None,
+                Role::System,
+                EventKind::Compaction,
+                clean_text(Role::System, text(&source.value["payload"], "message")?),
+                None,
+            );
+            continue;
+        };
+        let item = &items[index];
+        let native = &item.latest.value["payload"]["item"];
+        let owner = &turns[item.turn];
+        let item_type = text(native, "type")?;
+        if matches!(
+            item_type,
+            "Reasoning" | "HookPrompt" | "SubAgentActivity" | "ContextCompaction"
+        ) {
+            continue;
+        }
+        let projected = Record {
+            offset: item.first.offset,
+            id: paginated_item_id(session, &owner.id, &item.native_id),
+            timestamp: item.latest.timestamp,
+            value: Value::Null,
+        };
+        if item_type == "UserMessage" {
+            let (body, media) = paginated_user_text(native)?;
+            let body = clean_text(Role::User, &body);
+            if body.as_str().trim().is_empty() && !media {
+                return Err(CodexError::MissingCurrentRequest);
+            }
+            push_event(
+                &mut events,
+                &projected,
+                &branch,
+                &Some(owner.id.clone()),
+                Role::User,
+                EventKind::Message,
+                body.clone(),
+                None,
+            );
+            request = Some(CurrentRequest {
+                event_id: Some(projected.id.clone()),
+                text: body,
+                attachments_omitted: media,
+                essential_attachment_missing: media,
+            });
+            continue;
+        }
+        let (role, kind, body, mut tool) = paginated_item_event(native, session, &owner.id)?;
+        if kind == EventKind::ToolResult {
+            missing_tool_counterpart = true;
+        }
+        if let Some(checkpoint) = latest_checkpoint
+            && owner.start < checkpoint.offset
+            && let Some(tool) = tool.as_mut()
+            && tool.status == ToolStatus::Succeeded
+        {
+            // A late completion may describe work from the retired window.
+            // Wall-clock timestamps cannot prove source ordering across the
+            // checkpoint. Require an explicit new native turn before granting
+            // successful load evidence to the new context epoch.
+            tool.status = ToolStatus::Unknown;
+        }
+        let display_body = tool.is_some().then_some(body.clone());
+        push_event(
+            &mut events,
+            &projected,
+            &branch,
+            &Some(owner.id.clone()),
+            role,
+            kind,
+            if display_body.is_some() {
+                PrivateText::default()
+            } else {
+                body
+            },
+            tool,
+        );
+        if kind == EventKind::ToolInvocation {
+            // This is one combined completed snapshot, not separate source
+            // invocation/result edges. Completion might cross a newer user
+            // boundary. Preserve load evidence without granting timed adoption.
+            events.last_mut().expect("just appended").timestamp_unix_ms = None;
+        }
+        if let Some(body) = display_body.filter(|body| !body.as_str().is_empty()) {
+            // Canonical items contain UI-facing output, which can differ from
+            // the model-facing response through truncation or transformation.
+            // Keep useful context without treating those bytes as exact proof
+            // that a skill revision was rendered. Role::Tool also ensures that
+            // the provider's no-tools filter removes this separate display text.
+            let display = Record {
+                offset: projected.offset,
+                id: paginated_display_id(&projected.id),
+                timestamp: projected.timestamp,
+                value: Value::Null,
+            };
+            push_event(
+                &mut events,
+                &display,
+                &branch,
+                &Some(owner.id.clone()),
+                Role::Tool,
+                EventKind::Message,
+                body,
+                None,
+            );
+            // This synthetic display child is not a separate native result edge.
+            events.last_mut().expect("just appended").timestamp_unix_ms = None;
+        }
+    }
+    let request = request.ok_or(CodexError::MissingCurrentRequest)?;
+    if request.event_id.as_ref() != Some(&current_id) {
+        return Err(CodexError::InvalidIdentity);
+    }
+    let latest_relevant = latest_relevant.ok_or(CodexError::MissingCurrentRequest)?;
+    let checkpoint = Record {
+        offset: latest_relevant.offset,
+        id: EventId::new(format!(
+            "codex-source-{}",
+            blake3::hash(latest_relevant.id.as_str().as_bytes()).to_hex()
+        ))
+        .expect("fixed source checkpoint ID"),
+        timestamp: latest_relevant.timestamp,
+        value: Value::Null,
+    };
+    push_event(
+        &mut events,
+        &checkpoint,
+        &branch,
+        &None,
+        Role::System,
+        EventKind::Message,
+        PrivateText::default(),
+        None,
+    );
+    // Each bounded canonical source item has at most one display-only child,
+    // plus one content-free source checkpoint for the complete snapshot.
+    if events.len() > kind.record_cap().saturating_mul(2).saturating_add(1) {
+        return Err(CodexError::LimitExceeded);
+    }
+    let context = NormalizedContext {
+        schema_version: 1,
+        harness: HarnessId::new(HARNESS_ID).expect("fixed harness ID"),
+        producer_id: None,
+        workspace_root: PrivateText::new(cwd),
+        session_id: Some(session.clone()),
+        agent_id: None,
+        branch_id: branch,
+        context_epoch: Some(
+            ContextEpoch::new(format!("codex-epoch-{}", epoch.finalize().to_hex()))
+                .expect("fixed derived epoch"),
+        ),
+        current_request: request,
+        events,
+        explicit_skill_references: Vec::new(),
+        supplied_loads: Vec::new(),
+    };
+    context
+        .validate_definitions()
+        .map_err(|_| CodexError::InvalidIdentity)?;
+    Ok(CodexSnapshot {
+        context,
+        cursor: JsonlCursor {
+            kind,
+            identity: FileIdentity::new(0, 0),
+            generation: 0,
+            byte_offset,
+            last_event_id: Some(checkpoint.id),
+            parser_version: PARSER_VERSION,
+        },
+        incomplete_tail,
+        truncated_history: truncated,
+        missing_tool_counterpart,
+        attribution_complete: complete && !missing_tool_counterpart,
+    })
+}
+
+fn paginated_item_id(session: &SessionId, turn: &TurnId, item: &str) -> EventId {
+    let value = serde_json::json!([
+        "sr.codex.paginated-item.v1",
+        session.as_str(),
+        turn.as_str(),
+        item
+    ]);
+    EventId::new(format!(
+        "codex-item-{}",
+        blake3::hash(value.to_string().as_bytes()).to_hex()
+    ))
+    .expect("fixed paginated event ID")
+}
+
+fn paginated_display_id(parent: &EventId) -> EventId {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"sr.codex.paginated-display.v1\0");
+    hash.update(parent.as_str().as_bytes());
+    EventId::new(format!("codex-display-{}", hash.finalize().to_hex()))
+        .expect("fixed paginated display event ID")
+}
+
+fn paginated_call_id(session: &SessionId, turn: &TurnId, item: &str) -> ToolCallId {
+    let value = serde_json::json!([
+        "sr.codex.paginated-call.v1",
+        session.as_str(),
+        turn.as_str(),
+        item
+    ]);
+    ToolCallId::new(format!(
+        "codex-call-{}",
+        blake3::hash(value.to_string().as_bytes()).to_hex()
+    ))
+    .expect("fixed paginated call ID")
+}
+
+fn paginated_times(record: &Record) -> Result<(Option<i64>, Option<i64>), CodexError> {
+    let payload = &record.value["payload"];
+    let started = optional_integer(payload, "started_at_ms")?;
+    let completed = optional_integer(payload, "completed_at_ms")?.filter(|value| *value != 0);
+    if started.is_some_and(|value| value > record.timestamp)
+        || completed.is_some_and(|value| value > record.timestamp)
+        || started
+            .zip(completed)
+            .is_some_and(|(start, end)| start > end)
+    {
+        return Err(CodexError::InvalidField);
+    }
+    Ok((started, completed))
+}
+
+fn optional_integer(value: &Value, key: &str) -> Result<Option<i64>, CodexError> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_i64().map(Some).ok_or(CodexError::InvalidField),
+    }
+}
+
+fn validate_paginated_record(value: &Value, workspace: &Path) -> Result<(), CodexError> {
+    let payload = value
+        .get("payload")
+        .filter(|value| value.is_object())
+        .ok_or(CodexError::InvalidField)?;
+    match text(value, "type")? {
+        "response_item" => {
+            if let Some(metadata) = value.get("metadata").filter(|value| !value.is_null()) {
+                if !metadata.is_object() {
+                    return Err(CodexError::InvalidField);
+                }
+                if optional_bool(metadata, "inherited_user_message")?
+                    || optional_bool(metadata, "realtime_session_end_input")?
+                    || present(metadata, "realtime_handoff")
+                    || present(metadata, "realtime_session_input")
+                {
+                    return Err(CodexError::UnsupportedHistory);
+                }
+            }
+            match text(payload, "type")? {
+                "message"
+                | "reasoning"
+                | "function_call"
+                | "function_call_output"
+                | "custom_tool_call"
+                | "custom_tool_call_output"
+                | "local_shell_call"
+                | "tool_search_call"
+                | "tool_search_output"
+                | "additional_tools"
+                | "web_search_call"
+                | "image_generation_call"
+                | "configuration_update"
+                | "compaction"
+                | "compaction_summary"
+                | "context_compaction" => {}
+                "agent_message" => return Err(CodexError::UnsupportedHistory),
+                _ => return Err(CodexError::UnsupportedRecord),
+            }
+        }
+        "event_msg" if text(payload, "type")? == "thread_rolled_back" => {
+            // Paginated revert creates a new rollout/history_base. The native
+            // stateless paginated projector does not apply this legacy marker.
+            return Err(CodexError::UnsupportedHistory);
+        }
+        "event_msg" if text(payload, "type")? == "item_completed" => {
+            let item = payload
+                .get("item")
+                .filter(|value| value.is_object())
+                .ok_or(CodexError::InvalidField)?;
+            match text(item, "type")? {
+                "UserMessage" | "AgentMessage" | "Plan" | "Reasoning" | "HookPrompt"
+                | "FunctionCallOutput" | "CommandExecution" | "DynamicToolCall" | "McpToolCall"
+                | "FileChange" | "WebSearch" | "ImageView" | "ImageGeneration"
+                | "SubAgentActivity" | "ContextCompaction" => {}
+                _ => return Err(CodexError::UnsupportedRecord),
+            }
+        }
+        _ => validate_record(value, workspace)?,
+    }
+    Ok(())
+}
+
+fn validate_paginated_upsert(previous: &Record, next: &Record) -> Result<(), CodexError> {
+    let old = &previous.value["payload"]["item"];
+    let new = &next.value["payload"]["item"];
+    let item_type = text(old, "type")?;
+    if text(new, "type")? != item_type {
+        return Err(CodexError::InvalidIdentity);
+    }
+    let immutable: &[&str] = match item_type {
+        "CommandExecution" => &["command", "cwd", "source"],
+        "DynamicToolCall" => &["namespace", "tool", "arguments"],
+        "McpToolCall" => &["server", "tool", "arguments", "environmentId"],
+        "FileChange" => &["changes"],
+        "Plan" => &[],
+        _ => {
+            if old != new {
+                return Err(CodexError::InvalidIdentity);
+            }
+            &[]
+        }
+    };
+    if immutable.iter().any(|key| old.get(*key) != new.get(*key)) {
+        return Err(CodexError::InvalidIdentity);
+    }
+    let old_start = paginated_times(previous)?.0;
+    let new_start = paginated_times(next)?.0;
+    if old_start.is_some() && new_start.is_some() && old_start != new_start {
+        return Err(CodexError::InvalidIdentity);
+    }
+    // Producers normally complete an item once. Accept defensive snapshots of
+    // a running tool, but never overwrite an already terminal success/failure
+    // with contradictory evidence or different output.
+    if matches!(
+        item_type,
+        "CommandExecution" | "DynamicToolCall" | "McpToolCall" | "FileChange"
+    ) && optional_text(old, "status")?
+        .is_some_and(|status| !matches!(status, "in_progress" | "inProgress"))
+        && old != new
+    {
+        return Err(CodexError::InvalidIdentity);
+    }
+    Ok(())
+}
+
+fn paginated_user_text(item: &Value) -> Result<(String, bool), CodexError> {
+    let content = item
+        .get("content")
+        .and_then(Value::as_array)
+        .ok_or(CodexError::InvalidField)?;
+    let mut parts = Vec::new();
+    let mut media = false;
+    for part in content {
+        match text(part, "type")? {
+            "text" => parts.push(text(part, "text")?),
+            "image" | "local_image" | "audio" | "local_audio" => media = true,
+            // A selected skill path or connector mention needs a separately
+            // authorized exact-target resolver. Do not reduce it to a possibly
+            // different same-name roster entry or follow its embedded path.
+            "skill" | "mention" => return Err(CodexError::UnsupportedRecord),
+            _ => return Err(CodexError::UnsupportedRecord),
+        }
+    }
+    Ok((parts.join("\n"), media))
+}
+
+type PaginatedEvent = (Role, EventKind, PrivateText, Option<ToolEvent>);
+
+fn paginated_item_event(
+    item: &Value,
+    session: &SessionId,
+    turn: &TurnId,
+) -> Result<PaginatedEvent, CodexError> {
+    let item_type = text(item, "type")?;
+    if item_type == "AgentMessage" {
+        if optional_text(item, "phase")?
+            .is_some_and(|phase| !matches!(phase, "commentary" | "partial_answer" | "final_answer"))
+        {
+            return Err(CodexError::UnsupportedRecord);
+        }
+        let content = item
+            .get("content")
+            .and_then(Value::as_array)
+            .ok_or(CodexError::InvalidField)?;
+        let mut parts = Vec::new();
+        for part in content {
+            if text(part, "type")? != "Text" {
+                return Err(CodexError::UnsupportedRecord);
+            }
+            parts.push(text(part, "text")?);
+        }
+        return Ok((
+            Role::Assistant,
+            EventKind::Message,
+            clean_text(Role::Assistant, &parts.join("\n")),
+            None,
+        ));
+    }
+    if item_type == "Plan" {
+        return Ok((
+            Role::Assistant,
+            EventKind::Message,
+            clean_text(Role::Assistant, text(item, "text")?),
+            None,
+        ));
+    }
+    if item_type == "FunctionCallOutput" {
+        let output = item.get("output").ok_or(CodexError::InvalidField)?;
+        let (body, _) = if let Some(body) = output.as_str() {
+            (body.to_owned(), false)
+        } else {
+            content_text(output)?
+        };
+        return Ok((
+            Role::Tool,
+            EventKind::ToolResult,
+            clean_text(Role::Tool, &body),
+            Some(ToolEvent {
+                call_id: None,
+                name: PrivateText::new(qualified_tool_name(item, text(item, "name")?)?),
+                status: ToolStatus::Unknown,
+                arguments: None,
+                result: None,
+            }),
+        ));
+    }
+    let call_id = Some(paginated_call_id(session, turn, text(item, "id")?));
+    let (name, status, arguments, body) = match item_type {
+        "CommandExecution" => {
+            let command = item
+                .get("command")
+                .and_then(Value::as_array)
+                .ok_or(CodexError::InvalidField)?;
+            if command.iter().any(|part| !part.is_string()) {
+                return Err(CodexError::InvalidField);
+            }
+            let cwd = text(item, "cwd")?;
+            let output = optional_text(item, "aggregated_output")?;
+            let exit_code = optional_integer(item, "exit_code")?;
+            if exit_code.is_some_and(|code| i32::try_from(code).is_err()) {
+                return Err(CodexError::InvalidField);
+            }
+            let status = match text(item, "status")? {
+                "in_progress" => ToolStatus::Attempted,
+                "failed" | "declined" => ToolStatus::Failed,
+                "completed" if exit_code == Some(0) => ToolStatus::Succeeded,
+                "completed" if exit_code.is_some() => ToolStatus::Failed,
+                "completed" => ToolStatus::Unknown,
+                _ => return Err(CodexError::InvalidField),
+            };
+            let args = serde_json::json!({"command": command, "cwd": cwd});
+            let body = output.unwrap_or("").to_owned();
+            (
+                "shell".to_owned(),
+                status,
+                Some(PrivateText::new(args.to_string())),
+                body,
+            )
+        }
+        "DynamicToolCall" => {
+            let name = qualified_tool_name(item, text(item, "tool")?)?;
+            let arguments = item.get("arguments").ok_or(CodexError::InvalidField)?;
+            let success = optional_flag(item, "success")?;
+            let error = optional_text(item, "error")?;
+            let status = match text(item, "status")? {
+                "in_progress" => ToolStatus::Attempted,
+                "failed" => ToolStatus::Failed,
+                "completed" if error.is_some() || success == Some(false) => ToolStatus::Failed,
+                "completed" if success == Some(true) => ToolStatus::Succeeded,
+                "completed" => ToolStatus::Unknown,
+                _ => return Err(CodexError::InvalidField),
+            };
+            let body = match item.get("content_items").filter(|value| !value.is_null()) {
+                Some(value) => paginated_dynamic_content(value)?,
+                None => error.unwrap_or("").to_owned(),
+            };
+            (
+                name,
+                status,
+                Some(PrivateText::new(arguments.to_string())),
+                body,
+            )
+        }
+        "McpToolCall" => {
+            let server = text(item, "server")?;
+            let tool = text(item, "tool")?;
+            if server.trim().is_empty() || tool.trim().is_empty() {
+                return Err(CodexError::InvalidIdentity);
+            }
+            let arguments = item.get("arguments").ok_or(CodexError::InvalidField)?;
+            let result = item.get("result").filter(|value| !value.is_null());
+            if result.is_some_and(|value| !value.is_object()) {
+                return Err(CodexError::InvalidField);
+            }
+            let error = item.get("error").filter(|value| !value.is_null());
+            let failed = error.is_some()
+                || match result {
+                    Some(value) => {
+                        optional_bool(value, "isError")? || optional_bool(value, "is_error")?
+                    }
+                    None => false,
+                };
+            let status = match text(item, "status")? {
+                "inProgress" => ToolStatus::Attempted,
+                "failed" => ToolStatus::Failed,
+                "completed" if failed => ToolStatus::Failed,
+                "completed" if result.is_some() => ToolStatus::Succeeded,
+                "completed" => ToolStatus::Unknown,
+                _ => return Err(CodexError::InvalidField),
+            };
+            let body = match result {
+                Some(value) => paginated_mcp_content(value)?,
+                None => error
+                    .map(|error| text(error, "message"))
+                    .transpose()?
+                    .unwrap_or("")
+                    .to_owned(),
+            };
+            (
+                format!("mcp__{server}__{tool}"),
+                status,
+                Some(PrivateText::new(arguments.to_string())),
+                body,
+            )
+        }
+        "FileChange" => {
+            if !item.get("changes").is_some_and(Value::is_object) {
+                return Err(CodexError::InvalidField);
+            }
+            let status = match optional_text(item, "status")? {
+                Some("completed") => ToolStatus::Succeeded,
+                Some("failed" | "declined") => ToolStatus::Failed,
+                None => ToolStatus::Unknown,
+                _ => return Err(CodexError::InvalidField),
+            };
+            let body = [
+                optional_text(item, "stdout")?,
+                optional_text(item, "stderr")?,
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+            // This describes applied changes, not an exact original patch
+            // invocation. Never invent loader arguments from changed paths.
+            ("apply_patch".to_owned(), status, None, body)
+        }
+        "WebSearch" => {
+            let query = text(item, "query")?;
+            let arguments = serde_json::json!({"query": query});
+            let body = item
+                .get("results")
+                .filter(|value| !value.is_null())
+                .map(Value::to_string)
+                .unwrap_or_default();
+            (
+                "web_search".to_owned(),
+                ToolStatus::Unknown,
+                Some(PrivateText::new(arguments.to_string())),
+                body,
+            )
+        }
+        "ImageView" | "ImageGeneration" => {
+            let name = if item_type == "ImageView" {
+                "image_view"
+            } else {
+                "image_generation"
+            };
+            (
+                name.to_owned(),
+                ToolStatus::Unknown,
+                None,
+                "[non-text content omitted]".to_owned(),
+            )
+        }
+        _ => return Err(CodexError::UnsupportedRecord),
+    };
+    if name.trim().is_empty() {
+        return Err(CodexError::InvalidIdentity);
+    }
+    Ok((
+        Role::Assistant,
+        EventKind::ToolInvocation,
+        clean_text(Role::Tool, &body),
+        Some(ToolEvent {
+            call_id,
+            name: PrivateText::new(name),
+            status,
+            arguments,
+            result: None,
+        }),
+    ))
+}
+
+fn optional_flag(value: &Value, key: &str) -> Result<Option<bool>, CodexError> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_bool().map(Some).ok_or(CodexError::InvalidField),
+    }
+}
+
+fn paginated_dynamic_content(value: &Value) -> Result<String, CodexError> {
+    let content = value.as_array().ok_or(CodexError::InvalidField)?;
+    let mut text_parts = Vec::new();
+    let mut media = false;
+    for part in content {
+        match text(part, "type")? {
+            "inputText" => text_parts.push(text(part, "text")?),
+            "inputImage" | "inputAudio" => media = true,
+            _ => return Err(CodexError::UnsupportedRecord),
+        }
+    }
+    if media {
+        text_parts.push("[non-text content omitted]");
+    }
+    Ok(text_parts.join("\n"))
+}
+
+fn mcp_result_content(value: &Value) -> Result<&[Value], CodexError> {
+    value
+        .get("content")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .ok_or(CodexError::InvalidField)
+}
+
+fn paginated_mcp_content(value: &Value) -> Result<String, CodexError> {
+    let content = mcp_result_content(value)?;
+    let mut text_parts = Vec::new();
+    let mut media = false;
+    for part in content {
+        match text(part, "type")? {
+            "text" => text_parts.push(text(part, "text")?),
+            "image" | "audio" | "resource" | "resource_link" => media = true,
+            _ => return Err(CodexError::UnsupportedRecord),
+        }
+    }
+    if media {
+        text_parts.push("[non-text content omitted]");
+    }
+    Ok(text_parts.join("\n"))
 }
 
 fn content_text(value: &Value) -> Result<(String, bool), CodexError> {

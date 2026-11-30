@@ -146,12 +146,13 @@ pub fn registry() -> Value {
         "native_transcript_inputs": {
             "codex": {
                 "implemented": cfg!(unix),
-                "format": "legacy-rollout-jsonl",
-                "source_contract": "legacy-jsonl-1",
+                "format": "rollout-jsonl",
+                "history_modes": ["legacy", "paginated"],
+                "source_contract": "rollout-jsonl-2",
                 "commands": ["rank", "observe"],
                 "requires": ["explicit-transcript", "exact-workspace", "explicit-roster", "configured-roster-roots", "complete-self-contained-root-history"],
                 "visibility": "supplied-file-backed-roster",
-                "branch_identity": "adapter-derived-from-session-and-durable-rollbacks",
+                "branch_identity": "adapter-derived-from-session-and-effective-history",
                 "observation": "bounded-snapshot-replay-with-native-event-idempotence",
                 "discovery": false,
                 "hooks": false,

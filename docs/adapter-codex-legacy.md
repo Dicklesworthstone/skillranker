@@ -1,9 +1,9 @@
-# Codex legacy JSONL transcript input
+# Codex rollout JSONL transcript input
 
 `--harness codex --transcript ROLLOUT.jsonl` selects an explicit, self-contained
-Codex legacy rollout. Ranking and observation require an explicit file-backed
-roster and the independently selected workspace. This is a manual input
-contract, `legacy-jsonl-1`, on Unix platforms.
+Codex legacy or paginated root rollout. Ranking and observation require an
+explicit file-backed roster and the independently selected workspace. This is
+the manual input contract `rollout-jsonl-2` on Unix platforms.
 
 ## Configure and supply the roster
 
@@ -77,12 +77,15 @@ or fixture text.
 
 | Primary source at the pinned revision | Contract inspected |
 | --- | --- |
-| [protocol/src/protocol.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/protocol/src/protocol.rs) | Session metadata, legacy history mode, inherited/external history, durable event shapes |
+| [protocol/src/protocol.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/protocol/src/protocol.rs) | Session metadata, history modes, inherited/external history, durable event shapes |
 | [history/src/rollout_payload.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/history/src/rollout_payload.rs) | Persisted rollout envelopes and payloads |
-| [rollout/src/policy.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/rollout/src/policy.rs) | Canonical legacy user events and durable MCP completion persistence |
+| [rollout/src/policy.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/rollout/src/policy.rs) | Canonical legacy events, paginated item completions, and durable tool persistence |
 | [protocol/src/models.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/protocol/src/models.rs) and [items.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/protocol/src/items.rs) | Response items, content blocks, tool calls, and serialized outputs |
 | [core/src/context_manager/history.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/core/src/context_manager/history.rs) and [session/rollout_reconstruction.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/core/src/session/rollout_reconstruction.rs) | Effective history and compaction reconstruction |
 | [rollback.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/thread-store/src/local/rollout_migration/rollback.rs) and [rollback_plan.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/thread-store/src/local/rollout_migration/rollback_plan.rs) | User-turn rollback boundaries and paired legacy representations |
+| [thread_history_projection.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/app-server-protocol/src/protocol/thread_history_projection.rs) | Canonical paginated turn and item projection |
+| [thread_history.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/thread-store/src/local/thread_history.rs) | Turn/item ownership, stable ordering, and defensive item snapshot upserts |
+| [mcp_tool_call.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/core/src/mcp_tool_call.rs) | Event output truncation and the separate model-facing MCP result path |
 
 This provenance identifies a bounded manual file format. Installed-harness
 qualification, automatic hooks, discovery, and live inventory visibility require
@@ -92,11 +95,16 @@ separate support records.
 
 The first complete line must be `session_meta` with a bounded native session ID
 and an absolute `cwd` matching the independently selected workspace. Explicit
-`history_mode` must be `legacy`. An absent mode follows the supported legacy
+`history_mode` must be `legacy` or `paginated`; an absent mode selects the legacy
 shape. Explicit root sources are limited to `cli`, `vscode`, `exec`, and `mcp`;
 an explicit `thread_source` must be `user`.
 
-Canonical `event_msg.user_message` events supply submitted user instructions.
+In legacy histories, canonical `event_msg.user_message` events supply submitted
+user instructions. In paginated histories, the canonical `UserMessage` item in
+`event_msg.item_completed` supplies them, with exact session/thread, turn, and
+item ownership. A late completion for an older turn cannot replace the newest
+surviving actual user request.
+
 Raw model-facing `response_item` user, system, and developer messages can contain
 environment context or other injected material, so they never become the current
 request. Repeated equal user text remains distinct source evidence. Thinking,
@@ -104,13 +112,21 @@ encrypted reasoning, media payloads, and earlier non-user SkillRanker advice are
 omitted by the normal context filters. User attachments are marked essential;
 this text-only reader cannot establish that the missing attachment is immaterial.
 
-Source event IDs bind the native session, absolute byte position, and original
-record digest. Ordinary appends preserve existing event IDs. Native session
-storage includes workspace, adapter, contract version, and source session.
+Legacy source event IDs bind the native session, absolute byte position, and
+original record digest. Paginated logical item IDs bind the session, native turn,
+and item identity. Defensive snapshots retain the item's first position and may
+upgrade a running tool to a consistent terminal result. Changed user text, tool
+identity/arguments, or contradictory terminal outcomes under the same item key
+are refused. A separate source marker makes appended late completions visible
+to ranking identity even when their logical item belongs to an older turn.
+
+Ordinary appends preserve existing event IDs. Native session storage includes
+workspace, adapter, contract version, and source session. Version-1 rows remain
+historical; the version-2 reader uses its own observation and session namespace.
 Ranking additionally binds the current user, selected leaf, derived branch, and
 context epoch. Codex identities cannot collide with Claude or normalized imports.
 
-### Rollback
+### Legacy rollback
 
 A supported `thread_rolled_back` record removes the abandoned canonical user
 turns before normalization. Adjacent raw user mirrors are removed with their
@@ -125,7 +141,8 @@ claim that a native tool executed twice.
 
 Rollback across compaction checkpoints, causal `user_input_order` mutations,
 and unmatched raw user boundaries require history the reader cannot reconstruct
-unambiguously. Those cases are refused.
+unambiguously. Those cases are refused. Paginated rollback markers and externally based revert
+histories require a different history reconstruction and remain refused.
 
 ### Compaction
 
@@ -135,9 +152,13 @@ while retiring earlier message bodies and loaded-skill evidence. A companion
 epoch changes, so a reference loaded before compaction can become eligible again.
 Model-facing replacement-history text is never promoted into a new user request.
 Compaction without a readable summary and non-array replacement histories are
-refused.
+refused. In paginated histories, pre-checkpoint items stay retired and a late
+completion from an older turn cannot revive old loaded-reference proof. A new
+turn explicitly started after the checkpoint can establish fresh tool evidence.
 
 ## Tool evidence and observation
+
+### Legacy response items
 
 The persisted generic `function_call_output.output` body does not serialize the
 upstream success flag. Such a result remains `Unknown`; full-looking output,
@@ -147,6 +168,12 @@ A durable `mcp_tool_call_end` can prove success or failure only when its call ID
 qualified tool name, arguments, source order, and lifecycle segment exactly
 match. Tool namespaces are retained. A qualified tool is not silently treated
 as an unrelated unqualified `Read` or `Skill` tool.
+
+Native task starts and terminal events are retained as attribution boundaries.
+A terminal event explicitly owned by an older turn cannot close a newer turn.
+When the success receipt arrives after the raw output, the load remains proven
+but its temporal adoption stays unknown: a late receipt cannot borrow the
+earlier result timestamp to cross a new prompt or the 30-minute limit.
 
 An explicitly registered skill tool whose invocation exactly matches that
 qualified MCP tool can produce load observations. For example, a configured
@@ -165,16 +192,40 @@ a reference usage kind, current branch and epoch, and a non-dynamic invocation.
 Successful invocation evidence alone does not prove that the current revision's
 full reusable reference remains present.
 
+### Paginated canonical items
+
+The reader retains canonical user text, agent messages, plans, command execution,
+dynamic and MCP tool calls, file changes, and web-search context. Native tool
+namespaces and explicit terminal statuses determine successful versus attempted
+loads. Thinking and hook payloads are omitted, and image-only context is marked
+as omitted. Structured native user `Skill` and `Mention` selections are refused:
+their exact selected paths require their own roster-visibility contract.
+
+A canonical tool result is a durable UI snapshot. It can establish successful
+execution, but its full body need not equal the bytes actually delivered into
+model context. The reader keeps useful output as a separate tool-context message
+and leaves the consumed revision unknown. Even when UI output equals today's
+complete skill file, it cannot authorize already-loaded suppression.
+`--no-tools` removes this tool-context output from provider disclosure.
+
+Completed-only canonical tool items also lack an independently projected
+invocation/completion boundary. They remain valid load observations with unknown
+temporal adoption; their completion timestamp cannot credit a recommendation
+emitted while the tool was already running. Repeated identical snapshots stay
+idempotent, and a consistent running-to-completed update upgrades the same load.
+
 ## Admission limits
 
-Both commands require complete attribution. Bounded byte/record windows,
-unfinished final lines, and unpaired results cannot authorize native ranking,
+Both commands require complete source and branch attribution; temporal adoption
+is a separate proof. Bounded byte/record windows, unfinished final lines, and
+unpaired legacy results cannot authorize native ranking,
 observation writes, cache reuse, or stored loaded-state suppression. No path
 named by a rollout is opened to recover missing history.
 
-The reader refuses paginated rollouts, external `history_base`, inherited or
-forked root history, subagent/realtime histories, unsupported source variants,
-and unmodeled response/event forms. Use an independently prepared normalized
+The reader refuses external `history_base`, inherited or forked root history,
+subagent/realtime histories, unsupported source variants, retained-context
+mutations, paginated rollback/revert histories, terminal events with undeclared
+or missing native turn ownership, and unmodeled response/event forms. Use an independently prepared normalized
 context when those formats need their own history reconstruction. Native hooks,
 automatic discovery, RPC streams, skill inventory inference, and broad Codex
 conformance remain outside this manual contract.

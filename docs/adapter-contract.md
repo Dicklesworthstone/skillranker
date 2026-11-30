@@ -16,8 +16,10 @@ their earliest gated phase. Planned names are not implemented support.
 | Claude `UserPromptSubmit` | `claude_code` | yes | Unverified; official schema is not a smoke test |
 | Optional cass archive | `cass` | no | Unverified; remote sources are rejected |
 
-Native Codex/omp/Grok adapters remain unavailable. A related harness version
-cannot inherit a tested support cell.
+Native Codex/omp/Grok hook qualification remains unavailable. Explicit manual
+input supports self-contained Codex legacy/paginated rollouts and Pi Rust JSONL
+v3 through separate file-format contracts; those readers do not qualify an
+installed harness. A related harness version cannot inherit a tested support cell.
 
 ## Advice gate
 

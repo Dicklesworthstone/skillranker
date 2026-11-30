@@ -4,6 +4,14 @@
 
 ### Added
 
+- Self-contained Codex paginated rollouts now support canonical user requests,
+  native turn/item ownership, assistant and tool context, defensive status
+  updates, late completions, and readable compaction. Exact repeated snapshots
+  preserve ranking and observation identity. Canonical tool success is recorded
+  separately from unknown model-consumed revision and temporal adoption. Legacy
+  lifecycle boundaries and late receipt handling also protect attribution.
+  The manual source contract is `rollout-jsonl-2`; configured roster authority,
+  complete source history, and explicit unsupported-history refusals remain.
 - Claude native records now preserve every tool invocation/result block and
   associated prose with stable projected identities. Snapshot and hook readers
   share the projection, admit whole physical records within event bounds, and
@@ -22,8 +30,8 @@
   user events, replays supported rollback and compaction, preserves tool
   namespaces, and requires exact durable MCP receipts for successful load proof.
   Configured-root roster authorization, complete-history admission, separate
-  native identities, and idempotent observation upgrades are enforced. Paginated,
-  externally based, inherited, and unsupported lifecycle histories are refused;
+  native identities, and idempotent observation upgrades are enforced.
+  Externally based, inherited, and unsupported lifecycle histories are refused;
   this manual contract does not claim discovery, hooks, or native qualification.
 - Native Claude transcript selection retains proven parallel tool results and
   resolves the main continuation before deriving the current request. Task

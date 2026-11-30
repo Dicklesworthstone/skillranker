@@ -1,16 +1,23 @@
 #![cfg(unix)]
-//! Synthetic legacy rollout fixtures follow the pinned Codex source contract.
+//! Synthetic legacy and paginated rollout fixtures follow the pinned Codex source contract.
 //! These exercise the production decoder/filesystem reader, not a reimplementation.
 
 mod support;
 
 use serde_json::{Value, json};
+use skillranker::context::branch::{BranchResolutionTarget, resolve_active_branch};
 use skillranker::context::codex::{
     CodexError, CodexSnapshot, parse_codex_transcript, snapshot_codex,
 };
+use skillranker::context::tool::{
+    NativeInvocationWindow, associate_tool_events, filter_events_for_provider,
+    native_invocation_windows,
+};
 use skillranker::context::{CursorKind, EventKind, Role, ToolEvent, ToolStatus};
+use skillranker::identity::EventId;
 use skillranker::limits::{DurationMillis, ONE_TRANSCRIPT_RECORD_BYTES};
 use skillranker::runtime::{EntryClock, ProcessInvocation};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -316,7 +323,7 @@ fn compaction_preserves_current_user_intent_but_clears_old_load_evidence() {
 #[test]
 fn external_paginated_and_inherited_history_is_refused_without_following_paths() {
     for (key, value) in [
-        ("history_mode", json!("paginated")),
+        ("history_mode", json!("future-mode")),
         (
             "history_base",
             json!({"thread_id": "outside", "end_byte_offset": 400, "end_ordinal_exclusive": 8}),
@@ -784,4 +791,1035 @@ fn filesystem_snapshot_is_exact_workspace_bound_and_refuses_symlinks() {
         Err(CodexError::UnsafePath)
     );
     assert!(inv.shutdown());
+}
+
+fn source_time(seconds: i64) -> time::OffsetDateTime {
+    time::OffsetDateTime::parse(STAMP, &time::format_description::well_known::Rfc3339).unwrap()
+        + time::Duration::seconds(seconds)
+}
+
+fn at(mut record: Value, seconds: i64) -> Value {
+    let time = source_time(seconds);
+    record["timestamp"] = json!(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        time.year(),
+        time.month() as u8,
+        time.day(),
+        time.hour(),
+        time.minute(),
+        time.second(),
+    ));
+    record
+}
+
+fn attribution_windows(snapshot: &CodexSnapshot) -> BTreeMap<EventId, NativeInvocationWindow> {
+    let resolution = resolve_active_branch(
+        &snapshot.context.events,
+        &BranchResolutionTarget {
+            target_event_id: snapshot.cursor.last_event_id.clone(),
+            target_branch_id: snapshot.context.branch_id.clone(),
+            target_agent_id: None,
+        },
+    );
+    native_invocation_windows(
+        &snapshot.context.events,
+        resolution
+            .active_branch()
+            .expect("the parsed branch resolves"),
+        (source_time(3600).unix_timestamp() * 1000) as u64,
+    )
+}
+
+fn invocation_id(snapshot: &CodexSnapshot, call_id: &str) -> EventId {
+    snapshot
+        .context
+        .events
+        .iter()
+        .find(|event| {
+            event.kind == EventKind::ToolInvocation
+                && event
+                    .tool
+                    .as_ref()
+                    .and_then(|tool| tool.call_id.as_ref())
+                    .is_some_and(|id| id.as_str() == call_id)
+        })
+        .and_then(|event| event.event_id.clone())
+        .unwrap()
+}
+
+fn native_lifecycle(kind: &str, owner: &str) -> Value {
+    let mut event = record(
+        "event_msg",
+        json!({"type":kind,"turn_id":owner,"root_turn_id":owner}),
+    );
+    if kind == "turn_aborted" {
+        event["payload"]["reason"] = json!("interrupted");
+    }
+    event
+}
+
+fn timed_mcp_call(records: &mut Vec<Value>, id: &str, start: i64) {
+    records.push(at(call(id, "mcp__skills__load", json!({})), start));
+    records.push(at(
+        mcp_completion(id, "skills", "load", json!({}), false),
+        start + 1,
+    ));
+    records.push(at(
+        result(id, "The exact model-facing skill body."),
+        start + 2,
+    ));
+}
+
+#[test]
+fn legacy_native_task_boundaries_clip_attribution_without_replacing_the_user() {
+    for start_alias in ["task_started", "turn_started"] {
+        let mut records = base();
+        let original = parse(&records);
+        records.push(at(native_lifecycle(start_alias, "native-turn-2"), 20));
+        let started = parse(&records);
+        assert_eq!(
+            original.context.current_request,
+            started.context.current_request
+        );
+        assert_ne!(original.cursor.last_event_id, started.cursor.last_event_id);
+        let boundary = started.context.events.last().unwrap();
+        assert_eq!(boundary.kind, EventKind::TaskBoundary);
+        assert_eq!(boundary.event_id, started.cursor.last_event_id);
+        assert_eq!(boundary.turn_id.as_ref().unwrap().as_str(), "native-turn-2");
+        assert_eq!(
+            boundary.timestamp_unix_ms,
+            Some(source_time(20).unix_timestamp() * 1000)
+        );
+
+        timed_mcp_call(&mut records, "running", 30);
+        let running = parse(&records);
+        let window = attribution_windows(&running)[&invocation_id(&running, "running")];
+        assert_eq!(
+            window.after_unix_ms,
+            (source_time(20).unix_timestamp() * 1000) as u64
+        );
+        assert_eq!(
+            window.confirmed_at_unix_ms,
+            Some((source_time(32).unix_timestamp() * 1000) as u64)
+        );
+
+        records.push(at(native_lifecycle("task_complete", "native-turn-2"), 40));
+        let ended = parse(&records);
+        assert_eq!(
+            ended.context.events.last().unwrap().kind,
+            EventKind::SessionEnd
+        );
+        assert_eq!(
+            ended.context.current_request,
+            original.context.current_request
+        );
+        assert_ne!(running.cursor.last_event_id, ended.cursor.last_event_id);
+        timed_mcp_call(&mut records, "closed", 50);
+        let closed = parse(&records);
+        assert_eq!(last_tool(&closed).status, ToolStatus::Succeeded);
+        assert!(!attribution_windows(&closed).contains_key(&invocation_id(&closed, "closed")));
+
+        // An actual submitted user request, not a model-facing mirror, reopens
+        // attribution even when no new native start was persisted yet.
+        records.push(at(user("Use the current skill to inspect the patch."), 60));
+        timed_mcp_call(&mut records, "reopened", 70);
+        let reopened = parse(&records);
+        let window = attribution_windows(&reopened)[&invocation_id(&reopened, "reopened")];
+        assert_eq!(
+            window.after_unix_ms,
+            (source_time(60).unix_timestamp() * 1000) as u64
+        );
+    }
+}
+
+#[test]
+fn legacy_late_terminals_keep_native_ownership_and_unknown_owners_are_refused() {
+    for terminal in ["task_complete", "turn_complete", "turn_aborted"] {
+        let mut records = base();
+        records.push(at(native_lifecycle("turn_started", "native-turn-2"), 20));
+        let started = parse(&records);
+        records.push(at(native_lifecycle(terminal, "native-turn-1"), 25));
+        let late = parse(&records);
+        let marker = late.context.events.last().unwrap();
+        assert_eq!(marker.kind, EventKind::Message);
+        assert_eq!(marker.role, Role::System);
+        assert_eq!(marker.turn_id.as_ref().unwrap().as_str(), "native-turn-1");
+        assert!(marker.text.as_str().is_empty());
+        assert_ne!(started.cursor.last_event_id, late.cursor.last_event_id);
+        assert_eq!(
+            started.context.current_request,
+            late.context.current_request
+        );
+        timed_mcp_call(&mut records, "newer-task", 30);
+        let still_running = parse(&records);
+        assert!(
+            attribution_windows(&still_running)
+                .contains_key(&invocation_id(&still_running, "newer-task"))
+        );
+        records.push(at(native_lifecycle(terminal, "native-turn-2"), 40));
+        assert_eq!(
+            parse(&records).context.events.last().unwrap().kind,
+            EventKind::SessionEnd
+        );
+    }
+    for terminal in [
+        native_lifecycle("task_complete", "never-started"),
+        record(
+            "event_msg",
+            json!({"type":"turn_aborted","turn_id":null,"reason":"interrupted"}),
+        ),
+    ] {
+        let mut records = base();
+        records.push(terminal);
+        assert_eq!(
+            parse_codex_transcript(&bytes(&records), Path::new(WORKSPACE), CursorKind::Ranking),
+            Err(CodexError::IncompleteHistory)
+        );
+    }
+    for kind in ["task_started", "task_complete", "turn_aborted"] {
+        let mut records = base();
+        let mut foreign_root = native_lifecycle(kind, "native-turn-1");
+        foreign_root["payload"]["root_turn_id"] = json!("foreign-root");
+        records.push(foreign_root);
+        assert_eq!(
+            parse_codex_transcript(&bytes(&records), Path::new(WORKSPACE), CursorKind::Ranking),
+            Err(CodexError::InvalidIdentity)
+        );
+    }
+
+    let mut rolled_back = base();
+    rolled_back.push(native_lifecycle("task_started", "native-turn-2"));
+    rolled_back.push(user("The discarded task."));
+    rolled_back.push(record(
+        "event_msg",
+        json!({"type":"thread_rolled_back","num_turns":1}),
+    ));
+    rolled_back.push(native_lifecycle("task_complete", "native-turn-2"));
+    let snapshot = parse(&rolled_back);
+    assert_eq!(
+        snapshot.context.current_request.text.as_str(),
+        "Diagnose the failing Rust tests."
+    );
+    assert_eq!(
+        snapshot.context.events.last().unwrap().kind,
+        EventKind::Message
+    );
+}
+
+#[test]
+fn legacy_receipt_order_and_clocks_control_timing_without_erasing_exact_load_evidence() {
+    let raw_body = "The exact model-facing skill body.";
+    for (label, receipt_second, receipt_before_result, boundary, eligible) in [
+        ("native-order", 11, true, None, true),
+        ("late-receipt", 11, false, None, false),
+        ("clock-before-invocation", 9, true, None, false),
+        ("clock-after-output", 13, true, None, false),
+        (
+            "late-after-user",
+            14,
+            false,
+            Some(user("The next user task.")),
+            false,
+        ),
+        (
+            "late-after-end",
+            14,
+            false,
+            Some(native_lifecycle("task_complete", "native-turn-1")),
+            false,
+        ),
+        ("late-after-thirty-minutes", 2000, false, None, false),
+    ] {
+        let mut records = base();
+        records.push(at(call("proof", "mcp__skills__load", json!({})), 10));
+        let receipt = at(
+            mcp_completion("proof", "skills", "load", json!({}), false),
+            receipt_second,
+        );
+        if receipt_before_result {
+            records.push(receipt.clone());
+        }
+        records.push(at(result("proof", raw_body), 12));
+        if let Some(boundary) = boundary {
+            records.push(at(boundary, 13));
+        }
+        if !receipt_before_result {
+            records.push(receipt);
+        }
+        let snapshot = parse(&records);
+        let output = snapshot
+            .context
+            .events
+            .iter()
+            .find(|event| event.kind == EventKind::ToolResult)
+            .unwrap();
+        let tool = output.tool.as_ref().unwrap();
+        assert_eq!(tool.status, ToolStatus::Succeeded, "{label}");
+        assert_eq!(tool.result.as_ref().unwrap().as_str(), raw_body, "{label}");
+        assert_eq!(output.timestamp_unix_ms.is_some(), eligible, "{label}");
+        assert_eq!(
+            attribution_windows(&snapshot).contains_key(&invocation_id(&snapshot, "proof")),
+            eligible,
+            "{label}"
+        );
+    }
+    let mut malformed = base();
+    malformed.push(call("proof", "mcp__skills__load", json!({})));
+    let mut receipt = mcp_completion("proof", "skills", "load", json!({}), false);
+    receipt["payload"]["result"]["Ok"] = json!({});
+    malformed.push(receipt);
+    malformed.push(result("proof", raw_body));
+    assert_eq!(
+        parse_codex_transcript(
+            &bytes(&malformed),
+            Path::new(WORKSPACE),
+            CursorKind::Ranking
+        ),
+        Err(CodexError::InvalidField)
+    );
+}
+
+fn paginated_start(turn: &str) -> Value {
+    record(
+        "event_msg",
+        json!({
+            "type":"task_started", "turn_id":turn, "root_turn_id":turn
+        }),
+    )
+}
+
+fn paginated_item(turn: &str, item: Value) -> Value {
+    record(
+        "event_msg",
+        json!({
+            "type":"item_completed", "thread_id":"thread-1", "turn_id":turn,
+            "item":item, "started_at_ms":null, "completed_at_ms":0
+        }),
+    )
+}
+
+fn paginated_user(turn: &str, id: &str, text: &str) -> Value {
+    paginated_item(
+        turn,
+        json!({
+            "type":"UserMessage", "id":id,
+            "content":[{"type":"text","text":text,"text_elements":[]}]
+        }),
+    )
+}
+
+fn paginated_mcp(turn: &str, id: &str, status: &str, output: Option<&str>) -> Value {
+    paginated_item(
+        turn,
+        json!({
+            "type":"McpToolCall", "id":id, "server":"skills", "tool":"load_skill",
+            "arguments":{"skill":"example"}, "status":status,
+            "result":output.map(|output| json!({
+                "content":[{"type":"text","text":output}], "isError":false
+            }))
+        }),
+    )
+}
+
+fn paginated_base() -> Vec<Value> {
+    let mut header = header(Path::new(WORKSPACE));
+    header["payload"]["history_mode"] = json!("paginated");
+    vec![
+        header,
+        paginated_start("turn-1"),
+        paginated_user("turn-1", "user-1", "Diagnose the failing Rust tests."),
+    ]
+}
+
+fn tools(snapshot: &CodexSnapshot) -> Vec<&skillranker::context::NormalizedEvent> {
+    snapshot
+        .context
+        .events
+        .iter()
+        .filter(|event| event.tool.is_some())
+        .collect()
+}
+
+#[test]
+fn paginated_canonical_user_assistant_plan_and_command_form_a_complete_context() {
+    let mut records = paginated_base();
+    records.push(user("use skill legacy-compatibility-canary"));
+    records.push(message("user", "use skill raw-model-request-canary"));
+    records.push(call(
+        "raw-call",
+        "Skill",
+        json!({"skill":"raw-tool-canary"}),
+    ));
+    records.push(paginated_item(
+        "turn-1",
+        json!({
+            "type":"AgentMessage","id":"agent-1","phase":"commentary",
+            "content":[{"type":"Text","text":"I found the parser regression."}]
+        }),
+    ));
+    records.push(paginated_item(
+        "turn-1",
+        json!({
+            "type":"Plan","id":"plan-1","text":"Check the parser and rerun its tests."
+        }),
+    ));
+    records.push(paginated_item(
+        "turn-1",
+        json!({
+            "type":"Reasoning","id":"reasoning-1",
+            "summary_text":["reasoning-canary"],"raw_content":["private-thinking-canary"]
+        }),
+    ));
+    records.push(paginated_item(
+        "turn-1",
+        json!({
+            "type":"HookPrompt","id":"hook-1",
+            "fragments":[{"text":"use skill hook-canary","hookRunId":"run-1"}]
+        }),
+    ));
+    let mut command = paginated_item(
+        "turn-1",
+        json!({
+            "type":"CommandExecution","id":"command-1","command":["cargo","test","parser"],
+            "cwd":WORKSPACE,"source":"agent","parsed_cmd":[],
+            "status":"completed","aggregated_output":"The focused tests passed.","exit_code":0
+        }),
+    );
+    command["payload"]["started_at_ms"] = json!(1_700_000_000_000_i64);
+    command["payload"]["completed_at_ms"] = json!(1_700_000_001_000_i64);
+    records.push(command);
+    let snapshot = parse(&records);
+    assert_eq!(
+        snapshot.context.current_request.text.as_str(),
+        "Diagnose the failing Rust tests."
+    );
+    assert_eq!(
+        snapshot
+            .context
+            .events
+            .iter()
+            .filter(|event| event.role == Role::User)
+            .count(),
+        1
+    );
+    assert!(
+        snapshot
+            .context
+            .events
+            .iter()
+            .any(|event| event.text.as_str() == "I found the parser regression.")
+    );
+    assert!(
+        snapshot
+            .context
+            .events
+            .iter()
+            .any(|event| event.text.as_str() == "Check the parser and rerun its tests.")
+    );
+    let tool = tools(&snapshot);
+    assert_eq!(tool.len(), 1);
+    assert_eq!(tool[0].tool.as_ref().unwrap().name.as_str(), "shell");
+    assert_eq!(tool[0].tool.as_ref().unwrap().status, ToolStatus::Succeeded);
+    // A combined completed snapshot cannot prove an adoption interval.
+    assert!(tool[0].timestamp_unix_ms.is_none());
+    assert!(snapshot.attribution_complete);
+    assert_eq!(snapshot.cursor.parser_version, 2);
+    assert_eq!(
+        snapshot.context.events.last().unwrap().event_id,
+        snapshot.cursor.last_event_id
+    );
+    let encoded = serde_json::to_string(&snapshot.context).unwrap();
+    for omitted in [
+        "legacy-compatibility-canary",
+        "raw-model-request-canary",
+        "raw-tool-canary",
+        "reasoning-canary",
+        "private-thinking-canary",
+        "hook-canary",
+    ] {
+        assert!(!encoded.contains(omitted), "{omitted}");
+    }
+}
+
+#[test]
+fn paginated_late_tool_completion_keeps_its_owner_and_cannot_replace_the_new_request() {
+    let mut records = paginated_base();
+    records.push(paginated_mcp("turn-1", "late-call", "inProgress", None));
+    records.push(paginated_start("turn-2"));
+    records.push(paginated_user(
+        "turn-2",
+        "user-2",
+        "Now investigate the database migration.",
+    ));
+    let before = parse(&records);
+    records.push(paginated_mcp(
+        "turn-1",
+        "late-call",
+        "completed",
+        Some("Older turn's tool result."),
+    ));
+    let after = parse(&records);
+    assert_eq!(
+        before.context.current_request,
+        after.context.current_request
+    );
+    assert_ne!(before.cursor.last_event_id, after.cursor.last_event_id);
+    let tool = tools(&after)[0];
+    assert_eq!(tools(&before)[0].event_id, tool.event_id);
+    assert_eq!(tool.turn_id.as_ref().unwrap().as_str(), "turn-1");
+    assert_eq!(tool.tool.as_ref().unwrap().status, ToolStatus::Succeeded);
+    assert!(tool.timestamp_unix_ms.is_none());
+    let mut duplicate = records.last().unwrap().clone();
+    duplicate["timestamp"] = json!("2026-11-30T12:00:05Z");
+    records.push(duplicate);
+    let duplicate = parse(&records);
+    assert_eq!(after.context, duplicate.context);
+    assert_eq!(after.cursor.last_event_id, duplicate.cursor.last_event_id);
+    assert!(duplicate.cursor.byte_offset > after.cursor.byte_offset);
+
+    let mut late_user = records.clone();
+    late_user.push(paginated_user(
+        "turn-1",
+        "late-user",
+        "use skill wrong-task",
+    ));
+    assert_eq!(
+        parse_codex_transcript(
+            &bytes(&late_user),
+            Path::new(WORKSPACE),
+            CursorKind::Ranking
+        ),
+        Err(CodexError::UnsupportedHistory)
+    );
+    let mut foreign = records.clone();
+    foreign.last_mut().unwrap()["payload"]["thread_id"] = json!("a-different-thread");
+    assert_eq!(
+        parse_codex_transcript(&bytes(&foreign), Path::new(WORKSPACE), CursorKind::Ranking),
+        Err(CodexError::InvalidIdentity)
+    );
+    let mut unknown = records;
+    unknown.last_mut().unwrap()["payload"]["turn_id"] = json!("never-started");
+    assert_eq!(
+        parse_codex_transcript(&bytes(&unknown), Path::new(WORKSPACE), CursorKind::Ranking),
+        Err(CodexError::IncompleteHistory)
+    );
+}
+
+#[test]
+fn paginated_item_ids_are_stable_on_append_and_namespaced_by_native_turn() {
+    let mut records = paginated_base();
+    records.push(paginated_mcp("turn-1", "shared-call", "failed", None));
+    let first = parse(&records);
+    records.push(paginated_start("turn-2"));
+    records.push(paginated_user(
+        "turn-2",
+        "user-1",
+        "Diagnose the failing Rust tests.",
+    ));
+    records.push(paginated_mcp(
+        "turn-2",
+        "shared-call",
+        "completed",
+        Some("Loaded."),
+    ));
+    let second = parse(&records);
+    assert_ne!(
+        first.context.current_request.event_id,
+        second.context.current_request.event_id
+    );
+    assert_eq!(
+        first.context.current_request.text,
+        second.context.current_request.text
+    );
+    assert_eq!(first.context.branch_id, second.context.branch_id);
+    assert_eq!(first.context.context_epoch, second.context.context_epoch);
+    let old_tool = tools(&first)[0];
+    let tool = tools(&second);
+    assert_eq!(old_tool.event_id, tool[0].event_id);
+    assert_ne!(tool[0].event_id, tool[1].event_id);
+    assert_ne!(
+        tool[0].tool.as_ref().unwrap().call_id,
+        tool[1].tool.as_ref().unwrap().call_id
+    );
+    assert_eq!(tool[0].tool.as_ref().unwrap().status, ToolStatus::Failed);
+    assert_eq!(tool[1].tool.as_ref().unwrap().status, ToolStatus::Succeeded);
+}
+
+#[test]
+fn paginated_defensive_snapshots_upgrade_one_item_and_reject_changed_invocation_identity() {
+    let mut records = paginated_base();
+    let mut running = paginated_mcp("turn-1", "call-1", "inProgress", None);
+    running["payload"]["started_at_ms"] = json!(1_700_000_000_000_i64);
+    records.push(running.clone());
+    let attempted = parse(&records);
+    let mut completed = paginated_mcp(
+        "turn-1",
+        "call-1",
+        "completed",
+        Some("The full skill body."),
+    );
+    completed["payload"]["started_at_ms"] = json!(1_700_000_000_000_i64);
+    records.push(completed.clone());
+    let loaded = parse(&records);
+    assert_eq!(tools(&attempted)[0].event_id, tools(&loaded)[0].event_id);
+    assert_ne!(attempted.cursor.last_event_id, loaded.cursor.last_event_id);
+    assert_eq!(last_tool(&attempted).status, ToolStatus::Attempted);
+    assert_eq!(last_tool(&loaded).status, ToolStatus::Succeeded);
+    assert_eq!(tools(&loaded).len(), 1);
+    records.push(completed.clone());
+    let duplicate = parse(&records);
+    assert_eq!(duplicate.context, loaded.context);
+    assert_eq!(duplicate.cursor.last_event_id, loaded.cursor.last_event_id);
+    assert!(duplicate.cursor.byte_offset > loaded.cursor.byte_offset);
+
+    let mut duplicate_user = records.clone();
+    let mut repeated_user = duplicate_user[2].clone();
+    repeated_user["timestamp"] = json!("2026-11-30T12:00:05Z");
+    duplicate_user.push(repeated_user);
+    let duplicate_user = parse(&duplicate_user);
+    assert_eq!(duplicate_user.context, loaded.context);
+    assert_eq!(
+        duplicate_user.cursor.last_event_id,
+        loaded.cursor.last_event_id
+    );
+
+    for (key, value) in [
+        ("arguments", json!({"skill":"different"})),
+        ("tool", json!("different_tool")),
+        ("type", json!("DynamicToolCall")),
+    ] {
+        let mut changed = paginated_base();
+        changed.push(running.clone());
+        let mut next = completed.clone();
+        next["payload"]["item"][key] = value;
+        changed.push(next);
+        assert_eq!(
+            parse_codex_transcript(&bytes(&changed), Path::new(WORKSPACE), CursorKind::Ranking),
+            Err(CodexError::InvalidIdentity),
+            "{key}"
+        );
+    }
+    let mut contradictory = records.clone();
+    let mut failed = completed;
+    failed["payload"]["item"]["status"] = json!("failed");
+    contradictory.push(failed);
+    assert_eq!(
+        parse_codex_transcript(
+            &bytes(&contradictory),
+            Path::new(WORKSPACE),
+            CursorKind::Ranking
+        ),
+        Err(CodexError::InvalidIdentity)
+    );
+
+    let mut changed_start = paginated_base();
+    changed_start.push(running.clone());
+    running["payload"]["started_at_ms"] = Value::Null;
+    changed_start.push(running.clone());
+    running["payload"]["started_at_ms"] = json!(1_700_000_000_001_i64);
+    changed_start.push(running);
+    assert_eq!(
+        parse_codex_transcript(
+            &bytes(&changed_start),
+            Path::new(WORKSPACE),
+            CursorKind::Ranking
+        ),
+        Err(CodexError::InvalidIdentity)
+    );
+}
+
+#[test]
+fn paginated_dynamic_and_mcp_statuses_need_explicit_success_and_keep_qualified_names() {
+    let mut records = paginated_base();
+    for (id, status, success, expected) in [
+        ("success", "completed", Some(true), ToolStatus::Succeeded),
+        ("failure", "completed", Some(false), ToolStatus::Failed),
+        ("unknown", "completed", None, ToolStatus::Unknown),
+    ] {
+        records.push(paginated_item(
+            "turn-1",
+            json!({
+                "type":"DynamicToolCall","id":id,"namespace":"registered","tool":"Skill",
+                "arguments":{"skill":"example"},"status":status,"success":success,
+                "content_items":[{"type":"inputText","text":"Tool result."}]
+            }),
+        ));
+        let snapshot = parse(&records);
+        assert_eq!(last_tool(&snapshot).status, expected);
+        assert_eq!(last_tool(&snapshot).name.as_str(), "registered.Skill");
+    }
+    let mut failed = paginated_mcp("turn-1", "mcp-error", "completed", Some("Failed to read."));
+    failed["payload"]["item"]["result"]["isError"] = json!(true);
+    records.push(failed);
+    assert_eq!(last_tool(&parse(&records)).status, ToolStatus::Failed);
+    records.push(paginated_mcp("turn-1", "missing-result", "completed", None));
+    assert_eq!(last_tool(&parse(&records)).status, ToolStatus::Unknown);
+    let mut multimedia = paginated_mcp("turn-1", "media-result", "completed", Some("Some text."));
+    multimedia["payload"]["item"]["result"]["content"] = json!([
+        {"type":"text","text":"Image attached."},
+        {"type":"image","data":"private-image-canary","mimeType":"image/png"}
+    ]);
+    records.push(multimedia);
+    let snapshot = parse(&records);
+    assert_eq!(last_tool(&snapshot).status, ToolStatus::Succeeded);
+    assert!(last_tool(&snapshot).result.is_none());
+    assert!(
+        !serde_json::to_string(&snapshot.context)
+            .unwrap()
+            .contains("private-image-canary")
+    );
+    let mut malformed_result = paginated_base();
+    let mut malformed = paginated_mcp("turn-1", "malformed", "completed", None);
+    malformed["payload"]["item"]["result"] = json!({});
+    malformed_result.push(malformed);
+    assert_eq!(
+        parse_codex_transcript(
+            &bytes(&malformed_result),
+            Path::new(WORKSPACE),
+            CursorKind::Ranking
+        ),
+        Err(CodexError::InvalidField)
+    );
+}
+
+#[test]
+fn paginated_ui_tool_bodies_are_context_not_exact_rendered_revision_proof() {
+    let mut records = paginated_base();
+    records.push(paginated_mcp(
+        "turn-1",
+        "mcp-call",
+        "completed",
+        Some("ui-mcp-body-canary"),
+    ));
+    records.push(paginated_item(
+        "turn-1",
+        json!({
+            "type":"DynamicToolCall","id":"dynamic-call","tool":"Skill",
+            "arguments":{"skill":"argument-canary"},"status":"completed","success":true,
+            "content_items":[{"type":"inputText","text":"ui-dynamic-body-canary"}]
+        }),
+    ));
+    records.push(paginated_item(
+        "turn-1",
+        json!({
+            "type":"CommandExecution","id":"command-call","command":["cat","SKILL.md"],
+            "cwd":WORKSPACE,"source":"agent","parsed_cmd":[],
+            "status":"completed","aggregated_output":"ui-command-body-canary","exit_code":0
+        }),
+    ));
+    let snapshot = parse(&records);
+    let calls = associate_tool_events(&snapshot.context.events, 256);
+    assert_eq!(calls.len(), 3);
+    for call in calls {
+        assert_eq!(call.status, ToolStatus::Succeeded);
+        assert!(call.raw_result.is_none());
+        assert!(call.result_event_id.is_none());
+    }
+    for event in tools(&snapshot) {
+        assert!(event.text.as_str().is_empty());
+        assert!(event.tool.as_ref().unwrap().result.is_none());
+        assert!(event.timestamp_unix_ms.is_none());
+    }
+    let display: Vec<_> = snapshot
+        .context
+        .events
+        .iter()
+        .filter(|event| event.role == Role::Tool && event.kind == EventKind::Message)
+        .collect();
+    assert_eq!(display.len(), 3);
+    for event in &display {
+        assert!(event.tool.is_none());
+        assert!(event.event_id.is_some());
+        assert!(event.timestamp_unix_ms.is_none());
+        assert_eq!(event.turn_id.as_ref().unwrap().as_str(), "turn-1");
+    }
+    let included = filter_events_for_provider(&snapshot.context.events, false, 256);
+    let omitted = filter_events_for_provider(&snapshot.context.events, true, 256);
+    let included = serde_json::to_string(&included).unwrap();
+    let omitted = serde_json::to_string(&omitted).unwrap();
+    for body in [
+        "ui-mcp-body-canary",
+        "ui-dynamic-body-canary",
+        "ui-command-body-canary",
+    ] {
+        assert!(included.contains(body));
+        assert!(!omitted.contains(body));
+    }
+    assert!(!omitted.contains("argument-canary"));
+
+    records.push(paginated_item(
+        "turn-1",
+        json!({
+            "type":"AgentMessage","id":"later-agent",
+            "content":[{"type":"Text","text":"The next step is ready."}]
+        }),
+    ));
+    let appended = parse(&records);
+    let later_display: Vec<_> = appended
+        .context
+        .events
+        .iter()
+        .filter(|event| event.role == Role::Tool && event.kind == EventKind::Message)
+        .collect();
+    assert_eq!(display, later_display);
+}
+
+#[test]
+fn paginated_user_media_is_essential_and_structured_selected_targets_are_not_redirected() {
+    let mut records = paginated_base();
+    records[2]["payload"]["item"]["content"] = json!([
+        {"type":"text","text":"Explain this image."},
+        {"type":"image","image_url":"data:image/png;base64,user-image-canary"}
+    ]);
+    let snapshot = parse(&records);
+    assert!(snapshot.context.current_request.attachments_omitted);
+    assert!(
+        snapshot
+            .context
+            .current_request
+            .essential_attachment_missing
+    );
+    assert!(
+        !serde_json::to_string(&snapshot.context)
+            .unwrap()
+            .contains("user-image-canary")
+    );
+    for selected in [
+        json!({"type":"skill","name":"example","path":"/untrusted/elsewhere/SKILL.md"}),
+        json!({"type":"mention","name":"connector","path":"app://untrusted-target"}),
+    ] {
+        let mut records = paginated_base();
+        records[2]["payload"]["item"]["content"] = json!([selected]);
+        assert_eq!(
+            parse_codex_transcript(&bytes(&records), Path::new(WORKSPACE), CursorKind::Ranking),
+            Err(CodexError::UnsupportedRecord)
+        );
+    }
+}
+
+#[test]
+fn paginated_readable_compaction_retires_old_content_and_late_load_proof() {
+    let mut records = paginated_base();
+    records.push(paginated_mcp(
+        "turn-1",
+        "old",
+        "completed",
+        Some("old-content-canary"),
+    ));
+    let before = parse(&records);
+    records.push(record(
+        "compacted",
+        json!({
+            "message":"The parser regression is still the task.","replacement_history":[]
+        }),
+    ));
+    records.push(paginated_item(
+        "turn-1",
+        json!({"type":"ContextCompaction","id":"compact-1"}),
+    ));
+    records.push(paginated_mcp(
+        "turn-1",
+        "late",
+        "completed",
+        Some("A late unscoped completion."),
+    ));
+    let late = parse(&records);
+    assert_eq!(before.context.current_request, late.context.current_request);
+    assert_ne!(before.context.context_epoch, late.context.context_epoch);
+    assert_eq!(last_tool(&late).status, ToolStatus::Unknown);
+    assert!(
+        !serde_json::to_string(&late.context)
+            .unwrap()
+            .contains("old-content-canary")
+    );
+    assert!(
+        late.context
+            .events
+            .iter()
+            .any(|event| event.kind == EventKind::Compaction
+                && event.text.as_str() == "The parser regression is still the task.")
+    );
+
+    let checkpoint_ms =
+        time::OffsetDateTime::parse(STAMP, &time::format_description::well_known::Rfc3339)
+            .unwrap()
+            .unix_timestamp()
+            * 1000;
+    let mut unscoped = paginated_mcp("turn-1", "new", "completed", Some("New window body."));
+    unscoped["timestamp"] = json!("2026-11-30T12:00:02Z");
+    unscoped["payload"]["started_at_ms"] = json!(checkpoint_ms + 1000);
+    unscoped["payload"]["completed_at_ms"] = json!(checkpoint_ms + 1500);
+    records.push(unscoped);
+    // A timestamp alone cannot establish which source context epoch was used.
+    assert_eq!(last_tool(&parse(&records)).status, ToolStatus::Unknown);
+    records.push(paginated_start("turn-2"));
+    records.push(paginated_user(
+        "turn-2",
+        "user-2",
+        "Check the fix with the current skill.",
+    ));
+    records.push(paginated_mcp(
+        "turn-2",
+        "fresh-turn",
+        "completed",
+        Some("An explicitly new turn's loaded body."),
+    ));
+    let after = parse(&records);
+    assert_eq!(last_tool(&after).status, ToolStatus::Succeeded);
+    assert!(tools(&after).last().unwrap().timestamp_unix_ms.is_none());
+
+    records.push(record(
+        "compacted",
+        json!({"message":"A second readable checkpoint."}),
+    ));
+    let twice = parse(&records);
+    assert_eq!(
+        twice
+            .context
+            .events
+            .iter()
+            .filter(|event| event.kind == EventKind::Compaction)
+            .count(),
+        2
+    );
+    assert_ne!(after.context.context_epoch, twice.context.context_epoch);
+    assert!(tools(&twice).is_empty());
+}
+
+#[test]
+fn paginated_unresolved_mutations_and_unknown_current_turn_fail_closed() {
+    for mutation in [
+        record(
+            "event_msg",
+            json!({"type":"thread_rolled_back","num_turns":1}),
+        ),
+        record(
+            "retained_context",
+            json!({
+                "type":"verified_answer","turn_id":"turn-1","call_id":"call","questions":[]
+            }),
+        ),
+    ] {
+        let mut records = paginated_base();
+        records.push(mutation);
+        assert_eq!(
+            parse_codex_transcript(&bytes(&records), Path::new(WORKSPACE), CursorKind::Ranking),
+            Err(CodexError::UnsupportedHistory)
+        );
+    }
+    let mut opaque = paginated_base();
+    opaque.push(record(
+        "response_item",
+        json!({"type":"compaction","encrypted_content":"opaque-canary"}),
+    ));
+    assert_eq!(
+        parse_codex_transcript(&bytes(&opaque), Path::new(WORKSPACE), CursorKind::Ranking),
+        Err(CodexError::IncompleteHistory)
+    );
+    opaque.push(record(
+        "compacted",
+        json!({"message":"A readable companion checkpoint."}),
+    ));
+    assert!(parse(&opaque).attribution_complete);
+
+    let mut missing_checkpoint = paginated_base();
+    missing_checkpoint.push(paginated_item(
+        "turn-1",
+        json!({"type":"ContextCompaction","id":"opaque"}),
+    ));
+    assert_eq!(
+        parse_codex_transcript(
+            &bytes(&missing_checkpoint),
+            Path::new(WORKSPACE),
+            CursorKind::Ranking
+        ),
+        Err(CodexError::IncompleteHistory)
+    );
+    let mut empty_turn = paginated_base();
+    empty_turn.push(paginated_start("turn-2"));
+    assert_eq!(
+        parse_codex_transcript(
+            &bytes(&empty_turn),
+            Path::new(WORKSPACE),
+            CursorKind::Ranking
+        ),
+        Err(CodexError::MissingCurrentRequest)
+    );
+    let mut legacy_only = paginated_base();
+    legacy_only[2] = user("Legacy compatibility is not canonical authority.");
+    assert_eq!(
+        parse_codex_transcript(
+            &bytes(&legacy_only),
+            Path::new(WORKSPACE),
+            CursorKind::Ranking
+        ),
+        Err(CodexError::MissingCurrentRequest)
+    );
+}
+
+#[test]
+fn paginated_partial_and_windowed_input_never_claim_complete_attribution() {
+    let records = paginated_base();
+    let before = parse(&records);
+    let mut partial = bytes(&records);
+    partial.extend_from_slice(
+        paginated_user("turn-1", "next-user", "A newer request.")
+            .to_string()
+            .as_bytes(),
+    );
+    let incomplete =
+        parse_codex_transcript(&partial, Path::new(WORKSPACE), CursorKind::Ranking).unwrap();
+    assert_eq!(
+        incomplete.context.current_request,
+        before.context.current_request
+    );
+    assert!(incomplete.incomplete_tail);
+    assert!(!incomplete.attribution_complete);
+    assert!(incomplete.context.branch_id.is_none());
+    partial.push(b'\n');
+    assert_eq!(
+        parse_codex_transcript(&partial, Path::new(WORKSPACE), CursorKind::Ranking)
+            .unwrap()
+            .context
+            .current_request
+            .text
+            .as_str(),
+        "A newer request."
+    );
+    let mut windowed = vec![records[0].clone()];
+    for _ in 0..CursorKind::Ranking.record_cap() {
+        windowed.push(record("event_msg", json!({"type":"token_count"})));
+    }
+    windowed.push(records[1].clone());
+    windowed.push(records[2].clone());
+    let snapshot = parse(&windowed);
+    assert!(snapshot.truncated_history);
+    assert!(!snapshot.attribution_complete);
+    assert!(snapshot.context.branch_id.is_none());
+}
+
+#[test]
+fn paginated_conflicting_times_and_unpaired_client_results_cannot_establish_success() {
+    let mut records = paginated_base();
+    let mut wrong_time = paginated_mcp("turn-1", "clock", "completed", Some("body"));
+    wrong_time["payload"]["started_at_ms"] = json!(20);
+    wrong_time["payload"]["completed_at_ms"] = json!(10);
+    records.push(wrong_time);
+    assert_eq!(
+        parse_codex_transcript(&bytes(&records), Path::new(WORKSPACE), CursorKind::Ranking),
+        Err(CodexError::InvalidField)
+    );
+    let mut unpaired = paginated_base();
+    unpaired.push(paginated_item(
+        "turn-1",
+        json!({
+            "type":"FunctionCallOutput","id":"client-result","name":"Read",
+            "namespace":"unrelated","output":"A client-provided standalone result."
+        }),
+    ));
+    let snapshot = parse(&unpaired);
+    assert!(snapshot.missing_tool_counterpart);
+    assert!(!snapshot.attribution_complete);
+    assert_eq!(last_tool(&snapshot).status, ToolStatus::Unknown);
+    assert_eq!(last_tool(&snapshot).name.as_str(), "unrelated.Read");
 }
