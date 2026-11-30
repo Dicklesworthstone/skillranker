@@ -417,6 +417,9 @@ fn baselines_score_every_policy_on_the_same_judged_cohort_from_one_runs_answers(
     let roster = std::collections::BTreeSet::from(["s_alpha".to_owned(), "s_beta".to_owned()]);
     let stages = |shortlist: &[(&str, f64)], fits: &[(&str, f64)]| StageEvidence {
         description_overlay_digest: None,
+        ranking_experiment: None,
+        retrieval_views: None,
+        passages: Vec::new(),
         admitted: vec!["s_alpha".into(), "s_beta".into()],
         quill_ranked: false,
         lexical: None,
@@ -1192,6 +1195,9 @@ fn a_case_any_policy_cannot_score_leaves_every_policy() {
             http_attempts: 2,
             evidence: Some(StageEvidence {
                 description_overlay_digest: None,
+                ranking_experiment: None,
+                retrieval_views: None,
+                passages: Vec::new(),
                 admitted: vec!["s_alpha".into()],
                 quill_ranked: false,
                 // The Quill pass could not run for the second case.

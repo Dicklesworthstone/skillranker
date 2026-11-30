@@ -93,6 +93,15 @@ has zero coverage. These denominator checks do not establish independent label
 provenance or satisfy the corpus, paired-outcome or P5 acceptance gates.
 
 Behavior that must match the registry:
+- `eval --ranking-experiment multiview|passages` compares the ordinary selector
+  with one explicitly selected retrieval or excerpt intervention on the same
+  independently judged advisory cohort. It requires `--labels --online
+  --allow-network --max-requests`, makes fresh requests, and shares the batch's
+  attempt and runtime caps. Both arms are separately previewed; failed or
+  unstarted arms retain the fixed denominator, with missing outcomes unknown and
+  no loss delta until every declared pair completes. `evaluation.ranking_experiments`
+  names the flags and algorithm versions. These experiments do not change
+  ordinary ranking, hooks, source skill files, or policy defaults.
 - `eval --online --robustness` evaluates whitespace, distraction, hostile-text,
   prespecified Choice wire variants (`option-order`, `option-handle-renaming`),
   and authorized file-backed roster variants (`--decoy-roster`,

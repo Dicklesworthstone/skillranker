@@ -35,6 +35,7 @@ use crate::context::{
 };
 use crate::effects::EffectGate;
 use crate::eligibility::{Eligible, Evaluation, LoadedState, Verdict, admit, after_rerank};
+use crate::evaluation::batch::RankingExperiment;
 use crate::identity::{ContentHash, HarnessId, SkillId, WorkspaceId};
 use crate::jev::admission::{AttemptBudget, RankingStage};
 use crate::jev::client::{JevClient, TransportErrorKind};
@@ -211,6 +212,7 @@ struct CaseCapture {
 #[derive(Default)]
 struct Progress {
     description_overlays: Option<crate::experiments::DescriptionOverlays>,
+    ranking_experiment: Option<RankingExperiment>,
     wire_variant: crate::jev::codec::WireVariant,
     admitted: Option<Admitted>,
     evaluated: Evaluated,
@@ -445,6 +447,7 @@ pub struct EvaluationInput {
     bytes: Vec<u8>,
     wire_variant: crate::jev::codec::WireVariant,
     description_overlays: Option<crate::experiments::DescriptionOverlays>,
+    ranking_experiment: Option<RankingExperiment>,
 }
 impl From<Vec<u8>> for EvaluationInput {
     fn from(bytes: Vec<u8>) -> Self {
@@ -452,6 +455,7 @@ impl From<Vec<u8>> for EvaluationInput {
             bytes,
             wire_variant: crate::jev::codec::WireVariant::Canonical,
             description_overlays: None,
+            ranking_experiment: None,
         }
     }
 }
@@ -464,6 +468,7 @@ impl EvaluationInput {
             bytes,
             wire_variant,
             description_overlays: None,
+            ranking_experiment: None,
         }
     }
 
@@ -474,6 +479,13 @@ impl EvaluationInput {
         overlays: crate::experiments::DescriptionOverlays,
     ) -> Self {
         self.description_overlays = Some(overlays);
+        self
+    }
+
+    /// Select a declared experiment for an isolated paired evaluation only.
+    /// Ordinary rank and hooks never infer this from imported context.
+    pub fn with_ranking_experiment(mut self, experiment: RankingExperiment) -> Self {
+        self.ranking_experiment = Some(experiment);
         self
     }
 }
@@ -550,6 +562,91 @@ async fn lexical_baseline(
     }
 }
 
+/// Local metadata for an evaluated excerpt; the retained full body and selected
+/// prose never enter the evaluation report.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PassageEvidence {
+    pub skill_id: String,
+    pub content_hash: String,
+    pub selection_mode: String,
+    pub selected_passage_index: Option<usize>,
+    pub passage_count: usize,
+    pub excerpt_scalars: usize,
+    pub max_budget_scalars: usize,
+    pub secrets_redacted: usize,
+    pub query_fuel_budget: u64,
+    /// The actual request builder can remove every body to meet its wire cap.
+    pub rerank_body_cap: Option<usize>,
+    pub selected_passage_included: bool,
+}
+
+async fn select_rerank_passages(
+    roster: &ResolvedRoster,
+    shortlist: &[SkillId],
+    input: QueryInput<'_>,
+    cx: &Cx,
+    clock: &EntryClock,
+) -> Result<(BTreeMap<SkillId, rerank::BodyExcerpt>, Vec<PassageEvidence>), PipelineFailure> {
+    let options = crate::roster::resolution::OptionMap::new(roster, shortlist).map_err(|_| {
+        failure(
+            ErrorKind::InvalidUsage,
+            "Passage selection requires an eligible shortlist",
+        )
+    })?;
+    let mut budget = RetrievalBudget::default();
+    // Sequential indices release their memory before the next skill. Query fuel
+    // is divided, never reset to the aggregate allowance for each skill.
+    budget.query_fuel /= shortlist.len().max(1) as u64;
+    let mut excerpts = BTreeMap::new();
+    let mut evidence = Vec::with_capacity(shortlist.len());
+    for skill in options.entries().values() {
+        let selected = crate::experiments::select_skill_passage_excerpt_with_budget(
+            cx,
+            clock,
+            skill.binding.id.as_str(),
+            skill.record.source_content.as_str(),
+            skill.record.body_full.as_str(),
+            QueryInput {
+                latest_request: input.latest_request,
+                active_task: input.active_task,
+                recent_errors: input.recent_errors,
+            },
+            budget,
+        )
+        .await
+        .map_err(|error| failure(error.kind(), error.to_string()))?;
+        let changed = selected.selection_mode == "quill-heading-passage";
+        if changed {
+            excerpts.insert(
+                skill.binding.id.clone(),
+                rerank::BodyExcerpt {
+                    source_content: skill.record.source_content.clone(),
+                    text: PrivateText::new(selected.excerpt.as_str()),
+                },
+            );
+        }
+        evidence.push(PassageEvidence {
+            skill_id: selected.skill_id,
+            content_hash: selected.content_hash,
+            selection_mode: selected.selection_mode,
+            selected_passage_index: selected.selected_passage_index,
+            passage_count: selected.passage_count,
+            // No-match fallbacks go through the unchanged normal builder.
+            excerpt_scalars: if changed {
+                selected.excerpt_scalars
+            } else {
+                skill.record.body_excerpt.as_str().chars().count()
+            },
+            max_budget_scalars: selected.max_budget_scalars,
+            secrets_redacted: selected.secrets_redacted,
+            query_fuel_budget: budget.query_fuel,
+            rerank_body_cap: None,
+            selected_passage_included: false,
+        });
+    }
+    Ok((excerpts, evidence))
+}
+
 /// What each ranking stage produced for one evaluated case: the input to
 /// baseline comparisons, which reuse these answers and make no extra request.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -558,6 +655,13 @@ pub struct StageEvidence {
     /// the unmodified source descriptions were used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description_overlay_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranking_experiment: Option<RankingExperiment>,
+    /// Counts-only search diagnostics; no local query or skill prose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieval_views: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passages: Vec<PassageEvidence>,
     /// Advisory candidates admitted to the wide stage, in admission order.
     pub admitted: Vec<String>,
     /// Whether Quill ranked the admitted set (roster overflow) rather than
@@ -665,17 +769,25 @@ async fn execute_pipeline_supplied(
     }
     let save_case = args.save_case.clone();
     let effects = args.gate.receipt();
-    let (supplied_context, wire_variant, description_overlays) = supplied_context.map_or(
-        (None, crate::jev::codec::WireVariant::Canonical, None),
-        |input| {
-            (
-                Some(input.bytes),
-                input.wire_variant,
-                input.description_overlays,
-            )
-        },
-    );
-    if description_overlays.is_some()
+    let (supplied_context, wire_variant, description_overlays, ranking_experiment) =
+        supplied_context.map_or(
+            (None, crate::jev::codec::WireVariant::Canonical, None, None),
+            |input| {
+                (
+                    Some(input.bytes),
+                    input.wire_variant,
+                    input.description_overlays,
+                    input.ranking_experiment,
+                )
+            },
+        );
+    if description_overlays.is_some() && ranking_experiment.is_some() {
+        return Err(failure(
+            ErrorKind::InvalidUsage,
+            "Choose one ranking intervention per paired evaluation",
+        ));
+    }
+    if (description_overlays.is_some() || ranking_experiment.is_some())
         && (evidence.is_none()
             || args.source_options.claude_hook
             || args.save_case.is_some()
@@ -684,7 +796,7 @@ async fn execute_pipeline_supplied(
     {
         return Err(failure(
             ErrorKind::InvalidUsage,
-            "Description overlays require isolated evaluation with no cache, ledger, hook, or capture",
+            "Ranking interventions require isolated evaluation with no cache, ledger, hook, or capture",
         ));
     }
     let overlay_digest = description_overlays
@@ -694,8 +806,10 @@ async fn execute_pipeline_supplied(
         supplied_context,
         wire_variant,
         description_overlays,
+        ranking_experiment,
         stage_evidence: evidence.is_some().then(|| StageEvidence {
             description_overlay_digest: overlay_digest,
+            ranking_experiment,
             ..StageEvidence::default()
         }),
         expected_wide_digest,
@@ -2569,75 +2683,96 @@ async fn rank_once(
         };
 
     // 7. Bounded Quill retrieval if > 254 candidates
-    let (candidate_skills, ran_quill, quill_method) =
-        if admission.admitted.len() > wide::MAX_REAL_OPTIONS {
-            let query_input = QueryInput {
-                latest_request: normalized_context.current_request.text.as_str(),
-                active_task: task_anchor_text,
-                recent_errors: recent_errors.as_str(),
-            };
-            let budget = RetrievalBudget::default();
-            // Quill must choose among what admission admitted, but it selects
-            // from the whole roster. So every skill admission removed (excluded,
-            // restricted or a loaded reference) is excluded here. One binding
-            // per skill suffices: any excluded binding drops its skill.
-            let admitted: BTreeSet<&SkillId> =
-                admission.admitted.iter().map(|s| &s.binding.id).collect();
-            let not_admitted: BTreeSet<SkillId> = roster
-                .skills()
-                .iter()
-                .filter(|skill| !skill.bindings().iter().any(|b| admitted.contains(&b.id)))
-                .filter_map(|skill| skill.bindings().first().map(|b| b.id.clone()))
-                .collect();
-            let selection = retrieve(&roster, &not_admitted, query_input, budget, cx, clock)
-                .await
-                .map_err(|err| match err.kind {
-                    RetrievalError::RetrievalEmpty => failure(
-                        ErrorKind::RetrievalEmpty,
-                        "Quill retrieval yielded 0 matches",
-                    ),
-                    RetrievalError::Deadline => {
-                        failure(ErrorKind::Timeout, "Retrieval exceeded deadline")
-                    }
-                    _ => failure(
-                        ErrorKind::RetrievalFailure,
-                        format!("Retrieval error: {err}"),
-                    ),
-                })?;
-            if let Some(evidence) = progress.stage_evidence.as_mut() {
-                evidence.lexical = Some(
-                    selection
-                        .candidates
-                        .iter()
-                        .take(LEXICAL_EVIDENCE_LIMIT)
-                        .map(|s| s.binding.id.as_str().to_owned())
-                        .collect(),
-                );
-            }
-            (selection.candidates, true, selection.diagnostics.method)
-        } else {
-            if progress.stage_evidence.is_some() {
-                let started = std::time::Instant::now();
-                let lexical = lexical_baseline(
+    let (candidate_skills, ran_quill, quill_method) = if admission.admitted.len()
+        > wide::MAX_REAL_OPTIONS
+    {
+        let query_input = QueryInput {
+            latest_request: normalized_context.current_request.text.as_str(),
+            active_task: task_anchor_text,
+            recent_errors: recent_errors.as_str(),
+        };
+        let budget = RetrievalBudget::default();
+        // Quill must choose among what admission admitted, but it selects
+        // from the whole roster. So every skill admission removed (excluded,
+        // restricted or a loaded reference) is excluded here. One binding
+        // per skill suffices: any excluded binding drops its skill.
+        let admitted: BTreeSet<&SkillId> =
+            admission.admitted.iter().map(|s| &s.binding.id).collect();
+        let not_admitted: BTreeSet<SkillId> = roster
+            .skills()
+            .iter()
+            .filter(|skill| !skill.bindings().iter().any(|b| admitted.contains(&b.id)))
+            .filter_map(|skill| skill.bindings().first().map(|b| b.id.clone()))
+            .collect();
+        let retrieval =
+            if progress.ranking_experiment == Some(RankingExperiment::MultiviewRetrieval) {
+                crate::roster::retrieval::retrieve_multiview(
                     &roster,
-                    &admission.admitted,
-                    QueryInput {
-                        latest_request: normalized_context.current_request.text.as_str(),
-                        active_task: task_anchor_text,
-                        recent_errors: recent_errors.as_str(),
-                    },
+                    &not_admitted,
+                    query_input,
+                    budget,
                     cx,
                     clock,
                 )
-                .await;
-                if let Some(evidence) = progress.stage_evidence.as_mut() {
-                    evidence.lexical = lexical;
-                    evidence.lexical_elapsed_ms =
-                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                }
+                .await
+            } else {
+                retrieve(&roster, &not_admitted, query_input, budget, cx, clock).await
+            };
+        if let Some(evidence) = progress.stage_evidence.as_mut() {
+            let diagnostics = match &retrieval {
+                Ok(selection) => &selection.diagnostics,
+                Err(error) => &error.diagnostics,
+            };
+            evidence.retrieval_views = diagnostics
+                .multiview
+                .as_ref()
+                .and_then(|views| serde_json::to_value(views).ok());
+        }
+        let selection = retrieval.map_err(|err| match err.kind {
+            RetrievalError::RetrievalEmpty => failure(
+                ErrorKind::RetrievalEmpty,
+                "Quill retrieval yielded 0 matches",
+            ),
+            RetrievalError::Deadline => failure(ErrorKind::Timeout, "Retrieval exceeded deadline"),
+            _ => failure(
+                ErrorKind::RetrievalFailure,
+                format!("Retrieval error: {err}"),
+            ),
+        })?;
+        if let Some(evidence) = progress.stage_evidence.as_mut() {
+            evidence.lexical = Some(
+                selection
+                    .candidates
+                    .iter()
+                    .take(LEXICAL_EVIDENCE_LIMIT)
+                    .map(|s| s.binding.id.as_str().to_owned())
+                    .collect(),
+            );
+        }
+        (selection.candidates, true, selection.diagnostics.method)
+    } else {
+        if progress.stage_evidence.is_some() {
+            let started = std::time::Instant::now();
+            let lexical = lexical_baseline(
+                &roster,
+                &admission.admitted,
+                QueryInput {
+                    latest_request: normalized_context.current_request.text.as_str(),
+                    active_task: task_anchor_text,
+                    recent_errors: recent_errors.as_str(),
+                },
+                cx,
+                clock,
+            )
+            .await;
+            if let Some(evidence) = progress.stage_evidence.as_mut() {
+                evidence.lexical = lexical;
+                evidence.lexical_elapsed_ms =
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             }
-            (admission.admitted, false, None)
-        };
+        }
+        (admission.admitted, false, None)
+    };
 
     if let Some(evidence) = progress.stage_evidence.as_mut() {
         evidence.admitted = candidate_skills
@@ -3082,14 +3217,44 @@ async fn rank_once(
                     format!("Shortlist IDs must be distinct wide candidates, at most {shortlist}"),
                 ));
             }
-            let rerank_builder = rerank::build_with_variant(
+            let excerpts =
+                if progress.ranking_experiment == Some(RankingExperiment::PassageExcerpts) {
+                    let (excerpts, passages) = select_rerank_passages(
+                        &roster,
+                        &args.shortlist_ids,
+                        QueryInput {
+                            latest_request: normalized_context.current_request.text.as_str(),
+                            active_task: task_anchor_text,
+                            recent_errors: recent_errors.as_str(),
+                        },
+                        cx,
+                        clock,
+                    )
+                    .await?;
+                    if let Some(evidence) = progress.stage_evidence.as_mut() {
+                        evidence.passages = passages;
+                    }
+                    excerpts
+                } else {
+                    BTreeMap::new()
+                };
+            let rerank_builder = rerank::build_with_excerpts(
                 &roster,
                 &args.shortlist_ids,
                 &rendered_context,
                 effective.model().as_str(),
                 wire_variant,
+                &excerpts,
             )
             .map_err(|e| failure(e.kind(), format!("Rerank build failed: {e:?}")))?;
+            if let Some(evidence) = progress.stage_evidence.as_mut() {
+                for passage in &mut evidence.passages {
+                    passage.rerank_body_cap = Some(rerank_builder.trimming().body_cap);
+                    passage.selected_passage_included =
+                        passage.rerank_body_cap.is_some_and(|cap| cap > 0)
+                            && passage.selection_mode == "quill-heading-passage";
+                }
+            }
             let rerank_wire = rerank_builder
                 .request()
                 .to_wire_json(request_format)
@@ -3147,9 +3312,14 @@ async fn rank_once(
     let active_model = effective.model().as_str();
     // Even an edit hidden by the stage's disclosure cap gets a separate
     // fingerprint; no original-description response can represent this arm.
-    let excerpt_strategy = progress.description_overlays.as_ref().map_or_else(
-        || "default".to_owned(),
-        crate::experiments::DescriptionOverlays::fingerprint_strategy,
+    let excerpt_strategy = progress.ranking_experiment.map_or_else(
+        || {
+            progress.description_overlays.as_ref().map_or_else(
+                || "default".to_owned(),
+                crate::experiments::DescriptionOverlays::fingerprint_strategy,
+            )
+        },
+        |experiment| format!("evaluation:{}", experiment.version()),
     );
     let fingerprint = |stage: RequestStage,
                        candidates: &[CandidateDigest],
@@ -3636,15 +3806,45 @@ async fn rank_once(
         "rerank",
         shortlisted.iter().map(|s| &s.skill),
     ));
-    let rerank_builder = rerank::build_with_variant(
+    let passage_excerpts =
+        if progress.ranking_experiment == Some(RankingExperiment::PassageExcerpts) {
+            let (excerpts, passages) = select_rerank_passages(
+                &roster,
+                &shortlist_ids,
+                QueryInput {
+                    latest_request: normalized_context.current_request.text.as_str(),
+                    active_task: task_anchor_text,
+                    recent_errors: recent_errors.as_str(),
+                },
+                cx,
+                clock,
+            )
+            .await?;
+            if let Some(evidence) = progress.stage_evidence.as_mut() {
+                evidence.passages = passages;
+            }
+            excerpts
+        } else {
+            BTreeMap::new()
+        };
+    let rerank_builder = rerank::build_with_excerpts(
         &roster,
         &shortlist_ids,
         &rendered_context,
         effective.model().as_str(),
         wire_variant,
+        &passage_excerpts,
     )
     .map_err(|e| failure(e.kind(), format!("Rerank build failed: {e:?}")))?;
     progress.evaluated.quality.history_windowed |= rerank_builder.trimming().dropped_messages > 0;
+    if let Some(evidence) = progress.stage_evidence.as_mut() {
+        for passage in &mut evidence.passages {
+            passage.rerank_body_cap = Some(rerank_builder.trimming().body_cap);
+            passage.selected_passage_included =
+                passage.rerank_body_cap.is_some_and(|cap| cap > 0)
+                    && passage.selection_mode == "quill-heading-passage";
+        }
+    }
 
     if let Some(frozen) = progress
         .capture

@@ -43,6 +43,9 @@ fn stages(
 ) -> StageEvidence {
     StageEvidence {
         description_overlay_digest: None,
+        ranking_experiment: None,
+        retrieval_views: None,
+        passages: Vec::new(),
         admitted: admitted.iter().map(|s| (*s).to_owned()).collect(),
         quill_ranked,
         lexical: None,

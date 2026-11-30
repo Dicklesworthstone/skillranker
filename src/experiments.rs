@@ -124,10 +124,6 @@ pub struct PassageSelectionResult {
     pub secrets_redacted: usize,
 }
 
-fn truncate_scalars(text: &str, max_scalars: usize) -> String {
-    text.chars().take(max_scalars).collect()
-}
-
 /// Split an already-authorized skill markdown body into a lead/purpose prefix
 /// and heading-delimited passages (`#`, `##`, `###`), redacting any secrets
 /// before indexing or excerpting.

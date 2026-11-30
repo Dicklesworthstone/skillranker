@@ -189,6 +189,19 @@ pub fn registry() -> Value {
             "monitor": crate::learning::BOUND_MONITOR_SCHEMA,
         },
         "evaluation": {
+            "ranking_experiments": {
+                "implemented": true,
+                "flag": "--ranking-experiment",
+                "choices": ["multiview", "passages"],
+                "requires": ["labels", "online", "allow-network", "max-requests"],
+                "fresh_requests": true,
+                "shared_request_and_runtime_limits": true,
+                "default_enabled": false,
+                "algorithms": {
+                    "multiview": crate::roster::retrieval::MULTIVIEW_RETRIEVAL_VERSION,
+                    "passages": crate::experiments::PASSAGE_SELECTION_VERSION,
+                },
+            },
             "description_overlay": {
                 "implemented": true,
                 "flag": "--description-overlay",

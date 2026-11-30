@@ -407,6 +407,7 @@ request or runtime limit is reached and reports unfinished cases.
 | `--online` | Off | With `--labels`, rank each case's request context fresh against the current roster when network access is separately authorized |
 | `--max-requests N` | Required for live runs | Maximum HTTP attempts across the batch, including retries |
 | `--max-runtime-ms N` | `600000` | Overall batch deadline, in addition to per-case deadlines |
+| `--ranking-experiment multiview\|passages` | Off | Compare one retrieval or excerpt intervention with fresh baseline requests on the same judged advisory cases; requires explicit live consent and shares the batch caps |
 | `--robustness` | Off | Rank request variants and supplied roster arms on the remaining live budget; report paired decision and coverage changes within the original families |
 | `--roster FILE` | Discovery | Authorized file-backed baseline inventory for `--online` |
 | `--decoy-roster FILE` | None | With `--robustness --roster`, add already existing authorized candidates to the baseline |
@@ -1826,15 +1827,20 @@ replace the default selector.
 | Multiple overflow query views | Compare the combined query with up to three Quill views: current request, task anchor, and recent error; deduplicate and fuse their rankings into at most 254 candidates |
 | Description overlays | Compare an original description with a proposed evaluation-only overlay against user-supplied positive and near-miss cases |
 
-Passage retrieval reads only already authorized, bounded skill bytes, scans them
-for secrets before excerpting, and retains heading, position, and version. A
-successful query with no passage match uses the declared opening excerpt; parser,
-fuel, and index errors retain typed failure behavior. It loads no referenced
-files, scripts, or additional candidates.
+Passage retrieval uses the complete body from already authorized, bounded skill
+bytes, so a relevant heading can be found beyond the normal opening window. It
+redacts before indexing, keeps the bounded opening purpose/restriction prefix,
+and selects at most one heading passage for each already-shortlisted skill's
+rerank Choice option. The final body stays within 700 Unicode scalars; fit
+questions retain their existing name and description. Headings inside fenced
+code blocks are ignored. A successful query with no passage match uses the
+ordinary opening excerpt; parser, fuel, and index errors remain failures. It
+loads no referenced files, scripts, or additional candidates.
 
 Multiple query views share aggregate term, character, fuel, memory, and deadline
-budgets. Each returns at most 254 matches. A pinned reciprocal-rank rule such as
-`sum_v 1/(60 + rank_v)` uses ranks starting at one, zero contribution for absent
+budgets. One bounded index serves all views, with at most 254 matches per view.
+The pinned reciprocal-rank rule `sum_v 1/(60 + rank_v)` uses ranks starting at
+one, zero contribution for absent
 hits, equal view weights, and stable skill-ID ties. Identical normalized views
 are deduplicated. An attempted view failure invalidates the result; an empty
 union remains `retrieval-empty`. Fusion scores are retrieval heuristics, not
@@ -1847,6 +1853,51 @@ false suggestions, truncation, unknown cases, and attempts. Stale or ambiguous
 sources are rejected. The experiment exports a reviewable suggestion without
 rewriting skills or changing loadability. Untouched task families supply final
 validation; a better prose rubric score alone cannot justify promotion.
+
+#### Compare retrieval and excerpts on the same judged cases
+
+```bash
+# Compare overflow admission; rosters of 254 or fewer preserve the full roster.
+sr eval --dataset live-cases.jsonl --labels labels.jsonl \
+  --online --allow-network --max-requests 80 --max-runtime-ms 600000 \
+  --ranking-experiment multiview --json
+
+# Compare selected heading excerpts against ordinary opening excerpts.
+sr eval --dataset live-cases.jsonl --labels labels.jsonl \
+  --online --allow-network --max-requests 80 --max-runtime-ms 600000 \
+  --ranking-experiment passages --json
+```
+
+Choose one intervention per run. The flag is unavailable to ordinary `rank` and
+hooks, and conflicts with `--description-overlay`. Each arm uses fresh requests
+and a distinct algorithm fingerprint; runs write no response cache, ledger, or
+replay capture. Baseline cases run first, followed by the intervention before
+optional ablations. Allow enough requests for both arms and their retry
+reservation: each ranking must fit its worst-case attempt allowance before it
+starts.
+
+`baselines.ranking_experiment` freezes the independently judged advisory cohort
+before either arm runs. It reports algorithm versions, paired and unknown
+counts, admitted and intrinsic-shortlist coverage, false suggestions, loss,
+latency, request/token accounting, and separate wide-request disclosure receipts.
+An attempted operational failure receives loss 2. An arm that fails preview or
+never starts remains unknown; it is never removed to improve the denominator.
+A valid intervention may still run after a baseline preview failure, but the
+loss delta stays unknown. `mean_loss_delta` is `null` until every declared pair
+has an outcome. `--table` shows the main paired counts, losses, and attempts.
+
+The count-only `application` summary reports when multiview retrieval actually
+ran, its attempted/completed views, and observed passage selections, fallbacks,
+and omissions caused by request-size trimming. Missing stage evidence stays
+unknown. Inclusion counts describe prepared rerank requests, not successful
+provider responses. Reports include neither complete skill bodies nor selected
+prose. Only the wide request is previewed before the batch; rerank excerpts are
+selected after the wide shortlist and use the existing bounded rendering and
+send-time source checks. Skill files and loadability remain unchanged.
+
+These comparisons provide fresh experimental evidence. They do not establish
+a quality improvement or promote an algorithm into the default selector.
+Prespecify the intervention and preserve untouched validation task families.
 
 #### Compare proposed descriptions on the same judged cases
 

@@ -13,9 +13,9 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--json] [--limit N] [--cursor TOKEN]\n       sr roster --snapshot FILE | --diff FILE\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S]] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--description-overlay FILE] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
+const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--json] [--limit N] [--cursor TOKEN]\n       sr roster --snapshot FILE | --diff FILE\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S]] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
 
-const EVAL_HELP: &str = "sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S]] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--description-overlay FILE] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--json | --table]\n\nEvaluate recorded or synthetic replay batches against local or comparison policies with bounded runtime and explicit accounting.\nWith --labels, score a labeled case frame against independent judgments, optionally over a stratified sample frozen before labels are joined.\nWith --description-overlay FILE, compare digest-bound description edits against untouched files on the same judged cases, using fresh requests and the shared budget. Requires --online --allow-network --max-requests; no source files or production defaults are changed.\nWith --replay-evidence and --calibration-output, join independently judged labels to frozen replay evidence and publish a private schema-3 calibration artifact. The destination must not exist. Preparation uses no provider, applies no policy, and does not evaluate holdout quality; preview the artifact with sr calibrate --evaluation FILE.\n";
+const EVAL_HELP: &str = "sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S]] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--json | --table]\n\nEvaluate recorded or synthetic replay batches against local or comparison policies with bounded runtime and explicit accounting.\nWith --labels, score a labeled case frame against independent judgments, optionally over a stratified sample frozen before labels are joined.\nWith --description-overlay FILE, compare digest-bound description edits against untouched files on the same judged cases, using fresh requests and the shared budget. Requires --online --allow-network --max-requests; no source files or production defaults are changed.\nWith --ranking-experiment multiview|passages, pair the default policy with bounded multi-view overflow retrieval or heading-selected rerank body excerpts. Requires --online --allow-network --max-requests. Failed attempts remain in the fixed judged cohort; incomplete pairs have no full-cohort loss delta. This evaluates one intervention without promoting it.\nWith --replay-evidence and --calibration-output, join independently judged labels to frozen replay evidence and publish a private schema-3 calibration artifact. The destination must not exist. Preparation uses no provider, applies no policy, and does not evaluate holdout quality; preview the artifact with sr calibrate --evaluation FILE.\n";
 
 const CALIBRATE_HELP: &str = "sr calibrate --evaluation FILE [--apply] [--dir DIR] [--json | --table]\n       sr calibrate --rollback POLICY_REVISION [--apply] [--dir DIR] [--json | --table]\n       sr calibrate --monitor FILE [--apply] [--dir DIR] [--json | --table]\n\nPreview and, with --apply, promote or roll back managed ranking-policy fields using separated training/validation/holdout evidence, or update the sequential composite-risk monitor.\nPrepare an evaluation artifact with sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE.\n";
 
@@ -383,6 +383,7 @@ fn command() -> Command {
                             "lookalike-roster",
                             "hostile-roster",
                             "description-overlay",
+                            "ranking-experiment",
                         ])
                         .action(ArgAction::Set),
                 )
@@ -411,6 +412,11 @@ fn command() -> Command {
                 .arg(Arg::new("description-overlay").long("description-overlay").value_name("FILE")
                     .help("Pair original descriptions with a digest-bound evaluation-only overlay")
                     .requires_all(["online", "allow-network", "max-requests"]).action(ArgAction::Set))
+                .arg(Arg::new("ranking-experiment").long("ranking-experiment").value_name("multiview|passages")
+                    .help("Pair default ranking with a bounded retrieval or body-excerpt experiment")
+                    .value_parser(["multiview", "passages"])
+                    .requires_all(["online", "allow-network", "max-requests"])
+                    .conflicts_with("description-overlay").action(ArgAction::Set))
                 .arg(Arg::new("roster").long("roster").value_name("FILE")
                     .help("Authorized file-backed baseline roster for a live batch")
                     .requires("online").action(ArgAction::Set))
@@ -4749,11 +4755,14 @@ fn eval_frame_command(
         || eval_matches
             .get_one::<String>("description-overlay")
             .is_some()
+        || eval_matches
+            .get_one::<String>("ranking-experiment")
+            .is_some()
     {
         return Err((
             2,
             "invalid-usage",
-            "--max-requests, --robustness and --description-overlay apply to a live batch; add --online".into(),
+            "--max-requests, --robustness, --description-overlay and --ranking-experiment apply to a live batch; add --online".into(),
         ));
     }
     if eval_matches.get_one::<String>("max-runtime-ms").is_some() {
@@ -4993,18 +5002,34 @@ fn eval_live_command(
             Ok::<_, Failure>(overlays)
         })
         .transpose()?;
+    let ranking_experiment = match eval_matches
+        .get_one::<String>("ranking-experiment")
+        .map(String::as_str)
+    {
+        Some("multiview") => Some(crate::evaluation::batch::RankingExperiment::MultiviewRetrieval),
+        Some("passages") => Some(crate::evaluation::batch::RankingExperiment::PassageExcerpts),
+        None => None,
+        Some(_) => return Err(invalid("Unknown ranking experiment")),
+    };
     let mut variant_manifests = std::collections::BTreeMap::new();
     let mut variant_rosters = std::collections::BTreeMap::new();
     let mut roster_digests = std::collections::BTreeMap::new();
     if baseline_manifest.is_some()
         || eval_matches.get_flag("robustness")
         || description_overlays.is_some()
+        || ranking_experiment.is_some()
     {
         roster_digests.insert(None, crate::pipeline::evaluation_roster_digest(&roster));
     }
     if description_overlays.is_some() {
         roster_digests.insert(
             Some(crate::evaluation::batch::VariantKind::DescriptionOverlay),
+            crate::pipeline::evaluation_roster_digest(&roster),
+        );
+    }
+    if let Some(experiment) = ranking_experiment {
+        roster_digests.insert(
+            Some(experiment.variant_kind()),
             crate::pipeline::evaluation_roster_digest(&roster),
         );
     }
@@ -5112,14 +5137,18 @@ fn eval_live_command(
             None
         }
     };
+    let experiment_for = |variant| {
+        ranking_experiment.filter(|experiment| variant == Some(experiment.variant_kind()))
+    };
     let mut report =
-        crate::evaluation::batch::execute_live_frame_evaluation_with_description_overlays(
+        crate::evaluation::batch::execute_live_frame_evaluation_with_ranking_experiment(
             cases,
             labels,
             sampling,
             &current_roster,
             &variant_rosters,
             description_overlays.as_ref(),
+            ranking_experiment,
             limits,
             clock,
             now_unix_ms,
@@ -5136,6 +5165,7 @@ fn eval_live_command(
                         .or_else(|| roster_digests.get(&None))
                         .copied(),
                     overlay_for(variant),
+                    experiment_for(variant),
                 )
             },
             |case, variant| {
@@ -5164,6 +5194,7 @@ fn eval_live_command(
                         kind.wire_variant()
                     }),
                     overlay_for(variant),
+                    experiment_for(variant),
                 )
             },
         )
@@ -5175,6 +5206,8 @@ fn eval_live_command(
                 Some(crate::evaluation::batch::VariantKind::DescriptionOverlay) => {
                     "description-overlay"
                 }
+                Some(crate::evaluation::batch::VariantKind::MultiviewRetrieval) => "multiview",
+                Some(crate::evaluation::batch::VariantKind::PassageExcerpts) => "passages",
                 Some(crate::evaluation::batch::VariantKind::DecoyRoster) => "decoy-roster",
                 Some(crate::evaluation::batch::VariantKind::LookalikeRoster) => "lookalike-roster",
                 Some(crate::evaluation::batch::VariantKind::HostileDescriptionRoster) => {
@@ -5202,6 +5235,7 @@ fn run_case_pipeline(
     expected_wide_digest: Option<crate::pipeline::WidePreview>,
     wire_variant: crate::jev::codec::WireVariant,
     description_overlays: Option<&crate::experiments::DescriptionOverlays>,
+    ranking_experiment: Option<crate::evaluation::batch::RankingExperiment>,
 ) -> Result<OutputDocument, &'static str> {
     let remaining = batch.remaining_until_expiry().as_millis();
     let total = per_case_ms.min(remaining);
@@ -5221,6 +5255,9 @@ fn run_case_pipeline(
     let mut input = crate::pipeline::EvaluationInput::with_wire_variant(context, wire_variant);
     if let Some(overlays) = description_overlays {
         input = input.with_description_overlays(overlays.clone());
+    }
+    if let Some(experiment) = ranking_experiment {
+        input = input.with_ranking_experiment(experiment);
     }
     let invocation = crate::runtime::ProcessInvocation::from_clock(clock).map_err(|_| "timeout")?;
     let outcome = invocation
@@ -5264,6 +5301,7 @@ fn preview_live_case(
     variant: Option<crate::evaluation::batch::VariantKind>,
     roster_digest: Option<[u8; 32]>,
     description_overlays: Option<&crate::experiments::DescriptionOverlays>,
+    ranking_experiment: Option<crate::evaluation::batch::RankingExperiment>,
 ) -> Result<Option<Value>, String> {
     let mut unused = crate::pipeline::StageEvidence::default();
     let document = run_case_pipeline(
@@ -5277,6 +5315,7 @@ fn preview_live_case(
             kind.wire_variant()
         }),
         description_overlays,
+        ranking_experiment,
     )?;
     let value = document.as_value();
     // The exact wide request this preview would send binds the live send.
@@ -5327,6 +5366,7 @@ fn rank_live_case(
     expected_wide_digest: Option<crate::pipeline::WidePreview>,
     wire_variant: crate::jev::codec::WireVariant,
     description_overlays: Option<&crate::experiments::DescriptionOverlays>,
+    ranking_experiment: Option<crate::evaluation::batch::RankingExperiment>,
 ) -> crate::evaluation::batch::LiveRankOutcome {
     let started = std::time::Instant::now();
     let elapsed = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -5340,6 +5380,7 @@ fn rank_live_case(
         expected_wide_digest,
         wire_variant,
         description_overlays,
+        ranking_experiment,
     );
     live_rank_outcome(document, evidence, elapsed())
 }
@@ -5459,6 +5500,55 @@ fn render_eval_report(
             );
             table.push_str(&format!(
                 "Overlay minus original loss: {delta}\nFresh paired evidence; no promotion gate established. Use --json for coverage, disclosure and provenance.\n",
+            ));
+        }
+        if let Some(experiment) = report
+            .baselines
+            .as_ref()
+            .and_then(|baselines| baselines.ranking_experiment.as_ref())
+        {
+            table.push_str(&format!(
+                "\nRANKING EXPERIMENT: {} (evaluation only)\nAlgorithm: {}\nPaired cases: {} / {}; unknown: {}\n",
+                experiment.experiment.as_str(),
+                experiment.algorithm_version,
+                experiment.paired_cases,
+                experiment.cohort_cases,
+                experiment.unknown_cases,
+            ));
+            for (name, score, usage) in [
+                ("Baseline", &experiment.baseline, &experiment.baseline_accounting),
+                ("Intervention", &experiment.intervention, &experiment.intervention_accounting),
+            ] {
+                let loss = score
+                    .mean_loss
+                    .map_or_else(|| "unknown".to_owned(), |value| format!("{value:.4}"));
+                table.push_str(&format!(
+                    "{name}: mean loss {loss}; failed {}; unevaluated {}; HTTP attempts {}\n",
+                    score.operational_failures, score.not_evaluated_cases, usage.http_attempts,
+                ));
+            }
+            if let Some(views) = &experiment.application.multiview {
+                table.push_str(&format!(
+                    "Multiview active cases: {}; full-roster cases: {}; unknown diagnostics: {}\n",
+                    views.activated_cases, views.inactive_cases, views.diagnostics_unknown_cases,
+                ));
+            }
+            if let Some(passages) = &experiment.application.passages {
+                table.push_str(&format!(
+                    "Passage skills: {} selected; {} opening fallbacks; {} removed by request trimming\n",
+                    passages.selected_skills, passages.fallback_skills, passages.trimmed_skills,
+                ));
+                table.push_str(&format!(
+                    "Prepared requests including a selected passage: {}; unknown stage evidence: {}\n",
+                    passages.cases_with_included_passage, experiment.application.unknown_cases,
+                ));
+            }
+            let delta = experiment.mean_loss_delta.map_or_else(
+                || "unknown (incomplete cohort)".to_owned(),
+                |value| format!("{value:+.4}"),
+            );
+            table.push_str(&format!(
+                "Intervention minus baseline loss: {delta}\nFresh paired evidence; no promotion gate established. Use --json for coverage, disclosure and provenance.\n",
             ));
         }
         Ok(table)

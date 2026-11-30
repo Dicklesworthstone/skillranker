@@ -716,7 +716,8 @@ fn explain_derives_equations_from_the_report_without_changing_it() {
 /// The loopback TLS Jev fixture (synthetic data only), as rank's real tests use it.
 struct LiveProvider {
     child: std::process::Child,
-    lines: std::io::BufReader<std::process::ChildStdout>,
+    lines: std::sync::mpsc::Receiver<String>,
+    reader: Option<std::thread::JoinHandle<()>>,
     port: u16,
 }
 
@@ -750,27 +751,43 @@ impl LiveProvider {
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
-        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
         let mut hello = String::new();
-        lines.read_line(&mut hello).unwrap();
+        output.read_line(&mut hello).unwrap();
         let hello: Value = serde_json::from_str(&hello).unwrap();
         let port = u16::try_from(hello["port"].as_u64().unwrap()).unwrap();
-        Self { child, lines, port }
+        // A 254-candidate request can exceed a pipe's capacity. Drain the same
+        // fixture while the CLI runs so logging cannot block its TLS response.
+        let (sender, lines) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in output.lines() {
+                let Ok(line) = line else {
+                    break;
+                };
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            lines,
+            reader: Some(reader),
+            port,
+        }
     }
 
     /// Every request the provider answered, in order.
     fn finish(mut self) -> Vec<Value> {
-        use std::io::BufRead;
         let mut done = std::net::TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         std::io::Write::write_all(&mut done, b"DONE").unwrap();
         drop(done);
         let mut served = Vec::new();
         loop {
-            let mut line = String::new();
-            assert!(
-                self.lines.read_line(&mut line).unwrap() > 0,
-                "provider ended early"
-            );
+            let line = self
+                .lines
+                .recv_timeout(Duration::from_secs(35))
+                .expect("provider ended early or did not finish");
             let value: Value = serde_json::from_str(&line).unwrap();
             if value["done"] == true {
                 break;
@@ -780,6 +797,7 @@ impl LiveProvider {
             }
         }
         let _ = self.child.wait();
+        self.reader.take().unwrap().join().unwrap();
         served
     }
 }
@@ -788,6 +806,9 @@ impl Drop for LiveProvider {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
     }
 }
 
@@ -2152,4 +2173,460 @@ fn description_overlay_flags_require_explicit_live_consent_and_budget() {
         ],
     );
     assert_eq!(output.status.code(), Some(2));
+}
+
+fn rerank_payloads(request: &Value) -> std::collections::BTreeMap<String, Value> {
+    let body: Value = serde_json::from_str(request["body"].as_str().unwrap()).unwrap();
+    body["questions"]["rerank"]["criteria"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(id, _)| id.as_str() != "__none__")
+        .map(|(_, criterion)| {
+            let payload: Value = serde_json::from_str(criterion.as_str().unwrap()).unwrap();
+            let name = payload["name"].as_str().unwrap().to_owned();
+            (name, payload)
+        })
+        .collect()
+}
+
+#[test]
+fn passage_experiment_reaches_late_sections_on_the_wire_without_changing_sources_or_defaults() {
+    let root = live_workspace();
+    let mut originals = Vec::new();
+    for (name, description) in [
+        ("alpha", "Runs and repairs failing rust tests."),
+        ("beta", "Drafts release notes from git history."),
+    ] {
+        let path = root
+            .join("workspace/.claude/skills")
+            .join(name)
+            .join("SKILL.md");
+        let body = format!(
+            "Purpose: investigate failures. Restriction: never modify credentials.\n\n\
+             ## Routine setup\n{}\n\
+             ## heapbufferuseafterfree\n\
+             targeted-passage-marker: inspect allocation lifetimes for heapbufferuseafterfree.\n\
+             Example token: ghp_abcdefghijklmnopqrstuvwxyz1234567890\n\
+             {}\n",
+            "Routine housekeeping for ordinary maintenance. ".repeat(100),
+            "Trace allocation ownership and verify the diagnostic. ".repeat(30),
+        );
+        assert!(body.find("## heapbufferuseafterfree").unwrap() > 4_000);
+        let source = format!("---\nname: {name}\ndescription: {description}\n---\n{body}");
+        fs::write(&path, &source).unwrap();
+        originals.push((path, source.into_bytes()));
+    }
+    let ids = roster_ids(&root);
+    let (cases, labels) = live_inputs(&root, &[("late-passage", &ids)]);
+    let mut case: Value = serde_json::from_slice(&fs::read(&cases).unwrap()).unwrap();
+    case["context"]["current_request"]["text"] =
+        Value::from("Diagnose heapbufferuseafterfree using the specialized allocation procedure.");
+    fs::write(&cases, format!("{case}\n")).unwrap();
+
+    let provider = LiveProvider::start(&root, "useful");
+    let output = run_live(
+        &root,
+        provider.port,
+        &[
+            "eval",
+            "--dataset",
+            &cases,
+            "--labels",
+            &labels,
+            "--online",
+            "--allow-network",
+            "--max-requests",
+            "8",
+            "--ranking-experiment",
+            "passages",
+            "--timeout-ms",
+            "30000",
+            "--json",
+        ],
+    );
+    let served = provider.finish();
+    let report = json_report(&output);
+    assert_eq!(served.len(), 4, "{report}");
+    assert_eq!(
+        served
+            .iter()
+            .map(|request| request["stage"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["wide", "rerank", "wide", "rerank"]
+    );
+    // The admitted roster, option handles, descriptions and wide context stay
+    // identical. The selected body passage changes only the fresh rerank.
+    assert_eq!(served[0]["body"], served[2]["body"]);
+    let baseline = rerank_payloads(&served[1]);
+    let intervention = rerank_payloads(&served[3]);
+    assert_eq!(baseline.len(), 2);
+    assert_eq!(
+        baseline.keys().collect::<Vec<_>>(),
+        intervention.keys().collect::<Vec<_>>()
+    );
+    for (name, original) in &baseline {
+        let selected = &intervention[name];
+        assert_eq!(original["name"], selected["name"]);
+        assert_eq!(original["description"], selected["description"]);
+        let old_excerpt = original["body_excerpt"].as_str().unwrap();
+        let new_excerpt = selected["body_excerpt"].as_str().unwrap();
+        assert!(
+            !old_excerpt.contains("targeted-passage-marker"),
+            "{original}"
+        );
+        assert!(
+            new_excerpt.contains("targeted-passage-marker"),
+            "{selected}"
+        );
+        assert!(
+            new_excerpt.contains("Restriction: never modify credentials."),
+            "{selected}"
+        );
+        assert!(old_excerpt.chars().count() <= 700);
+        assert!(new_excerpt.chars().count() <= 700);
+        assert_ne!(old_excerpt, new_excerpt);
+    }
+    for request in &served {
+        assert!(!request["body"].as_str().unwrap().contains("ghp_"));
+    }
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("ghp_"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("ghp_"));
+
+    let experiment = &report["baselines"]["ranking_experiment"];
+    assert_eq!(experiment["schema"], "sr.ranking_experiment_comparison.v1");
+    assert_eq!(experiment["experiment"], "passages");
+    assert_eq!(experiment["application"]["recorded_cases"], 1);
+    assert_eq!(experiment["application"]["unknown_cases"], 0);
+    assert!(experiment["application"]["multiview"].is_null());
+    let applied = &experiment["application"]["passages"];
+    assert_eq!(applied["examined_skills"], 2);
+    assert_eq!(applied["selected_skills"], 2);
+    assert_eq!(applied["fallback_skills"], 0);
+    assert_eq!(applied["trimmed_skills"], 0);
+    assert_eq!(applied["cases_with_included_passage"], 1);
+    assert_eq!(experiment["cohort_cases"], 1);
+    assert_eq!(experiment["paired_cases"], 1);
+    assert_eq!(experiment["unknown_cases"], 0);
+    assert_eq!(experiment["complete"], true);
+    assert_eq!(experiment["mean_loss_delta"], 0.0);
+    assert_eq!(experiment["baseline_accounting"]["http_attempts"], 2);
+    assert_eq!(experiment["intervention_accounting"]["http_attempts"], 2);
+    assert_eq!(experiment["shared_max_requests"], 8);
+    assert_eq!(report["accounting"]["http_attempts"], 4);
+    assert_eq!(report["completeness"]["cases_requested"], 1);
+    assert_eq!(report["metrics"]["judged_cases"], 1);
+    assert_eq!(report["actionable"], false);
+    assert_eq!(report["gate_status"], "not-established");
+    for (path, before) in &originals {
+        assert_eq!(&fs::read(path).unwrap(), before);
+    }
+
+    // A later ordinary evaluation uses the opening excerpt and does not inherit
+    // either an experimental mode or an experimental cache/ledger result.
+    let provider = LiveProvider::start(&root, "useful");
+    let output = run_live(
+        &root,
+        provider.port,
+        &[
+            "eval",
+            "--dataset",
+            &cases,
+            "--labels",
+            &labels,
+            "--online",
+            "--allow-network",
+            "--max-requests",
+            "4",
+            "--json",
+        ],
+    );
+    let served = provider.finish();
+    let report = json_report(&output);
+    assert_eq!(served.len(), 2, "{report}");
+    assert!(report["baselines"].get("ranking_experiment").is_none());
+    assert_eq!(rerank_payloads(&served[1]), baseline);
+    for (path, before) in &originals {
+        assert_eq!(&fs::read(path).unwrap(), before);
+    }
+}
+
+#[test]
+fn multiview_experiment_recovers_a_diagnostic_candidate_from_a_real_overflow_roster() {
+    let root = live_workspace();
+    let skill_dir = root.join("workspace/.claude/skills");
+    let write_skill = |name: &str, description: &str| {
+        let dir = skill_dir.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\nProcedure.\n"),
+        )
+        .unwrap();
+    };
+    // The target's name deliberately shares no task/error query term.
+    // Each competing description matches all three terms; the target matches
+    // only the diagnostic. Single-query BM25 fills all 254 places first.
+    for name in ["alpha", "beta"] {
+        write_skill(name, "requestterm taskterm errorterm");
+    }
+    write_skill("focused", "errorterm");
+    let listing_output = run_sr(&root, &["roster", "--json"]);
+    assert_eq!(listing_output.status.code(), Some(0), "{listing_output:?}");
+    let listing: Value = serde_json::from_slice(&listing_output.stdout).unwrap();
+    let target = listing["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["invocation_name"] == "focused")
+        .unwrap()["skill_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Resolve the physical ID while the listing fits its page, then grow the
+    // same authorized tree to 256 eligible skills.
+    for index in 0..253 {
+        write_skill(&format!("f{index:03}"), "requestterm taskterm errorterm");
+    }
+    let target_path = skill_dir.join("focused/SKILL.md");
+    let target_before = fs::read(&target_path).unwrap();
+    let (cases, labels) = live_inputs(&root, &[("overflow-pair", &[target])]);
+    let mut case: Value = serde_json::from_slice(&fs::read(&cases).unwrap()).unwrap();
+    case["context"]["current_request"]["event_id"] = Value::from("current");
+    case["context"]["current_request"]["text"] = Value::from("continue");
+    let event = |id: &str, role: &str, kind: &str, text: &str, tool: Value| {
+        serde_json::json!({
+            "event_id": id, "parent_id": null, "turn_id": "turn",
+            "agent_id": null, "branch_id": null, "role": role, "kind": kind,
+            "timestamp_unix_ms": null, "text": text, "tool": tool
+        })
+    };
+    case["context"]["events"] = serde_json::json!([
+        event(
+            "task",
+            "user",
+            "message",
+            "Investigate requestterm taskterm",
+            Value::Null
+        ),
+        event(
+            "invoke",
+            "assistant",
+            "tool_invocation",
+            "",
+            serde_json::json!({
+                "call_id": "compile", "name": "Bash", "status": "attempted",
+                "arguments": "cargo test", "result": null
+            })
+        ),
+        event(
+            "result",
+            "tool",
+            "tool_result",
+            "",
+            serde_json::json!({
+                "call_id": "compile", "name": "Bash", "status": "failed",
+                "arguments": null, "result": "error: errorterm"
+            })
+        ),
+        event("current", "user", "message", "continue", Value::Null)
+    ]);
+    fs::write(&cases, format!("{case}\n")).unwrap();
+
+    // A low gate stops after wide, isolating retrieval membership from rerank
+    // relevance without inventing any missing rerank answer.
+    let provider = LiveProvider::start(&root, "low-need");
+    let output = run_live(
+        &root,
+        provider.port,
+        &[
+            "eval",
+            "--dataset",
+            &cases,
+            "--labels",
+            &labels,
+            "--online",
+            "--allow-network",
+            "--max-requests",
+            "8",
+            "--ranking-experiment",
+            "multiview",
+            "--timeout-ms",
+            "30000",
+            "--json",
+        ],
+    );
+    let served = provider.finish();
+    let report = json_report(&output);
+    assert_eq!(served.len(), 2, "{report}");
+    for request in &served {
+        assert_eq!(request["stage"], "wide");
+        assert_eq!(request["options"], 255, "254 real skills plus none");
+    }
+    let contains_target = |request: &Value| {
+        let body: Value = serde_json::from_str(request["body"].as_str().unwrap()).unwrap();
+        body["questions"]["which"]["criteria"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|criterion| criterion.as_str().unwrap().starts_with("focused:"))
+    };
+    assert!(!contains_target(&served[0]));
+    assert!(contains_target(&served[1]));
+    assert_ne!(served[0]["body"], served[1]["body"]);
+
+    let experiment = &report["baselines"]["ranking_experiment"];
+    assert_eq!(experiment["experiment"], "multiview");
+    assert_eq!(experiment["application"]["recorded_cases"], 1);
+    assert_eq!(experiment["application"]["unknown_cases"], 0);
+    assert!(experiment["application"]["passages"].is_null());
+    let applied = &experiment["application"]["multiview"];
+    assert_eq!(applied["activated_cases"], 1);
+    assert_eq!(applied["inactive_cases"], 0);
+    assert_eq!(applied["diagnostics_unknown_cases"], 0);
+    assert_eq!(applied["attempted_views"], 3);
+    assert_eq!(applied["completed_views"], 3);
+    assert_eq!(experiment["cohort_cases"], 1);
+    assert_eq!(experiment["paired_cases"], 1);
+    assert_eq!(experiment["unknown_cases"], 0);
+    assert_eq!(experiment["complete"], true);
+    assert_eq!(experiment["baseline_accounting"]["http_attempts"], 1);
+    assert_eq!(experiment["intervention_accounting"]["http_attempts"], 1);
+    assert_eq!(experiment["shared_max_requests"], 8);
+    assert_eq!(experiment["admitted_coverage"]["cases"], 1);
+    assert_eq!(experiment["admitted_coverage"]["base_covered"], 0);
+    assert_eq!(experiment["admitted_coverage"]["variant_covered"], 1);
+    assert_eq!(experiment["admitted_coverage"]["gained"], 1);
+    assert_eq!(experiment["admitted_coverage"]["lost"], 0);
+    assert_eq!(experiment["admitted_coverage"]["unknown"], 0);
+    assert_eq!(report["accounting"]["http_attempts"], 2);
+    assert_eq!(report["completeness"]["cases_requested"], 1);
+    assert_eq!(report["metrics"]["judged_cases"], 1);
+    // Better admission alone is not evidence that the downstream decision won.
+    assert_eq!(experiment["mean_loss_delta"], 0.0);
+    assert_eq!(report["actionable"], false);
+    assert_eq!(report["gate_status"], "not-established");
+    assert_eq!(fs::read(target_path).unwrap(), target_before);
+}
+
+#[test]
+fn ranking_experiment_flags_refuse_incomplete_consent_and_conflicting_modes_without_requests() {
+    let root = live_workspace();
+    let provider = LiveProvider::start(&root, "useful");
+    for experiment in ["multiview", "passages"] {
+        let base = [
+            "eval",
+            "--dataset",
+            "/missing-cases",
+            "--labels",
+            "/missing-labels",
+            "--ranking-experiment",
+            experiment,
+            "--json",
+        ];
+        for extra in [
+            vec![],
+            vec!["--online", "--max-requests", "8"],
+            vec!["--online", "--allow-network"],
+            vec!["--allow-network", "--max-requests", "8"],
+        ] {
+            let output = run_live(&root, provider.port, &[&base[..], &extra[..]].concat());
+            assert_eq!(output.status.code(), Some(2), "{extra:?}: {output:?}");
+        }
+        let output = run_live(
+            &root,
+            provider.port,
+            &[
+                &base[..],
+                &[
+                    "--online",
+                    "--allow-network",
+                    "--max-requests",
+                    "8",
+                    "--description-overlay",
+                    "/missing-overlay",
+                ],
+            ]
+            .concat(),
+        );
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let output = run_live(
+            &root,
+            provider.port,
+            &["rank", "--ranking-experiment", experiment, "--json"],
+        );
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+    }
+    let output = run_live(
+        &root,
+        provider.port,
+        &[
+            "eval",
+            "--dataset",
+            "/missing-cases",
+            "--labels",
+            "/missing-labels",
+            "--online",
+            "--allow-network",
+            "--max-requests",
+            "8",
+            "--ranking-experiment",
+            "unrecognized-strategy",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(provider.finish().is_empty());
+}
+
+#[test]
+fn ranking_experiment_keeps_an_unstarted_intervention_unknown_under_the_shared_attempt_cap() {
+    let root = live_workspace();
+    let ids = roster_ids(&root);
+    let (cases, labels) = live_inputs(&root, &[("budgeted-pair", &ids)]);
+    let provider = LiveProvider::start(&root, "useful");
+    let output = run_live(
+        &root,
+        provider.port,
+        &[
+            "eval",
+            "--dataset",
+            &cases,
+            "--labels",
+            &labels,
+            "--online",
+            "--allow-network",
+            "--max-requests",
+            "4",
+            "--ranking-experiment",
+            "passages",
+            "--json",
+        ],
+    );
+    let served = provider.finish();
+    let report = json_report(&output);
+    assert_eq!(served.len(), 2, "{report}");
+    assert_eq!(served[0]["stage"], "wide");
+    assert_eq!(served[1]["stage"], "rerank");
+    let experiment = &report["baselines"]["ranking_experiment"];
+    assert_eq!(experiment["cohort_cases"], 1);
+    assert_eq!(experiment["paired_cases"], 0);
+    assert_eq!(experiment["unknown_cases"], 1);
+    assert_eq!(experiment["complete"], false);
+    assert!(experiment["mean_loss_delta"].is_null());
+    assert_eq!(experiment["baseline"]["evaluated_cases"], 1);
+    assert_eq!(experiment["intervention"]["evaluated_cases"], 0);
+    assert_eq!(experiment["intervention"]["not_evaluated_cases"], 1);
+    assert_eq!(experiment["intervention"]["operational_failures"], 0);
+    assert_eq!(experiment["baseline_accounting"]["http_attempts"], 2);
+    assert_eq!(experiment["intervention_accounting"]["http_attempts"], 0);
+    assert_eq!(experiment["attempts_per_case"], 4);
+    assert_eq!(experiment["shared_max_requests"], 4);
+    assert_eq!(experiment["application"]["recorded_cases"], 0);
+    assert_eq!(experiment["application"]["unknown_cases"], 1);
+    assert_eq!(report["accounting"]["http_attempts"], 2);
+    assert_eq!(report["completeness"]["cases_requested"], 1);
+    assert_eq!(report["metrics"]["judged_cases"], 1);
+    assert_eq!(report["actionable"], false);
+    assert_eq!(report["gate_status"], "not-established");
 }
