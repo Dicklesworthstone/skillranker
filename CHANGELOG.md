@@ -54,6 +54,11 @@
 
 ### Fixed
 
+- Explicit prompt directives ignore Markdown blockquotes, indented code, variable
+  length code fences and spans, escaped quotations, and unfinished examples.
+  Removing quoted text cannot synthesize a new target. References by both name
+  and opaque ID resolve once per binding while preserving conflicting exclusions
+  and distinct alias restrictions.
 - Historical named skill loads no longer inherit today's roster hash from an
   acknowledgment or an incomplete/stale result. Ranking and observation share
   result-aware resolution: exact historical content can establish the version,

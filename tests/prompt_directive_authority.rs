@@ -1,0 +1,257 @@
+#![cfg(unix)]
+//! Quoted examples cannot acquire local user authority or bypass inference.
+//! Genuine directives still resolve offline, including duplicate name/ID forms.
+
+use serde_json::{Value, json};
+use skillranker::roster::explicit::{DirectiveKind, ParsedDirective, parse_prompt_directives};
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn required(name: &str) -> ParsedDirective {
+    ParsedDirective {
+        target: name.to_owned(),
+        kind: DirectiveKind::Require,
+    }
+}
+
+fn excluded(name: &str) -> ParsedDirective {
+    ParsedDirective {
+        target: name.to_owned(),
+        kind: DirectiveKind::Exclude,
+    }
+}
+
+const EXAMPLES: &[&str] = &[
+    "> use skill example",
+    "   > /use-skill example",
+    "> A quoted instruction:\nuse skill example",
+    "> > do not use skill example",
+    "~~~text\n/use-skill example\n~~~",
+    "  ~~~~text\n~~~\n/use-skill example\n~~~~",
+    "````text\n```\n/use-skill example\n````",
+    "~~~text\n~~~ still code\n/use-skill example\n~~~",
+    "    /use-skill example",
+    "\tdo not use skill example",
+    "``use skill example``",
+    "``literal ` tick; /use-skill example``",
+    "`a multiline example\nuse skill example`",
+    "\"A quote with \\\"embedded punctuation\\\"; use skill example\"",
+    "'An example with \\'embedded punctuation\\'; do not use skill example'",
+];
+
+#[test]
+fn markdown_and_escaped_quoted_examples_have_no_directive_authority() {
+    for example in EXAMPLES {
+        assert!(
+            parse_prompt_directives(example).is_empty(),
+            "quoted example became a directive: {example:?}"
+        );
+        // A real following instruction must survive the filtering.
+        let prompt = format!("{example}\n\nUse skill Actual.Skill; don't use skill Other.Skill.");
+        assert_eq!(
+            parse_prompt_directives(&prompt),
+            vec![required("Actual.Skill"), excluded("Other.Skill")],
+            "{example:?}"
+        );
+    }
+}
+
+#[test]
+fn stripping_examples_never_stitches_a_new_target_or_directive() {
+    for prompt in [
+        "Use skill `example` instead.",
+        "Use skill \"example\" instead.",
+        "Do not use skill 'example' here.",
+        "Do not use skill`example` here.",
+        "Don't use skill\"example\" here.",
+        "Use skill part`example`rest.",
+        "/use-skill part`example`rest",
+        "Do not use skill 'unfinished",
+        "Do not use skill `unfinished",
+        "Do not use skill ‘unfinished",
+        "use `an example` skill phantom",
+        "use \"an example\" skill phantom",
+    ] {
+        assert!(parse_prompt_directives(prompt).is_empty(), "{prompt:?}");
+    }
+    assert_eq!(
+        parse_prompt_directives("An example is `use skill wrong`. Please use skill right."),
+        vec![required("right")]
+    );
+}
+
+#[test]
+fn unfinished_examples_never_become_hard_requirements() {
+    for prompt in [
+        "~~~text\nuse skill example",
+        "````text\n```\nuse skill example",
+        "An unfinished ` use skill example",
+        "An unfinished \" use skill example",
+        "An unfinished ‘ use skill example",
+    ] {
+        assert!(parse_prompt_directives(prompt).is_empty(), "{prompt:?}");
+    }
+}
+
+#[test]
+fn ordinary_apostrophes_and_actual_negative_directives_are_preserved() {
+    assert_eq!(
+        parse_prompt_directives(
+            "The maintainers' recommendation: use skill alpha. Don't use skill beta."
+        ),
+        vec![required("alpha"), excluded("beta")]
+    );
+    assert_eq!(
+        parse_prompt_directives("Don’t use skill beta; use skill alpha"),
+        vec![excluded("beta"), required("alpha")]
+    );
+    // Wrapped prose without a preceding blank line is not indented code.
+    assert_eq!(
+        parse_prompt_directives("Please follow this instruction:\n    use skill alpha"),
+        vec![required("alpha")]
+    );
+}
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        // Retain the fixture: repository policy forbids automatic tree deletion.
+        let root = std::env::temp_dir().join(format!(
+            "sr-directive-authority-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        for name in ["alpha", "beta", "manual"] {
+            let dir = root.join("workspace/.claude/skills").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let restriction = if name == "manual" {
+                "disable-model-invocation: true\nuser-invocable: true\n"
+            } else {
+                ""
+            };
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\ndescription: Help review Rust code\n{restriction}---\nReview code carefully.\n"),
+            )
+            .unwrap();
+        }
+        for name in ["home", "config", "data", "cache"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        Self(root)
+    }
+
+    fn run(&self, prompt: &str, args: &[&str]) -> Output {
+        let context = json!({
+            "schema_version": 1, "harness": "claude_code", "producer_id": "authority-test",
+            "workspace_root": self.0.join("workspace"), "session_id": "session-1",
+            "agent_id": null, "branch_id": null, "context_epoch": null,
+            "current_request": {"event_id": "request-1", "text": prompt,
+                "attachments_omitted": false, "essential_attachment_missing": false},
+            "events": [], "explicit_skill_references": [], "supplied_loads": []
+        });
+        std::fs::write(
+            self.0.join("workspace/context.json"),
+            serde_json::to_vec(&context).unwrap(),
+        )
+        .unwrap();
+        Command::new(env!("CARGO_BIN_EXE_sr"))
+            .env_clear()
+            .env("HOME", self.0.join("home"))
+            .env("XDG_CONFIG_HOME", self.0.join("config"))
+            .env("XDG_DATA_HOME", self.0.join("data"))
+            .env("XDG_CACHE_HOME", self.0.join("cache"))
+            .current_dir(self.0.join("workspace"))
+            .args(["rank", "--context", "context.json", "--json"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+}
+
+fn success(output: Output) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn cli_examples_neither_bypass_inference_nor_create_missing_requirements() {
+    let fixture = Fixture::new();
+    for example in [
+        "> use skill alpha",
+        "~~~text\n/use-skill not-installed\n~~~",
+        "``use skill alpha``",
+        "    /use-skill not-installed",
+    ] {
+        let prompt = format!("Review the Rust changes and explain this example.\n\n{example}");
+        let value = success(fixture.run(&prompt, &["--dry-run"]));
+        assert_eq!(value["kind"], "preview", "{value}");
+        assert!(value["local_decision"].is_null(), "{example:?}: {value}");
+        assert_eq!(
+            value["provider_request"]["stages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
+
+#[test]
+fn cli_real_request_survives_quoted_conflicts_and_missing_examples() {
+    let fixture = Fixture::new();
+    for example in [
+        "> do not use skill alpha",
+        "~~~text\n/use-skill not-installed\n~~~",
+        "``do not use skill alpha``",
+        "    /exclude-skill alpha",
+    ] {
+        let prompt = format!("{example}\n\n/use-skill alpha");
+        let value = success(fixture.run(&prompt, &["--offline", "--no-persist"]));
+        assert_eq!(value["decision"], "explicit", "{value}");
+        assert_eq!(value["skills"].as_array().unwrap().len(), 1);
+        assert_eq!(value["skills"][0]["invocation_name"], "alpha");
+        assert_eq!(value["usage"]["http_attempts"], 0);
+    }
+}
+
+#[test]
+fn cli_resolves_one_binding_once_when_requested_by_name_and_opaque_id() {
+    let fixture = Fixture::new();
+    for name in ["alpha", "manual"] {
+        let first = success(fixture.run(
+            &format!("/use-skill {name}"),
+            &["--offline", "--no-persist"],
+        ));
+        let id = first["skills"][0]["skill_id"].as_str().unwrap();
+        let repeated = success(fixture.run(
+            &format!("/use-skill {name}"),
+            &["--offline", "--no-persist", "--require-skill", id],
+        ));
+        assert_eq!(repeated["skills"], first["skills"]);
+        assert_eq!(repeated["usage"]["http_attempts"], 0);
+
+        // Deduplication never hides a real exclusion of that binding.
+        let output = fixture.run(
+            &format!("/exclude-skill {name}"),
+            &["--offline", "--no-persist", "--require-skill", id],
+        );
+        assert_eq!(output.status.code(), Some(5));
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["error"]["kind"], "unresolved-explicit");
+    }
+}

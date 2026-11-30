@@ -14,7 +14,7 @@ use super::resolution::{ExactResolution, ResolvedRoster};
 use super::{InvocationKind, InvocationName};
 use crate::identity::SkillId;
 use crate::limits::{HOOK_STDIN_BYTES, MAX_EXPLICIT_REQUESTS};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Kind of directive parsed from a user prompt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -285,66 +285,75 @@ fn natural_directives(original: &str, line: &str, prefixes: &[&str]) -> Vec<(usi
 }
 
 fn clean_target_name(word: &str) -> String {
+    // An opaque span may interrupt either a target or its introducing phrase.
+    // Never turn the remaining fragment into a different explicit reference.
+    if word.contains('\0') {
+        return String::new();
+    }
     word.trim_matches(|c: char| {
         !c.is_alphanumeric() && c != '-' && c != '_' && c != '.' && c != '/'
     })
     .to_string()
 }
 
-/// Strip code blocks (` ```...``` ` and inline `` `...` ``) and quoted strings (`"..."`, `'...'`).
-/// Preserves English apostrophes / contractions (e.g. "don't", "can't").
+/// Remove Markdown examples before looking for user directives. An opaque span
+/// leaves an opaque marker and segment boundary: removing a quoted target must
+/// not manufacture a different requirement or treat a stranded "skill" keyword
+/// as the target of the shorter "do not use" exclusion phrase. The marker is
+/// internal to this parser and is rejected by `clean_target_name`.
+/// English apostrophes / contractions (e.g. "don't", "can't") remain prose.
 fn strip_quotes_and_code_blocks(text: &str) -> String {
+    let text = strip_markdown_blocks(text);
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
-    let mut i = 0;
 
+    // Index runs once so differently sized unmatched delimiters cannot cause
+    // quadratic rescans. A code span closes only with a run of the same length,
+    // including when the span crosses a newline.
+    let mut backticks: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut i = 0;
     while i < n {
-        // 1. Triple backtick code block ```...```
-        if i + 2 < n && chars[i] == '`' && chars[i + 1] == '`' && chars[i + 2] == '`' {
-            let start = i + 3;
-            let mut end = None;
-            let mut j = start;
-            while j + 2 < n {
-                if chars[j] == '`' && chars[j + 1] == '`' && chars[j + 2] == '`' {
-                    end = Some(j + 3);
-                    break;
-                }
-                j += 1;
+        if chars[i] == '`' {
+            let start = i;
+            while i < n && chars[i] == '`' {
+                i += 1;
             }
-            if let Some(close_idx) = end {
-                out.push(' ');
-                i = close_idx;
-                continue;
+            backticks.entry(i - start).or_default().push((start, i));
+        } else {
+            i += 1;
+        }
+    }
+
+    i = 0;
+    while i < n {
+        if chars[i] == '`' {
+            let start = i;
+            while i < n && chars[i] == '`' {
+                i += 1;
+            }
+            let runs = &backticks[&(i - start)];
+            let next = runs.partition_point(|(offset, _)| *offset <= start);
+            out.push_str("\0\n");
+            if let Some((_, end)) = runs.get(next) {
+                i = *end;
             } else {
-                out.push(' ');
+                // An unfinished example is not a positive instruction.
                 break;
             }
-        }
-
-        // 2. Single backtick inline code `...`
-        if chars[i] == '`' {
-            let mut j = i + 1;
-            let mut end = None;
-            while j < n && chars[j] != '\n' {
-                if chars[j] == '`' {
-                    end = Some(j + 1);
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(close_idx) = end {
-                out.push(' ');
-                i = close_idx;
-                continue;
-            }
+            continue;
         }
 
         // 3. Double quotes "..."
         if chars[i] == '"' {
+            out.push_str("\0\n");
             let mut j = i + 1;
             let mut end = None;
             while j < n {
+                if chars[j] == '\\' && j + 1 < n {
+                    j += 2;
+                    continue;
+                }
                 if chars[j] == '"' {
                     end = Some(j + 1);
                     break;
@@ -352,10 +361,10 @@ fn strip_quotes_and_code_blocks(text: &str) -> String {
                 j += 1;
             }
             if let Some(close_idx) = end {
-                out.push(' ');
                 i = close_idx;
                 continue;
             }
+            break;
         }
 
         // 3b. Typographic quotes “...” and ‘...’, as phones and word processors
@@ -365,6 +374,7 @@ fn strip_quotes_and_code_blocks(text: &str) -> String {
             '\u{2018}' => Some('\u{2019}'),
             _ => None,
         } {
+            out.push_str("\0\n");
             let close = chars[i + 1..].iter().enumerate().position(|(k, &c)| {
                 c == close_quote
                     && !(close_quote == '\u{2019}'
@@ -373,27 +383,31 @@ fn strip_quotes_and_code_blocks(text: &str) -> String {
                             .is_some_and(|next| next.is_alphanumeric()))
             });
             if let Some(offset) = close {
-                out.push(' ');
                 i += offset + 2;
                 continue;
             }
+            break;
         }
 
         // 4. Single quotes '...'
         if chars[i] == '\'' {
             // Check if this is an apostrophe within a word (e.g. don't, can't, user's)
-            let is_apostrophe = (i > 0 && chars[i - 1].is_alphanumeric())
-                && (i + 1 < n && chars[i + 1].is_alphanumeric());
+            let is_apostrophe = i > 0 && chars[i - 1].is_alphanumeric();
             if is_apostrophe {
                 out.push('\'');
                 i += 1;
                 continue;
             }
 
+            out.push_str("\0\n");
             // Otherwise, look for matching closing single quote
             let mut j = i + 1;
             let mut end = None;
-            while j < n && chars[j] != '\n' {
+            while j < n {
+                if chars[j] == '\\' && j + 1 < n {
+                    j += 2;
+                    continue;
+                }
                 if chars[j] == '\'' && !(j + 1 < n && chars[j + 1].is_alphanumeric()) {
                     end = Some(j + 1);
                     break;
@@ -401,10 +415,10 @@ fn strip_quotes_and_code_blocks(text: &str) -> String {
                 j += 1;
             }
             if let Some(close_idx) = end {
-                out.push(' ');
                 i = close_idx;
                 continue;
             }
+            break;
         }
 
         out.push(chars[i]);
@@ -412,6 +426,75 @@ fn strip_quotes_and_code_blocks(text: &str) -> String {
     }
 
     out
+}
+
+/// Fenced and indented code and blockquotes have no directive authority.
+/// Keep lazy quote continuation lines inside the quote until a blank line;
+/// ambiguous quoted prose must not become a hard requirement. This is a narrow
+/// authority filter, not a general Markdown renderer.
+fn strip_markdown_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut fence: Option<(u8, usize)> = None;
+    let mut quoted = false;
+    let mut indented = false;
+    let mut after_blank = true;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        let run = if indent <= 3 {
+            fence_run(trimmed)
+        } else {
+            None
+        };
+        if let Some((marker, count)) = fence {
+            if run.is_some_and(|(found, length)| {
+                found == marker && length >= count && trimmed[length..].trim().is_empty()
+            }) {
+                fence = None;
+                after_blank = true;
+            }
+            out.push('\n');
+            continue;
+        }
+        if line.trim().is_empty() {
+            quoted = false;
+            after_blank = true;
+            out.push('\n');
+            continue;
+        }
+        if (indent <= 3 && trimmed.starts_with('>')) || quoted {
+            quoted = true;
+            indented = false;
+            after_blank = false;
+            out.push('\n');
+            continue;
+        }
+        if (after_blank || indented) && (indent >= 4 || trimmed.starts_with('\t')) {
+            indented = true;
+            out.push('\n');
+            continue;
+        }
+        indented = false;
+        after_blank = false;
+        if let Some((marker, count)) = run
+            && (marker != b'`' || !trimmed[count..].contains('`'))
+        {
+            fence = Some((marker, count));
+            out.push('\n');
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn fence_run(line: &str) -> Option<(u8, usize)> {
+    let marker = *line.as_bytes().first()?;
+    if !matches!(marker, b'`' | b'~') {
+        return None;
+    }
+    let count = line.bytes().take_while(|byte| *byte == marker).count();
+    (count >= 3).then_some((marker, count))
 }
 
 /// Resolve all explicit requirements locally against the visible roster.
@@ -516,6 +599,7 @@ pub fn resolve_explicit_requirements(
 
     // 8. Resolve each positive target against visible roster
     let mut resolved_skills = Vec::new();
+    let mut resolved_ids = HashSet::new();
 
     for target in positive_targets {
         // Try resolution by SkillId first if it parses, otherwise by exact name
@@ -543,7 +627,11 @@ pub fn resolve_explicit_requirements(
                             id.as_str()
                         ),
                     });
-                } else {
+                } else if resolved_ids.insert(id.clone()) {
+                    // An invocation name, an opaque ID and repeated user/CLI
+                    // references can name the same binding. Validate every
+                    // reference, but emit that binding only once. Distinct
+                    // bindings retain their own restrictions and revalidation.
                     let manual_only = kind == InvocationKind::ManualOnly;
                     resolved_skills.push(ResolvedExplicitSkill {
                         id: id.clone(),

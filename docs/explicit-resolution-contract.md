@@ -18,8 +18,10 @@ If any explicit requirement cannot be resolved with certainty (e.g., it is missi
 - Prompt text is bounded by `HOOK_STDIN_BYTES` (1 MiB). Exceeding this limit returns `ExplicitResolutionError::OversizedInput`.
 
 ### Invariant 2: Quoted Examples and Code Blocks Ignored
-- Quoted strings (`"..."`, `'...'`), fenced code blocks (` ```...``` `), and inline code (`` `...` ``) are stripped before directive parsing.
-- Examples mentioned inside quotations or markdown code blocks are never parsed as positive or negative requirements.
+- Straight and typographic quoted strings, Markdown blockquotes (including lazy continuation lines), fenced and indented code blocks, and inline code spans are removed before directive parsing.
+- Backtick and tilde fences respect their opening delimiter length. Inline code spans can cross lines and contain shorter backtick runs. Escaped quote characters remain inside their quoted example.
+- An unfinished quote or code span has no directive authority. Removed examples leave a segment boundary, so `use skill "example" instead` cannot manufacture a requirement for `instead`.
+- Examples mentioned inside these regions are never parsed as positive or negative requirements.
 - English contractions and possessives (e.g., `don't`, `can't`, `it's`, `user's`) are preserved so natural negative directives like `don't use skill X` function correctly.
 
 ### Invariant 3: Multi-Channel Directive Sources
@@ -50,6 +52,7 @@ Explicit requirements and exclusions are aggregated from:
   - **Conflicting**: Subject to opposing directives (`UnresolvedReason::ConflictingDirective`).
 - The entire batch fails with `ExplicitResolutionResult::Unavailable` containing all failure records.
 - No partial lists are returned and no network calls to Jev are made.
+- References that resolve to the same binding (for example, its invocation name and opaque ID) produce one output entry after every reference has been validated. Distinct bindings keep their own invocation restrictions and source revalidation.
 
 ### Invariant 7: Manual-Only Skills
 - Skills restricted with `agent_invocable: false, user_invocable: true` resolve to `InvocationKind::ManualOnly` with `manual_only: true`.
@@ -61,5 +64,5 @@ Explicit requirements and exclusions are aggregated from:
 ## 3. Implementation and Verification
 
 - Implementation: [`src/roster/explicit.rs`](../src/roster/explicit.rs)
-- Unit & Contract Tests: [`tests/roster_contract.rs::local_explicit_resolution`](../tests/roster_contract.rs)
+- Unit & Contract Tests: [`tests/roster_contract.rs::local_explicit_resolution`](../tests/roster_contract.rs) and [`tests/prompt_directive_authority.rs`](../tests/prompt_directive_authority.rs)
 - Contract Boundary: `p2_explicit_resolution` (Assertion ID: `no_network_needed`)
