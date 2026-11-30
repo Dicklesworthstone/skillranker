@@ -1566,12 +1566,26 @@ trace, alarms, and spent alpha. Corrected historical recomputation is descriptiv
 only. Resume inference with fresh prospective units and a fresh allocation unless
 a separately proven revision-aware method is available.
 
+`sr calibrate --monitor monitor.json --apply` retains a cumulative history. Keep the
+original allocations, prospective orders, and applied outcomes unchanged, then
+append finalized outcomes, higher-revision label corrections, or restart steps.
+Repeating the exact applied batch is idempotent. Rewinding history, changing an
+applied allocation, or reusing a family from any earlier declared order is
+rejected, including families whose outcomes were never finalized. Preview checks
+the same retained history without writing state.
+
 The total false-alarm budget is allocated across monitors and restarts in advance.
 A restart does not replenish it. State is bound to the rubric, baseline,
 policy/model cohort, and ordering; missing or corrupt state or an unresolved
 label revision reports `unmonitored`.
 An alarm blocks further policy promotion and recommends the frozen baseline or
-shadow mode. Configuration changes still require the explicit apply path.
+shadow mode. Historical alarms continue to block promotion after a restart.
+Monitor updates and policy promotion share a lock, so promotion cannot pass a
+concurrent alarm. A durable registration receipt distinguishes a monitor that was
+never enabled from one whose retained state was lost; missing registered state,
+corrupt state, and older state without replayable history block further monitoring
+and promotion. Restore the retained state to recover; starting a new batch does
+not reset the budget. Configuration changes still require the explicit apply path.
 
 The absence of an alarm does not establish that the risk ceiling is met, and an
 evidence value is not a posterior probability. The monitor cannot be applied to

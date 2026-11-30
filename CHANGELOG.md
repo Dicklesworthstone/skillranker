@@ -31,6 +31,12 @@
 
 ### Fixed
 
+- Sequential monitoring preserves durable cumulative history across CLI runs,
+  retries, corrections, and fresh epochs. It refuses rewinds, changed allocations,
+  reused task families, corrupt history, and lost registered state; retains spent
+  alpha and historical alarms; and serializes updates with policy promotion.
+  Independent tests cover concurrent writers, recovery, state tampering, and
+  finite persisted evidence after long harmful sequences.
 - Historical inspection reads the selected event's measured need gate, phase,
   and context completeness in the same ledger snapshot as its candidates. The
   terminal and JSON views preserve missing measurements as unknown, reject

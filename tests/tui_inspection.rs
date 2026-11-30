@@ -449,14 +449,24 @@ fn inspection_exposes_only_the_selected_events_retained_stage_measurements() {
 
     let unknown = inspect(&dir, &["--keys", "eq"]);
     assert_eq!(unknown["event_id"], "unknown");
-    for field in ["needs_skill", "phase", "context_complete", "choice_confidence"] {
+    for field in [
+        "needs_skill",
+        "phase",
+        "context_complete",
+        "choice_confidence",
+    ] {
         assert_null(&unknown, field);
     }
 
     // Compatible older schemas must not require or infer newer measurements.
     connection.pragma_update(None, "user_version", 2).unwrap();
     let legacy = inspect(&dir, &["--event", "measured", "--keys", "eq"]);
-    for field in ["needs_skill", "phase", "context_complete", "choice_confidence"] {
+    for field in [
+        "needs_skill",
+        "phase",
+        "context_complete",
+        "choice_confidence",
+    ] {
         assert_null(&legacy, field);
     }
     let version: u32 = connection
@@ -468,7 +478,14 @@ fn inspection_exposes_only_the_selected_events_retained_stage_measurements() {
 #[test]
 fn inspection_rejects_invalid_retained_measurements() {
     let (dir, connection) = initialized_ledger();
-    add_event(&connection, "invalid", "abstain", None, SCOPE, now_ms() - 2_000);
+    add_event(
+        &connection,
+        "invalid",
+        "abstain",
+        None,
+        SCOPE,
+        now_ms() - 2_000,
+    );
     connection
         .execute(
             "INSERT INTO ranking_evidence (event_id, needs_skill, context_complete, phase)
@@ -479,7 +496,11 @@ fn inspection_rejects_invalid_retained_measurements() {
     connection
         .pragma_update(None, "ignore_check_constraints", true)
         .unwrap();
-    for invalid in ["needs_skill = 2.0", "context_complete = 2", "phase = 'invented'"] {
+    for invalid in [
+        "needs_skill = 2.0",
+        "context_complete = 2",
+        "phase = 'invented'",
+    ] {
         connection
             .execute(
                 "UPDATE ranking_evidence SET needs_skill = 0.8, context_complete = 1,

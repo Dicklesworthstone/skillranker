@@ -53,6 +53,9 @@ pub const DEFAULT_MONITOR_TAU: f64 = 0.02;
 /// Fixed three-point alternative grid for the composite-risk supermartingale.
 pub const MONITOR_ALTERNATIVES: [f64; 3] = [0.05, 0.10, 0.20];
 
+/// Corrections and epoch transitions share one bounded retained audit history.
+pub const MAX_MONITOR_OPERATIONS: usize = EVALUATION_CASE_RECORDS.max() * 4;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LearningError {
     OversizedInput {
@@ -739,8 +742,12 @@ impl CalibrationCaseInput {
     /// establish the answers to a different Choice candidate set.
     fn validate_evidence(&self) -> Result<Option<f64>, LearningError> {
         let probability = |value: f64| value.is_finite() && (0.0..=1.0).contains(&value);
-        if self.needs_skill_gate.is_some_and(|value| !probability(value))
-            || self.none_probability.is_some_and(|value| !probability(value))
+        if self
+            .needs_skill_gate
+            .is_some_and(|value| !probability(value))
+            || self
+                .none_probability
+                .is_some_and(|value| !probability(value))
         {
             return Err(LearningError::MalformedInput(
                 "calibration gate and none probability must be finite values in [0, 1]".into(),
@@ -1647,7 +1654,11 @@ fn ensure_private_dir(path: &Path) -> Result<(), LearningError> {
         }
         let meta = fs::symlink_metadata(path)
             .map_err(|e| LearningError::Storage(format!("stat {}: {e}", path.display())))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() || (meta.mode() & 0o077) != 0 {
+        if meta.file_type().is_symlink()
+            || !meta.is_dir()
+            || meta.uid() != nix::unistd::geteuid().as_raw()
+            || (meta.mode() & 0o077) != 0
+        {
             return Err(LearningError::Storage(format!(
                 "directory {} is not owner-only 0700",
                 path.display()
@@ -1952,14 +1963,16 @@ pub fn apply_calibrated_policy(
     let _lock = PolicyMutationLock::acquire(config_path)?;
     // Check if an active sequential monitor has alarmed or been invalidated.
     let monitor_path = state_dir.join("monitor_state.json");
-    if monitor_path.exists() {
-        let state = load_monitor_state(&monitor_path)?;
-        if state.alarm_triggered || state.status == "alarmed" || state.status == "invalidated" {
-            return Err(LearningError::NotPromotable(format!(
-                "sequential risk monitor status is '{}' (alarm_triggered={}); return to baseline/shadow before promoting a policy",
-                state.status, state.alarm_triggered
-            )));
-        }
+    // Serialize this check and policy publication with monitor updates. A
+    // successful monitor apply cannot be overwritten or missed by promotion.
+    let _monitor_lock = PolicyMutationLock::acquire(&monitor_path)?;
+    if let Some(state) = read_optional_monitor_state(&monitor_path)?
+        && state.blocks_promotion()
+    {
+        return Err(LearningError::NotPromotable(format!(
+            "sequential risk monitor status is '{}' (alarm_triggered={}); return to baseline/shadow before promoting a policy",
+            state.status, state.alarm_triggered
+        )));
     }
 
     let base_text = read_configuration_text(config_path)?;
@@ -2148,7 +2161,7 @@ impl CompositeRiskAccumulator {
     }
 
     pub fn with_tau(tau: f64, alpha_monitor: f64) -> Result<Self, LearningError> {
-        if !(0.0..MONITOR_ALTERNATIVES[0]).contains(&tau) || !tau.is_finite() {
+        if !(0.0..MONITOR_ALTERNATIVES[0]).contains(&tau) || !tau.is_finite() || tau == 0.0 {
             return Err(LearningError::MonitorInvalid(
                 "tau must be finite and strictly between 0 and the smallest alternative (0.05)"
                     .into(),
@@ -2157,6 +2170,7 @@ impl CompositeRiskAccumulator {
         if !(0.0..1.0).contains(&alpha_monitor)
             || !alpha_monitor.is_finite()
             || alpha_monitor == 0.0
+            || !alpha_monitor.recip().is_finite()
         {
             return Err(LearningError::MonitorInvalid(
                 "alpha_monitor must be finite in (0, 1)".into(),
@@ -2187,7 +2201,9 @@ impl CompositeRiskAccumulator {
 
     pub fn mixture_e_value(&self) -> f64 {
         let lse = logsumexp(&self.log_e);
-        (lse - (3.0_f64).ln()).exp()
+        // The log accumulator retains the evidence even after the displayable
+        // e-value saturates. Never persist infinity as JSON null after an alarm.
+        (lse - (3.0_f64).ln()).exp().min(f64::MAX)
     }
 
     /// Observe one prospectively ordered composite unit:
@@ -2255,6 +2271,7 @@ pub fn verify_supermartingale_ville_bound(
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct FinalizedMonitorUnit {
     pub unit_id: String,
     pub label_revision: u64,
@@ -2263,6 +2280,7 @@ pub struct FinalizedMonitorUnit {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct HistoricalEpochTrace {
     pub epoch_id: u64,
     pub allocated_alpha: f64,
@@ -2274,7 +2292,27 @@ pub struct HistoricalEpochTrace {
     pub unflagged_units: usize,
 }
 
+/// Retain the prospective definitions and every accepted label revision. The
+/// materialized state is checked by replaying this history before it is trusted.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "operation", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum MonitorOperation {
+    Initialize {
+        alpha_total: f64,
+        first_epoch_alpha: f64,
+        prespecified_order: Vec<String>,
+    },
+    Finalize {
+        unit: FinalizedMonitorUnit,
+    },
+    Restart {
+        new_alpha: f64,
+        prespecified_order: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct MonitorLedgerState {
     pub schema: String,
     pub status: String,
@@ -2292,10 +2330,44 @@ pub struct MonitorLedgerState {
     pub unflagged_units: usize,
     pub prespecified_order: Vec<String>,
     pub next_order_index: usize,
+    /// Latest labels from all epochs; restarting never discards their identity.
     pub finalized_units: BTreeMap<String, FinalizedMonitorUnit>,
     pub historical_epochs: Vec<HistoricalEpochTrace>,
+    /// Includes unfinalized families from prior prospective orders.
+    #[serde(default)]
+    pub retired_unit_ids: BTreeSet<String>,
+    /// Older files without history deserialize but fail validation as unmonitored.
+    #[serde(default)]
+    pub history: Vec<MonitorOperation>,
     pub interpretation_notice: String,
     pub recommended_action: String,
+}
+
+fn validate_monitor_unit_id(id: &str) -> Result<(), LearningError> {
+    if id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+        return Err(LearningError::MonitorInvalid(
+            "monitor unit IDs must be nonempty, control-free, and at most 256 bytes".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_monitor_order(order: &[String]) -> Result<(), LearningError> {
+    if order.is_empty() || order.len() > EVALUATION_CASE_RECORDS.max() {
+        return Err(LearningError::MonitorInvalid(
+            "prespecified_order must contain 1 to 10000 unique unit IDs".into(),
+        ));
+    }
+    let mut unique = BTreeSet::new();
+    for id in order {
+        validate_monitor_unit_id(id)?;
+        if !unique.insert(id) {
+            return Err(LearningError::MonitorInvalid(
+                "prespecified_order contains duplicate unit IDs".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl MonitorLedgerState {
@@ -2311,6 +2383,7 @@ impl MonitorLedgerState {
         }
         if first_epoch_alpha <= 0.0
             || !first_epoch_alpha.is_finite()
+            || !first_epoch_alpha.recip().is_finite()
             || first_epoch_alpha > alpha_total
         {
             return Err(LearningError::AlphaBudgetExhausted {
@@ -2318,19 +2391,12 @@ impl MonitorLedgerState {
                 remaining: format!("{alpha_total:.6}"),
             });
         }
-        if prespecified_order.is_empty() {
-            return Err(LearningError::MonitorInvalid(
-                "prespecified_order must be non-empty".into(),
-            ));
-        }
-        let mut unique = BTreeSet::new();
-        for unit in &prespecified_order {
-            if unit.trim().is_empty() || !unique.insert(unit.as_str()) {
-                return Err(LearningError::MonitorInvalid(
-                    "prespecified_order must contain unique non-empty unit IDs".into(),
-                ));
-            }
-        }
+        validate_monitor_order(&prespecified_order)?;
+        let history = vec![MonitorOperation::Initialize {
+            alpha_total,
+            first_epoch_alpha,
+            prespecified_order: prespecified_order.clone(),
+        }];
         Ok(Self {
             schema: MONITOR_SCHEMA.to_owned(),
             status: "active".to_owned(),
@@ -2350,6 +2416,8 @@ impl MonitorLedgerState {
             next_order_index: 0,
             finalized_units: BTreeMap::new(),
             historical_epochs: Vec::new(),
+            retired_unit_ids: BTreeSet::new(),
+            history,
             interpretation_notice:
                 "E_t is a composite-risk supermartingale e-value, not a posterior probability; absence of alarm is not certification that risk <= tau."
                     .to_owned(),
@@ -2361,40 +2429,99 @@ impl MonitorLedgerState {
         (self.alpha_total - self.alpha_spent).max(0.0)
     }
 
-    /// Finalize a unit or detect a post-finalization label correction.
-    ///
-    /// - Units must arrive in the prespecified prospective order (`prespecified_order[next_order_index]`),
-    ///   unless revising an already-finalized unit.
-    /// - Revising an already-finalized unit with a changed outcome invalidates
-    ///   the current epoch (`status = "invalidated"`), preserves historical
-    ///   trace/alarms and nonrefundable `alpha_spent`, and suspends inference
-    ///   until `restart_epoch` allocates fresh remaining alpha.
-    pub fn record_unit(&mut self, unit: FinalizedMonitorUnit) -> Result<(), LearningError> {
-        if let Some(existing) = self.finalized_units.get(&unit.unit_id) {
-            if unit.label_revision < existing.label_revision {
-                return Err(LearningError::MonitorInvalid(format!(
-                    "stale label_revision {} < {} for unit {}",
-                    unit.label_revision, existing.label_revision, unit.unit_id
-                )));
+    pub fn blocks_promotion(&self) -> bool {
+        self.status != "active"
+            || self.alarm_triggered
+            || self
+                .historical_epochs
+                .iter()
+                .any(|epoch| epoch.alarm_triggered)
+    }
+
+    fn history_has_capacity(&self) -> Result<(), LearningError> {
+        if self.history.len() >= MAX_MONITOR_OPERATIONS {
+            return Err(LearningError::MonitorInvalid(
+                "monitor history limit reached; retain the audit history and suspend monitoring"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn archive_current_epoch(&mut self, status: &str) {
+        if let Some(epoch) = self
+            .historical_epochs
+            .iter_mut()
+            .find(|epoch| epoch.epoch_id == self.current_epoch)
+        {
+            if status == "invalidated" {
+                epoch.status = status.to_owned();
             }
-            if unit.label_revision == existing.label_revision
-                && unit.judged_harm == existing.judged_harm
-                && unit.unresolved == existing.unresolved
-            {
+            return;
+        }
+        self.historical_epochs.push(HistoricalEpochTrace {
+            epoch_id: self.current_epoch,
+            allocated_alpha: self.current_epoch_alpha,
+            status: status.to_owned(),
+            final_e_value: self.e_value,
+            alarm_triggered: self.alarm_triggered,
+            judged_harm_units: self.judged_harm_units,
+            unresolved_units: self.unresolved_units,
+            unflagged_units: self.unflagged_units,
+        });
+    }
+
+    fn epoch_for_unit(&self, unit_id: &str) -> Option<u64> {
+        let mut epoch = 0_u64;
+        for operation in &self.history {
+            let order = match operation {
+                MonitorOperation::Initialize {
+                    prespecified_order, ..
+                }
+                | MonitorOperation::Restart {
+                    prespecified_order, ..
+                } => {
+                    epoch += 1;
+                    prespecified_order
+                }
+                MonitorOperation::Finalize { .. } => continue,
+            };
+            if order.iter().any(|id| id == unit_id) {
+                return Some(epoch);
+            }
+        }
+        None
+    }
+
+    /// A repeated identical label is idempotent. Corrections require a newer
+    /// revision and invalidate inference without replacing the original trace.
+    /// A correction to an archived epoch also suspends the current monitor.
+    pub fn record_unit(&mut self, unit: FinalizedMonitorUnit) -> Result<(), LearningError> {
+        validate_monitor_unit_id(&unit.unit_id)?;
+        if let Some(existing) = self.finalized_units.get(&unit.unit_id) {
+            if unit == *existing {
                 return Ok(());
             }
-            // Post-finalization correction invalidates the current epoch without refunding alpha.
-            self.historical_epochs.push(HistoricalEpochTrace {
-                epoch_id: self.current_epoch,
-                allocated_alpha: self.current_epoch_alpha,
-                status: "invalidated".to_owned(),
-                final_e_value: self.e_value,
-                alarm_triggered: self.alarm_triggered,
-                judged_harm_units: self.judged_harm_units,
-                unresolved_units: self.unresolved_units,
-                unflagged_units: self.unflagged_units,
-            });
-            self.finalized_units.insert(unit.unit_id.clone(), unit);
+            if unit.label_revision <= existing.label_revision {
+                return Err(LearningError::MonitorInvalid(
+                    "a changed finalized label requires a strictly newer label_revision".into(),
+                ));
+            }
+            self.history_has_capacity()?;
+            let epoch_id = self.epoch_for_unit(&unit.unit_id).ok_or_else(|| {
+                LearningError::MonitorInvalid("finalized unit has no prospective epoch".into())
+            })?;
+            if let Some(epoch) = self
+                .historical_epochs
+                .iter_mut()
+                .find(|epoch| epoch.epoch_id == epoch_id)
+            {
+                epoch.status = "invalidated".to_owned();
+            }
+            self.archive_current_epoch("invalidated");
+            self.finalized_units
+                .insert(unit.unit_id.clone(), unit.clone());
+            self.history.push(MonitorOperation::Finalize { unit });
             self.status = "invalidated".to_owned();
             self.recommended_action =
                 "epoch_invalidated_by_post_finalization_correction; allocate_new_epoch_for_prospective_units"
@@ -2417,11 +2544,11 @@ impl MonitorLedgerState {
                 )
             })?;
         if &unit.unit_id != expected_unit {
-            return Err(LearningError::MonitorInvalid(format!(
-                "out-of-order unit finalization: expected {}, got {}",
-                expected_unit, unit.unit_id
-            )));
+            return Err(LearningError::MonitorInvalid(
+                "unit finalization does not match the prespecified prospective order".into(),
+            ));
         }
+        self.history_has_capacity()?;
 
         let mut acc = CompositeRiskAccumulator {
             tau: self.tau,
@@ -2443,58 +2570,69 @@ impl MonitorLedgerState {
             self.recommended_action =
                 "block_promotion_and_return_to_baseline_or_shadow_via_explicit_apply".to_owned();
         }
-        self.finalized_units.insert(unit.unit_id.clone(), unit);
+        self.finalized_units
+            .insert(unit.unit_id.clone(), unit.clone());
+        self.history.push(MonitorOperation::Finalize { unit });
         self.next_order_index += 1;
         Ok(())
     }
 
-    /// Start a new prospective epoch with a fresh nonrefundable slice of the
-    /// remaining total alpha budget (`alpha_spent + new_alpha <= alpha_total`).
-    /// Never refunds previously spent alpha or erases historical alarms.
+    /// Allocate new alpha without refunding earlier epochs. Every family in the
+    /// new prospective order must be new, including those not yet finalized in
+    /// prior orders. Restarting preserves old labels, corrections and alarms.
     pub fn start_new_epoch(
         &mut self,
         new_alpha: f64,
         prespecified_order: Vec<String>,
     ) -> Result<(), LearningError> {
-        if new_alpha <= 0.0 || !new_alpha.is_finite() {
+        if new_alpha <= 0.0 || !new_alpha.is_finite() || !new_alpha.recip().is_finite() {
             return Err(LearningError::MonitorInvalid(
-                "new_alpha must be positive and finite".into(),
+                "new_alpha must be positive with a finite alarm threshold".into(),
             ));
         }
         let next_spent = self.alpha_spent + new_alpha;
-        if next_spent > self.alpha_total + 1e-15 {
+        if self.remaining_alpha() <= 0.0
+            || next_spent <= self.alpha_spent
+            || next_spent > self.alpha_total + 4.0 * f64::EPSILON * self.alpha_total
+        {
             return Err(LearningError::AlphaBudgetExhausted {
                 requested: format!("{new_alpha:.6}"),
                 remaining: format!("{:.6}", self.remaining_alpha()),
             });
         }
-        if prespecified_order.is_empty() {
+        validate_monitor_order(&prespecified_order)?;
+        if self.retired_unit_ids.len() + self.prespecified_order.len() + prespecified_order.len()
+            > EVALUATION_CASE_RECORDS.max()
+        {
             return Err(LearningError::MonitorInvalid(
-                "new epoch prespecified_order must be non-empty".into(),
+                "monitor prospective family limit reached; retain history and suspend monitoring"
+                    .into(),
             ));
         }
-        let mut unique = BTreeSet::new();
-        for unit in &prespecified_order {
-            if unit.trim().is_empty() || !unique.insert(unit.as_str()) {
-                return Err(LearningError::MonitorInvalid(
-                    "new epoch prespecified_order must contain unique non-empty unit IDs".into(),
-                ));
-            }
+        let current_ids: BTreeSet<_> = self.prespecified_order.iter().collect();
+        if prespecified_order
+            .iter()
+            .any(|id| self.retired_unit_ids.contains(id) || current_ids.contains(id))
+        {
+            return Err(LearningError::MonitorInvalid(
+                "a new epoch requires fresh families absent from every previous prospective order"
+                    .into(),
+            ));
         }
-        if self.status != "invalidated" {
-            self.historical_epochs.push(HistoricalEpochTrace {
-                epoch_id: self.current_epoch,
-                allocated_alpha: self.current_epoch_alpha,
-                status: self.status.clone(),
-                final_e_value: self.e_value,
-                alarm_triggered: self.alarm_triggered,
-                judged_harm_units: self.judged_harm_units,
-                unresolved_units: self.unresolved_units,
-                unflagged_units: self.unflagged_units,
-            });
-        }
-        self.current_epoch += 1;
-        self.alpha_spent = next_spent;
+        self.history_has_capacity()?;
+        let next_epoch = self.current_epoch.checked_add(1).ok_or_else(|| {
+            LearningError::MonitorInvalid("monitor epoch counter overflow".into())
+        })?;
+        let status = self.status.clone();
+        self.archive_current_epoch(&status);
+        self.retired_unit_ids
+            .extend(self.prespecified_order.iter().cloned());
+        self.history.push(MonitorOperation::Restart {
+            new_alpha,
+            prespecified_order: prespecified_order.clone(),
+        });
+        self.current_epoch = next_epoch;
+        self.alpha_spent = next_spent.min(self.alpha_total);
         self.current_epoch_alpha = new_alpha;
         self.status = "active".to_owned();
         self.log_e = [0.0; 3];
@@ -2506,29 +2644,301 @@ impl MonitorLedgerState {
         self.unflagged_units = 0;
         self.prespecified_order = prespecified_order;
         self.next_order_index = 0;
-        self.finalized_units.clear();
-        self.recommended_action = "none".to_owned();
+        self.recommended_action = if self.blocks_promotion() {
+            "historical_alarm_retained; return_to_baseline_or_shadow_via_explicit_apply"
+        } else {
+            "none"
+        }
+        .to_owned();
+        Ok(())
+    }
+
+    /// Validate counters, schema, labels, all epoch allocations and numerical
+    /// state against the retained operations. Missing legacy history is unknown
+    /// evidence, never permission to start with a clean allowance.
+    pub fn validate(&self) -> Result<(), LearningError> {
+        if self.history.is_empty() || self.history.len() > MAX_MONITOR_OPERATIONS {
+            return Err(LearningError::MonitorInvalid(
+                "monitor state has missing or oversized audit history; monitoring is unestablished"
+                    .into(),
+            ));
+        }
+        let Some(MonitorOperation::Initialize {
+            alpha_total,
+            first_epoch_alpha,
+            prespecified_order,
+        }) = self.history.first()
+        else {
+            return Err(LearningError::MonitorInvalid(
+                "monitor audit history has no initial prospective definition".into(),
+            ));
+        };
+        let mut replay =
+            Self::initialize(*alpha_total, *first_epoch_alpha, prespecified_order.clone())?;
+        for operation in self.history.iter().skip(1) {
+            match operation {
+                MonitorOperation::Finalize { unit } => replay.record_unit(unit.clone())?,
+                MonitorOperation::Restart {
+                    new_alpha,
+                    prespecified_order,
+                } => replay.start_new_epoch(*new_alpha, prespecified_order.clone())?,
+                MonitorOperation::Initialize { .. } => {
+                    return Err(LearningError::MonitorInvalid(
+                        "monitor history cannot reset its initial allocation".into(),
+                    ));
+                }
+            }
+        }
+        if replay != *self {
+            return Err(LearningError::MonitorInvalid(
+                "monitor state does not match its retained audit history".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_extension_of(&self, previous: &Self) -> Result<(), LearningError> {
+        if !self.history.starts_with(&previous.history) {
+            return Err(LearningError::MonitorInvalid(
+                "monitor batch rewinds or changes applied history; append new units, corrections, or epochs to the original batch"
+                    .into(),
+            ));
+        }
         Ok(())
     }
 }
 
+/// Read only owner-owned private regular files without following a final symlink
+/// or blocking on a FIFO. Missing files and invalid existing files stay distinct.
+fn read_monitor_bytes(path: &Path) -> Result<Option<Vec<u8>>, LearningError> {
+    read_private_monitor_bytes(path, EVALUATION_DATASET_BYTES.max())
+}
+
+fn read_private_monitor_bytes(path: &Path, max: usize) -> Result<Option<Vec<u8>>, LearningError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // A dangling link is existing invalid state, not a missing monitor.
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(LearningError::Storage(format!(
+                "stat monitor state: {error}"
+            )));
+        }
+        Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
+            return Err(LearningError::Storage(
+                "monitor state must be a regular file without symlinks".into(),
+            ));
+        }
+        Ok(_) => {}
+    }
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            return Err(LearningError::Storage(format!(
+                "open monitor state: {error}"
+            )));
+        }
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| LearningError::Storage(error.to_string()))?;
+    if !metadata.is_file()
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+    {
+        return Err(LearningError::Storage(
+            "monitor state must be an owner-only regular file with one link".into(),
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| LearningError::Storage("monitor state has no parent directory".into()))?;
+    let parent_meta =
+        fs::symlink_metadata(parent).map_err(|error| LearningError::Storage(error.to_string()))?;
+    if !parent_meta.is_dir()
+        || parent_meta.file_type().is_symlink()
+        || parent_meta.uid() != nix::unistd::geteuid().as_raw()
+        || parent_meta.mode() & 0o077 != 0
+    {
+        return Err(LearningError::Storage(
+            "monitor state directory must be owner-only".into(),
+        ));
+    }
+    if metadata.len() > max as u64 {
+        return Err(LearningError::MonitorInvalid(
+            "monitor state exceeds the retained history byte limit".into(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| LearningError::Storage(format!("read monitor state: {error}")))?;
+    if bytes.len() > max {
+        return Err(LearningError::OversizedInput {
+            len: bytes.len(),
+            max,
+        });
+    }
+    Ok(Some(bytes))
+}
+
+fn decode_monitor_state(bytes: &[u8]) -> Result<MonitorLedgerState, LearningError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| LearningError::MonitorInvalid("monitor state is not UTF-8".into()))?;
+    let val = strict_json(text).map_err(|_| {
+        LearningError::MonitorInvalid("corrupt or duplicate-key monitor state".into())
+    })?;
+    let state: MonitorLedgerState = serde_json::from_value(val).map_err(|error| {
+        LearningError::MonitorInvalid(format!("invalid monitor state schema: {error}"))
+    })?;
+    state.validate()?;
+    Ok(state)
+}
+
+const MONITOR_REGISTRATION: &[u8] = b"sr.monitor.registered.v1\n";
+
+fn monitor_is_registered(path: &Path) -> Result<bool, LearningError> {
+    match read_private_monitor_bytes(&path.with_extension("monitor-required"), 256)? {
+        None => Ok(false),
+        Some(bytes) if bytes == MONITOR_REGISTRATION => Ok(true),
+        Some(_) => Err(LearningError::MonitorInvalid(
+            "monitor registration is corrupt or incompatible; monitoring is unestablished".into(),
+        )),
+    }
+}
+
+fn read_optional_monitor_state(path: &Path) -> Result<Option<MonitorLedgerState>, LearningError> {
+    let registered = monitor_is_registered(path)?;
+    match read_monitor_bytes(path)? {
+        Some(bytes) => decode_monitor_state(&bytes).map(Some),
+        None if registered => Err(LearningError::MonitorInvalid(
+            "registered monitor history is missing; restore retained state before monitoring or promotion"
+                .into(),
+        )),
+        None => Ok(None),
+    }
+}
+
+/// Registration distinguishes first use from lost history. It is written only
+/// after a durable valid state, before apply can report success; an interrupted
+/// registration is completed on retry without replacing that retained state.
+fn register_monitor_state(path: &Path) -> Result<(), LearningError> {
+    if !monitor_is_registered(path)? {
+        crate::storage::export_private_atomic(
+            &path.with_extension("monitor-required"),
+            MONITOR_REGISTRATION,
+            crate::storage::ExportConfig { max_bytes: 256 },
+        )
+        .map_err(|error| LearningError::Storage(error.to_string()))?;
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| LearningError::Storage("monitor state has no parent directory".into()))?;
+    sync_monitor_directory(parent)
+}
+
+fn sync_monitor_directory(path: &Path) -> Result<(), LearningError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| LearningError::Storage(format!("sync monitor directory: {error}")))
+}
+
+/// Cooperating writers and policy promotion share the monitor lock. The final
+/// content check detects external edits observed before replacement; rename is
+/// not a compare-and-swap operation against noncooperating external editors.
 pub fn save_monitor_state(path: &Path, state: &MonitorLedgerState) -> Result<(), LearningError> {
-    let bytes =
-        serde_json::to_vec_pretty(state).map_err(|e| LearningError::Storage(e.to_string()))?;
-    write_private_atomic(path, &bytes)
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    state.validate()?;
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|error| LearningError::Storage(error.to_string()))?;
+    if bytes.len() > EVALUATION_DATASET_BYTES.max() {
+        return Err(LearningError::OversizedInput {
+            len: bytes.len(),
+            max: EVALUATION_DATASET_BYTES.max(),
+        });
+    }
+    let _lock = PolicyMutationLock::acquire(path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| LearningError::Storage("monitor state has no parent directory".into()))?;
+    let registered = monitor_is_registered(path)?;
+    let previous_bytes = read_monitor_bytes(path)?;
+    if registered && previous_bytes.is_none() {
+        return Err(LearningError::MonitorInvalid(
+            "registered monitor history is missing; refusing to reset spent alpha".into(),
+        ));
+    }
+    if let Some(previous_bytes) = &previous_bytes {
+        let previous = decode_monitor_state(previous_bytes)?;
+        state.require_extension_of(&previous)?;
+        if state == &previous {
+            return register_monitor_state(path);
+        }
+    } else {
+        // First publication is no-clobber, including against an uncoordinated
+        // creator that races the missing-file read.
+        crate::storage::export_private_atomic(
+            path,
+            &bytes,
+            crate::storage::ExportConfig {
+                max_bytes: EVALUATION_DATASET_BYTES.max(),
+            },
+        )
+        .map_err(|error| LearningError::Storage(error.to_string()))?;
+        return register_monitor_state(path);
+    }
+
+    let tmp = parent.join(format!(
+        ".sr-monitor-{}-{}.tmp",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(&tmp)
+        .map_err(|error| LearningError::Storage(format!("create monitor temporary: {error}")))?;
+    let result = (|| {
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| LearningError::Storage(format!("write monitor state: {error}")))?;
+        if read_monitor_bytes(path)? != previous_bytes {
+            return Err(LearningError::MonitorInvalid(
+                "monitor state changed before publication; retry from the retained history".into(),
+            ));
+        }
+        fs::rename(&tmp, path)
+            .map_err(|error| LearningError::Storage(format!("publish monitor state: {error}")))?;
+        register_monitor_state(path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 pub fn load_monitor_state(path: &Path) -> Result<MonitorLedgerState, LearningError> {
-    let text =
-        read_bounded_regular_file_string(path, EVALUATION_DATASET_BYTES.max(), "monitor state")?;
-    let val = strict_json(&text).map_err(|_| {
-        LearningError::MonitorInvalid("corrupt or duplicate-key monitor state".into())
-    })?;
-    serde_json::from_value(val)
-        .map_err(|e| LearningError::MonitorInvalid(format!("invalid monitor state schema: {e}")))
+    read_optional_monitor_state(path)?.ok_or_else(|| {
+        LearningError::Storage("monitor state is missing; monitoring is unestablished".into())
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MonitorRestartStep {
     pub new_alpha: f64,
     pub prespecified_order: Vec<String>,
@@ -2537,6 +2947,7 @@ pub struct MonitorRestartStep {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MonitorBatchInput {
     pub schema_version: u32,
     pub alpha_total: f64,
@@ -2564,13 +2975,28 @@ pub fn run_monitor_from_bytes(
     let text = std::str::from_utf8(bytes)
         .map_err(|_| LearningError::MalformedInput("monitor input is not UTF-8".into()))?;
     let val = strict_json(text)?;
-    let input: MonitorBatchInput = serde_json::from_value(val)
-        .map_err(|e| LearningError::MalformedInput(format!("invalid monitor batch schema: {e}")))?;
+    let input: MonitorBatchInput = serde_json::from_value(val).map_err(|error| {
+        LearningError::MalformedInput(format!("invalid monitor batch schema: {error}"))
+    })?;
     if input.schema_version != 1 {
         return Err(LearningError::MalformedInput(format!(
             "unsupported monitor batch schema_version {}",
             input.schema_version
         )));
+    }
+    let operation_count =
+        input
+            .restarts
+            .iter()
+            .fold(1_usize.checked_add(input.units.len()), |total, restart| {
+                total
+                    .and_then(|total| total.checked_add(1))
+                    .and_then(|total| total.checked_add(restart.units.len()))
+            });
+    if operation_count.is_none_or(|count| count > MAX_MONITOR_OPERATIONS) {
+        return Err(LearningError::MonitorInvalid(
+            "monitor batch exceeds the bounded operation history".into(),
+        ));
     }
     let mut state = MonitorLedgerState::initialize(
         input.alpha_total,
@@ -2586,6 +3012,12 @@ pub fn run_monitor_from_bytes(
             state.record_unit(unit)?;
         }
     }
+    let monitor_path = state_dir.join("monitor_state.json");
+    // Preview uses exactly the same retained-history contract without creating
+    // a directory, lock, or state file. Apply rechecks under its publication lock.
+    if let Some(previous) = read_optional_monitor_state(&monitor_path)? {
+        state.require_extension_of(&previous)?;
+    }
     let ville_verification = if let Some(horizon) = input.ville_horizon {
         let (prob, holds) =
             verify_supermartingale_ville_bound(horizon, state.tau, state.current_epoch_alpha)?;
@@ -2600,14 +3032,15 @@ pub fn run_monitor_from_bytes(
         None
     };
     if apply {
-        let monitor_path = state_dir.join("monitor_state.json");
         save_monitor_state(&monitor_path, &state)?;
     }
+    let promotion_blocked = state.blocks_promotion();
     let mut out =
-        serde_json::to_value(&state).map_err(|e| LearningError::Storage(e.to_string()))?;
+        serde_json::to_value(&state).map_err(|error| LearningError::Storage(error.to_string()))?;
     if let Some(obj) = out.as_object_mut() {
         obj.insert("applied".into(), json!(apply));
         obj.insert("remaining_alpha".into(), json!(state.remaining_alpha()));
+        obj.insert("promotion_blocked".into(), json!(promotion_blocked));
         obj.insert("ville_verification".into(), json!(ville_verification));
     }
     Ok(out)
