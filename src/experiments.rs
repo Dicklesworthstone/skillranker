@@ -739,6 +739,8 @@ pub struct TuiState {
     pub reason: String,
     pub phase: Option<String>,
     pub needs_skill: Option<f64>,
+    #[serde(default)]
+    pub context_complete: Option<bool>,
     pub choice_confidence: Option<f64>,
     pub freshness: String,
     pub watch_enabled: bool,
@@ -765,6 +767,7 @@ impl TuiState {
             reason: "no-recorded-ranking".into(),
             phase: None,
             needs_skill: None,
+            context_complete: None,
             choice_confidence: None,
             freshness: "unknown".into(),
             watch_enabled: false,
@@ -803,11 +806,16 @@ impl TuiState {
         }
         if self.show_evidence && cap >= 5 {
             lines.push(format!(
-                "Event={} recorded_at={} reason={}",
+                "Event={} recorded_at={} reason={} context={}",
                 clean(self.event_id.as_deref().unwrap_or("unknown")),
                 self.recorded_at_unix_ms
                     .map_or_else(|| "unknown".into(), |time| time.to_string()),
                 clean(&self.reason),
+                match self.context_complete {
+                    Some(true) => "complete",
+                    Some(false) => "incomplete",
+                    None => "unknown",
+                },
             ));
         }
         let body_slots = cap.saturating_sub(lines.len() + 1);
@@ -936,6 +944,7 @@ impl TuiState {
         self.recorded_at_unix_ms = None;
         self.phase = None;
         self.needs_skill = None;
+        self.context_complete = None;
         self.choice_confidence = None;
         self.candidates = new_candidates;
         self.freshness = "unverified-update".into();
@@ -1027,6 +1036,7 @@ pub(crate) fn tui_session_document(
         "reason": state.reason,
         "phase": state.phase,
         "needs_skill": state.needs_skill,
+        "context_complete": state.context_complete,
         "choice_confidence": state.choice_confidence,
         "freshness": state.freshness,
         "row_count": rendered_lines.len(),

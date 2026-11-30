@@ -49,6 +49,7 @@ fn empty_history_never_becomes_a_sample_recommendation() {
         assert!(output["event_id"].is_null());
         assert!(output["phase"].is_null());
         assert!(output["needs_skill"].is_null());
+        assert!(output["context_complete"].is_null());
         assert!(output["choice_confidence"].is_null());
         assert!(output["selected_skill"].is_null());
         assert!(output["candidates"].as_array().unwrap().is_empty());

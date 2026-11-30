@@ -219,6 +219,7 @@ fn final_rerank_positions_select_exact_recorded_bindings_and_preserve_unknown_me
         "selected_skill",
         "phase",
         "needs_skill",
+        "context_complete",
         "choice_confidence",
         "terminal_state_restored",
     ] {
@@ -389,6 +390,111 @@ fn missing_mismatched_ineligible_or_ambiguous_snapshot_members_never_become_sele
             .code(),
         Some(9),
     );
+}
+
+#[test]
+fn inspection_exposes_only_the_selected_events_retained_stage_measurements() {
+    let (dir, connection) = initialized_ledger();
+    let timestamp = now_ms() - 2_000;
+    for (id, offset) in [("measured", 0), ("partial", 1), ("unknown", 2)] {
+        add_event(&connection, id, "abstain", None, SCOPE, timestamp + offset);
+    }
+    connection
+        .execute(
+            "INSERT INTO ranking_evidence (event_id, needs_skill, context_complete, phase)
+             VALUES ('measured', 0.8, 1, 'debugging'), ('partial', 0.4, 0, NULL)",
+            [],
+        )
+        .unwrap();
+
+    let measured = inspect(&dir, &["--event", "measured", "--keys", "eq"]);
+    assert_eq!(measured["needs_skill"], 0.8);
+    assert_eq!(measured["phase"], "debugging");
+    assert_eq!(measured["context_complete"], true);
+    // Neither a retained gate nor a final decision establishes confidence.
+    assert_null(&measured, "choice_confidence");
+    assert!(
+        measured["rendered_lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| {
+                line.as_str()
+                    .unwrap()
+                    .contains("Recorded gate=0.80 choice_confidence=unknown")
+            })
+    );
+    assert!(
+        measured["rendered_lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line.as_str().unwrap().contains("context=complete"))
+    );
+    assert_eq!(measured["historical"], true);
+    assert_eq!(measured["actionable"], false);
+    assert!(measured["candidates"].as_array().unwrap().is_empty());
+
+    let partial = inspect(&dir, &["--event", "partial", "--keys", "eq"]);
+    assert_eq!(partial["needs_skill"], 0.4);
+    assert_eq!(partial["context_complete"], false);
+    assert_null(&partial, "phase");
+    assert!(
+        partial["rendered_lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line.as_str().unwrap().contains("context=incomplete"))
+    );
+
+    let unknown = inspect(&dir, &["--keys", "eq"]);
+    assert_eq!(unknown["event_id"], "unknown");
+    for field in ["needs_skill", "phase", "context_complete", "choice_confidence"] {
+        assert_null(&unknown, field);
+    }
+
+    // Compatible older schemas must not require or infer newer measurements.
+    connection.pragma_update(None, "user_version", 2).unwrap();
+    let legacy = inspect(&dir, &["--event", "measured", "--keys", "eq"]);
+    for field in ["needs_skill", "phase", "context_complete", "choice_confidence"] {
+        assert_null(&legacy, field);
+    }
+    let version: u32 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 2, "inspection must not migrate the ledger");
+}
+
+#[test]
+fn inspection_rejects_invalid_retained_measurements() {
+    let (dir, connection) = initialized_ledger();
+    add_event(&connection, "invalid", "abstain", None, SCOPE, now_ms() - 2_000);
+    connection
+        .execute(
+            "INSERT INTO ranking_evidence (event_id, needs_skill, context_complete, phase)
+             VALUES ('invalid', 0.8, 1, 'debugging')",
+            [],
+        )
+        .unwrap();
+    connection
+        .pragma_update(None, "ignore_check_constraints", true)
+        .unwrap();
+    for invalid in ["needs_skill = 2.0", "context_complete = 2", "phase = 'invented'"] {
+        connection
+            .execute(
+                "UPDATE ranking_evidence SET needs_skill = 0.8, context_complete = 1,
+                 phase = 'debugging' WHERE event_id = 'invalid'",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(&format!("UPDATE ranking_evidence SET {invalid}"), [])
+            .unwrap();
+        let output = run(&dir, &["--event", "invalid", "--keys", "eq"]);
+        assert_eq!(output.status.code(), Some(9), "{invalid}");
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["error"]["kind"], "storage-failure", "{value}");
+    }
 }
 
 #[test]

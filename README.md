@@ -1844,8 +1844,9 @@ sr tui --dir /path/to/ledger --event EVENT_ID
 ```
 
 The viewer uses the controlling terminal and stays open until you select a
-historical reference or exit. It shows the recorded decision, relative rank
-score, fit, source, event identity, and timestamp. Unrecorded metrics display
+historical reference or exit. It shows the recorded decision, measured need gate,
+task phase, relative rank score, fit, source, event identity, and timestamp.
+The evidence view also shows recorded context completeness. Unrecorded metrics display
 as `unknown` and remain `null` in JSON. Empty history, abstentions, and unavailable
 decisions have no selectable candidates. The default location is the platform
 ledger; `--dir` selects another initialized ledger.
@@ -1855,7 +1856,7 @@ ledger; `--dir` selects another initialized ledger.
 | `1`–`5` | Select that recorded rank when a complete retained snapshot uniquely binds its skill, invocation name, and revision |
 | `r` | Reread the latest retained decision in the selected session and branch |
 | `w` | Toggle polling of recorded history, with at least five seconds between refreshes |
-| `e` | Include recorded event identity, timestamp, and decision reason |
+| `e` | Include recorded event identity, timestamp, decision reason, and context completeness |
 | `q` / Escape | Exit the viewer |
 
 An explicit `--event` selects the initial retained event and establishes the

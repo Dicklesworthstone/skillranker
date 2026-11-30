@@ -1945,6 +1945,9 @@ fn load_tui_state_from_ledger(
             state.recorded_at_unix_ms = Some(record.recorded_at_unix_ms);
             state.decision = record.decision;
             state.reason = record.reason;
+            state.phase = record.evidence.phase;
+            state.needs_skill = record.evidence.needs_skill;
+            state.context_complete = record.evidence.context_complete;
             state.freshness = "historical-recorded".into();
             state.candidates = record
                 .candidates
@@ -4610,9 +4613,9 @@ fn eval_calibration_export_command(
     let prepared =
         crate::evaluation::calibration::prepare_calibration_export(cases, labels, replays, clock)
             .map_err(|err| {
-                let kind = err.kind();
-                (kind.exit_code() as u8, kind.as_str(), err.to_string())
-            })?;
+            let kind = err.kind();
+            (kind.exit_code() as u8, kind.as_str(), err.to_string())
+        })?;
     timely(clock)?;
     let bytes = prepared.encoded_artifact().map_err(|err| {
         let kind = err.kind();

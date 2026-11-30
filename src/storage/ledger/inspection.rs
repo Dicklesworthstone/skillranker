@@ -3,8 +3,9 @@
 
 use super::{
     DEFAULT_RETENTION_MS, LedgerAccess, LedgerLocation, LedgerOpen, LedgerStore,
-    MAX_SNAPSHOT_METADATA_BYTES, SnapshotMember, StoreError, bounded_metadata, check_stamp,
-    check_work, open_blocking, read_snapshot, refresh_busy_limit, validated_snapshot,
+    MAX_SNAPSHOT_METADATA_BYTES, RANKING_EVIDENCE_SCHEMA_VERSION, RankingEvidence, SnapshotMember,
+    StoreError, bounded_metadata, check_stamp, check_work, open_blocking, read_snapshot,
+    refresh_busy_limit, validated_snapshot,
 };
 use crate::blocking::{BlockingLeafKind, run_blocking_leaf};
 use crate::runtime::{EntryClock, ProcessInvocation};
@@ -44,6 +45,7 @@ pub struct RankingInspection {
     pub recorded_at_unix_ms: u64,
     pub decision: String,
     pub reason: String,
+    pub evidence: RankingEvidence,
     pub candidates: Vec<InspectionCandidate>,
 }
 
@@ -201,6 +203,37 @@ impl LedgerStore {
             )
             .optional()?;
         let result = if let Some((id, recorded_at, decision, reason, snapshot_id, scope)) = event {
+            // Read the measurements in the same snapshot as the selected event.
+            // Older compatible ledgers and events without retained measurements
+            // stay unknown; a decision or candidate score cannot replace them.
+            let schema_version: u32 =
+                snapshot.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            let evidence = if schema_version >= RANKING_EVIDENCE_SCHEMA_VERSION {
+                snapshot
+                    .query_row(
+                        "SELECT needs_skill, context_complete, phase
+                         FROM ranking_evidence WHERE event_id = ?1",
+                        [&id],
+                        |row| {
+                            let context_complete = match row.get::<_, Option<i64>>(1)? {
+                                None => None,
+                                Some(0) => Some(false),
+                                Some(1) => Some(true),
+                                Some(_) => return Err(rusqlite::Error::InvalidQuery),
+                            };
+                            Ok(RankingEvidence {
+                                needs_skill: probability(row, 0)?,
+                                context_complete,
+                                phase: optional_text(row, 2, 32)?,
+                            })
+                        },
+                    )
+                    .optional()?
+                    .unwrap_or_default()
+            } else {
+                RankingEvidence::default()
+            };
+            evidence.validate()?;
             let stage = match decision.as_str() {
                 "ranked" => Some("rerank"),
                 "explicit" => Some("wide"),
@@ -287,6 +320,7 @@ impl LedgerStore {
                 recorded_at_unix_ms: recorded_at,
                 decision,
                 reason,
+                evidence,
                 candidates,
             })
         } else {

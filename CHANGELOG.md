@@ -31,6 +31,10 @@
 
 ### Fixed
 
+- Historical inspection reads the selected event's measured need gate, phase,
+  and context completeness in the same ledger snapshot as its candidates. The
+  terminal and JSON views preserve missing measurements as unknown, reject
+  corrupt evidence, and read older compatible ledgers without migrating them.
 - Calibration refuses a new promotion when the active managed policy differs
   from the baseline actually evaluated, preserving existing revision retries and
   recovery. A result that only beats the default cannot silently replace a
