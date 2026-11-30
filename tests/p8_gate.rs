@@ -11,7 +11,8 @@ mod support;
 use serde_json::{Value, json};
 use skillranker::learning::{
     CURRENT_PRIOR_POLICY_VERSION, CalibrationArtifact, CalibrationCandidateInput,
-    CalibrationCaseInput, CalibrationSplit, FinalizedMonitorUnit, MonitorBatchInput,
+    CalibrationCaseInput, CalibrationSplit, FinalizedMonitorUnit, MONITOR_ENDPOINT,
+    MONITOR_UNIT_DEFINITION, ManagedRankingPolicy, MonitorBatchInput, MonitorCohort,
     MonitorRestartStep, PriorJudgmentRecord, PriorTrainingCaseBinding,
 };
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -327,10 +328,25 @@ fn all_p8_contracts_verified() {
     // 4. Run sequential composite-risk monitor with Ville bound verification and nonrefundable restart.
     let mon_path = home.root.join("workspace/monitor-batch.json");
     let mon_input = MonitorBatchInput {
-        schema_version: 1,
+        schema_version: 2,
         alpha_total: 0.05,
         first_epoch_alpha: 0.03,
         prespecified_order: vec!["u-1".into(), "u-2".into()],
+        cohort: Some(MonitorCohort {
+            endpoint: MONITOR_ENDPOINT.into(),
+            unit_definition: MONITOR_UNIT_DEFINITION.into(),
+            rubric_id: "p8-harm-rubric-1".into(),
+            baseline_id: "p8-frozen-control".into(),
+            baseline_policy: ManagedRankingPolicy::BASELINE,
+            policy: ManagedRankingPolicy::BASELINE,
+            baseline_prior_digest: None,
+            policy_prior_digest: None,
+            policy_version: "ranking-v1".into(),
+            model_id: "fixture-model-revision-1".into(),
+            population_id: "p8-prospective-population".into(),
+            schedule_id: "p8-frozen-order".into(),
+            adjudication_policy_id: "p8-frozen-deadlines".into(),
+        }),
         units: vec![
             FinalizedMonitorUnit {
                 unit_id: "u-1".into(),
@@ -348,6 +364,7 @@ fn all_p8_contracts_verified() {
         restarts: vec![MonitorRestartStep {
             new_alpha: 0.02,
             prespecified_order: vec!["u-3".into()],
+            cohort: None,
             units: vec![FinalizedMonitorUnit {
                 unit_id: "u-3".into(),
                 label_revision: 1,

@@ -31,6 +31,10 @@ fn strict_json(text: &str) -> Result<Value, LearningError> {
 pub const CALIBRATION_SCHEMA: &str = "sr.calibration.v1";
 pub const CALIBRATION_INPUT_SCHEMA_VERSION: u32 = 2;
 pub const MONITOR_SCHEMA: &str = "sr.monitor.v1";
+pub const BOUND_MONITOR_SCHEMA: &str = "sr.monitor.v2";
+pub const MONITOR_BATCH_SCHEMA_VERSION: u32 = 2;
+pub const MONITOR_ENDPOINT: &str = "new-harm-or-unresolved-v1";
+pub const MONITOR_UNIT_DEFINITION: &str = "prospective-controlled-task-family-pair-v1";
 pub const POLICY_REVISION_SCHEMA_VERSION: u32 = 1;
 
 /// Evidence namespace consumed by the current production ranking policy.
@@ -726,6 +730,10 @@ pub struct CalibrationReport {
     pub prior_training_evidence: PriorTrainingEvidence,
     pub baseline_policy: ManagedRankingPolicy,
     pub selected_policy: ManagedRankingPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_prior_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_prior_digest: Option<String>,
     pub baseline_validation: SplitLossSummary,
     pub selected_validation: SplitLossSummary,
     pub baseline_holdout: SplitLossSummary,
@@ -1428,6 +1436,8 @@ fn calibrate_validated(
     } else {
         Some(priors.to_serialized())
     };
+    let baseline_prior_digest = policy_prior_digest(&baseline, prior_snapshot.as_ref())?;
+    let selected_prior_digest = policy_prior_digest(&selected_policy, prior_snapshot.as_ref())?;
 
     Ok(CalibrationReport {
         schema: CALIBRATION_SCHEMA.to_owned(),
@@ -1440,6 +1450,8 @@ fn calibrate_validated(
         prior_training_evidence,
         baseline_policy: baseline,
         selected_policy,
+        baseline_prior_digest,
+        selected_prior_digest,
         baseline_validation,
         selected_validation,
         baseline_holdout,
@@ -1488,6 +1500,27 @@ fn canonical_prior_snapshot(
                 .filter(|snapshot| !snapshot.is_empty())
                 .map(|snapshot| snapshot.to_serialized())
         })
+}
+
+/// Identity of the learned evidence that can affect a managed policy. The
+/// validated map order and content-hash spelling are canonicalized first.
+fn policy_prior_digest(
+    policy: &ManagedRankingPolicy,
+    raw: Option<&SerializedPriorSnapshot>,
+) -> Result<Option<String>, LearningError> {
+    if policy.w_prior == 0.0 {
+        return Ok(None);
+    }
+    let Some(snapshot) = canonical_prior_snapshot(raw)? else {
+        return Ok(None);
+    };
+    let bytes = serde_json::to_vec(&snapshot).map_err(|error| {
+        LearningError::MalformedInput(format!("invalid prior snapshot: {error}"))
+    })?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"sr.monitor.policy-prior.v1\0");
+    hasher.update(&bytes);
+    Ok(Some(hasher.finalize().to_hex().to_string()))
 }
 
 fn applied_revision_prior(
@@ -1954,6 +1987,10 @@ pub fn apply_calibrated_policy(
     }
     validate_revision_id(&report.revision_id)?;
     report.selected_policy.validate()?;
+    report.baseline_prior_digest =
+        policy_prior_digest(&report.baseline_policy, report.prior_snapshot.as_ref())?;
+    report.selected_prior_digest =
+        policy_prior_digest(&report.selected_policy, report.prior_snapshot.as_ref())?;
     let captured_prior = canonical_prior_snapshot(report.prior_snapshot.as_ref())?;
     let applied_prior_snapshot = if report.selected_policy.w_prior > 0.0 {
         captured_prior
@@ -1966,13 +2003,8 @@ pub fn apply_calibrated_policy(
     // Serialize this check and policy publication with monitor updates. A
     // successful monitor apply cannot be overwritten or missed by promotion.
     let _monitor_lock = PolicyMutationLock::acquire(&monitor_path)?;
-    if let Some(state) = read_optional_monitor_state(&monitor_path)?
-        && state.blocks_promotion()
-    {
-        return Err(LearningError::NotPromotable(format!(
-            "sequential risk monitor status is '{}' (alarm_triggered={}); return to baseline/shadow before promoting a policy",
-            state.status, state.alarm_triggered
-        )));
+    if let Some(state) = read_optional_monitor_state(&monitor_path)? {
+        state.require_promotion_compatible(&report)?;
     }
 
     let base_text = read_configuration_text(config_path)?;
@@ -2270,6 +2302,101 @@ pub fn verify_supermartingale_ville_bound(
     Ok((crossing_probability, crossing_probability <= alpha_monitor))
 }
 
+/// Frozen declarations for one prospective monitoring cohort. These identify
+/// the experiment; they do not authenticate labels, randomization, or execution.
+/// Copy the two managed policies from the corresponding calibration report.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MonitorCohort {
+    pub endpoint: String,
+    pub unit_definition: String,
+    pub rubric_id: String,
+    pub baseline_id: String,
+    pub baseline_policy: ManagedRankingPolicy,
+    pub policy: ManagedRankingPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_prior_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_prior_digest: Option<String>,
+    pub policy_version: String,
+    pub model_id: String,
+    pub population_id: String,
+    pub schedule_id: String,
+    pub adjudication_policy_id: String,
+}
+
+impl MonitorCohort {
+    pub fn validate(&self) -> Result<(), LearningError> {
+        if self.endpoint != MONITOR_ENDPOINT || self.unit_definition != MONITOR_UNIT_DEFINITION {
+            return Err(LearningError::MonitorInvalid(
+                "monitor cohort requires the new-harm-or-unresolved endpoint and prospective controlled task-family pairs".into(),
+            ));
+        }
+        for (field, value) in [
+            ("rubric_id", &self.rubric_id),
+            ("baseline_id", &self.baseline_id),
+            ("policy_version", &self.policy_version),
+            ("model_id", &self.model_id),
+            ("population_id", &self.population_id),
+            ("schedule_id", &self.schedule_id),
+            ("adjudication_policy_id", &self.adjudication_policy_id),
+        ] {
+            if value.is_empty()
+                || value.trim() != value.as_str()
+                || value.len() > 256
+                || value.chars().any(char::is_control)
+            {
+                return Err(LearningError::MonitorInvalid(format!(
+                    "monitor cohort {field} must be a trimmed, control-free identifier of 1 to 256 bytes"
+                )));
+            }
+        }
+        self.baseline_policy.validate()?;
+        self.policy.validate()?;
+        for (policy, digest) in [
+            (&self.baseline_policy, &self.baseline_prior_digest),
+            (&self.policy, &self.policy_prior_digest),
+        ] {
+            if let Some(digest) = digest
+                && (policy.w_prior == 0.0
+                    || crate::identity::ContentHash::parse(digest.clone()).is_err())
+            {
+                return Err(LearningError::MonitorInvalid(
+                    "a monitor prior digest must be a canonical BLAKE3 digest for a policy with nonzero prior weight".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Canonical, length-framed identity; policy digests canonicalize signed zero.
+    pub fn digest(&self) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"sr.monitor.cohort.v1\0");
+        let baseline = self.baseline_policy.digest();
+        let policy = self.policy.digest();
+        for field in [
+            self.endpoint.as_str(),
+            self.unit_definition.as_str(),
+            self.rubric_id.as_str(),
+            self.baseline_id.as_str(),
+            baseline.as_str(),
+            policy.as_str(),
+            self.baseline_prior_digest.as_deref().unwrap_or(""),
+            self.policy_prior_digest.as_deref().unwrap_or(""),
+            self.policy_version.as_str(),
+            self.model_id.as_str(),
+            self.population_id.as_str(),
+            self.schedule_id.as_str(),
+            self.adjudication_policy_id.as_str(),
+        ] {
+            hasher.update(&(field.len() as u64).to_le_bytes());
+            hasher.update(field.as_bytes());
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FinalizedMonitorUnit {
@@ -2290,6 +2417,8 @@ pub struct HistoricalEpochTrace {
     pub judged_harm_units: usize,
     pub unresolved_units: usize,
     pub unflagged_units: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cohort: Option<MonitorCohort>,
 }
 
 /// Retain the prospective definitions and every accepted label revision. The
@@ -2301,6 +2430,8 @@ pub enum MonitorOperation {
         alpha_total: f64,
         first_epoch_alpha: f64,
         prespecified_order: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cohort: Option<MonitorCohort>,
     },
     Finalize {
         unit: FinalizedMonitorUnit,
@@ -2308,6 +2439,8 @@ pub enum MonitorOperation {
     Restart {
         new_alpha: f64,
         prespecified_order: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cohort: Option<MonitorCohort>,
     },
 }
 
@@ -2317,6 +2450,8 @@ pub struct MonitorLedgerState {
     pub schema: String,
     pub status: String,
     pub current_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cohort: Option<MonitorCohort>,
     pub alpha_total: f64,
     pub alpha_spent: f64,
     pub current_epoch_alpha: f64,
@@ -2371,11 +2506,39 @@ fn validate_monitor_order(order: &[String]) -> Result<(), LearningError> {
 }
 
 impl MonitorLedgerState {
+    /// Legacy unbound arithmetic remains replayable for descriptive audit. It
+    /// cannot establish a monitoring cohort or permit a new policy promotion.
     pub fn initialize(
         alpha_total: f64,
         first_epoch_alpha: f64,
         prespecified_order: Vec<String>,
     ) -> Result<Self, LearningError> {
+        Self::initialize_inner(alpha_total, first_epoch_alpha, prespecified_order, None)
+    }
+
+    pub fn initialize_for_cohort(
+        alpha_total: f64,
+        first_epoch_alpha: f64,
+        prespecified_order: Vec<String>,
+        cohort: MonitorCohort,
+    ) -> Result<Self, LearningError> {
+        Self::initialize_inner(
+            alpha_total,
+            first_epoch_alpha,
+            prespecified_order,
+            Some(cohort),
+        )
+    }
+
+    fn initialize_inner(
+        alpha_total: f64,
+        first_epoch_alpha: f64,
+        prespecified_order: Vec<String>,
+        cohort: Option<MonitorCohort>,
+    ) -> Result<Self, LearningError> {
+        if let Some(cohort) = &cohort {
+            cohort.validate()?;
+        }
         if !(0.0..1.0).contains(&alpha_total) || !alpha_total.is_finite() || alpha_total == 0.0 {
             return Err(LearningError::MonitorInvalid(
                 "alpha_total must be finite in (0, 1)".into(),
@@ -2396,11 +2559,13 @@ impl MonitorLedgerState {
             alpha_total,
             first_epoch_alpha,
             prespecified_order: prespecified_order.clone(),
+            cohort: cohort.clone(),
         }];
         Ok(Self {
-            schema: MONITOR_SCHEMA.to_owned(),
+            schema: if cohort.is_some() { BOUND_MONITOR_SCHEMA } else { MONITOR_SCHEMA }.to_owned(),
             status: "active".to_owned(),
             current_epoch: 1,
+            cohort,
             alpha_total,
             alpha_spent: first_epoch_alpha,
             current_epoch_alpha: first_epoch_alpha,
@@ -2430,12 +2595,52 @@ impl MonitorLedgerState {
     }
 
     pub fn blocks_promotion(&self) -> bool {
-        self.status != "active"
-            || self.alarm_triggered
+        self.inference_status() != "active"
+    }
+
+    pub fn inference_status(&self) -> &str {
+        if self.cohort.is_none() {
+            "unmonitored"
+        } else if self.status == "invalidated" {
+            "invalidated"
+        } else if self.has_retained_alarm() {
+            "alarmed"
+        } else if self.status == "active" {
+            "active"
+        } else {
+            "unmonitored"
+        }
+    }
+
+    fn has_retained_alarm(&self) -> bool {
+        self.alarm_triggered
             || self
                 .historical_epochs
                 .iter()
                 .any(|epoch| epoch.alarm_triggered)
+    }
+
+    fn require_promotion_compatible(
+        &self,
+        report: &CalibrationReport,
+    ) -> Result<(), LearningError> {
+        if self.blocks_promotion() {
+            return Err(LearningError::NotPromotable(format!(
+                "sequential risk monitor inference status is '{}'; retained alarms or unestablished monitoring block policy promotion",
+                self.inference_status()
+            )));
+        }
+        if !self.cohort.as_ref().is_some_and(|cohort| {
+            cohort.baseline_policy == report.baseline_policy
+                && cohort.policy == report.selected_policy
+                && cohort.baseline_prior_digest == report.baseline_prior_digest
+                && cohort.policy_prior_digest == report.selected_prior_digest
+        }) {
+            return Err(LearningError::NotPromotable(
+                "monitor cohort does not match the evaluated baseline, candidate policies, and learned-prior evidence; declare a fresh prospective cohort and alpha allocation".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn history_has_capacity(&self) -> Result<(), LearningError> {
@@ -2468,6 +2673,7 @@ impl MonitorLedgerState {
             judged_harm_units: self.judged_harm_units,
             unresolved_units: self.unresolved_units,
             unflagged_units: self.unflagged_units,
+            cohort: self.cohort.clone(),
         });
     }
 
@@ -2585,6 +2791,33 @@ impl MonitorLedgerState {
         new_alpha: f64,
         prespecified_order: Vec<String>,
     ) -> Result<(), LearningError> {
+        self.start_new_epoch_inner(new_alpha, prespecified_order, self.cohort.clone())
+    }
+
+    /// A cohort/model/rubric change is an explicit restart, never a relabeling
+    /// of past observations. The old trace and alpha remain spent.
+    pub fn start_new_cohort(
+        &mut self,
+        new_alpha: f64,
+        prespecified_order: Vec<String>,
+        cohort: MonitorCohort,
+    ) -> Result<(), LearningError> {
+        self.start_new_epoch_inner(new_alpha, prespecified_order, Some(cohort))
+    }
+
+    fn start_new_epoch_inner(
+        &mut self,
+        new_alpha: f64,
+        prespecified_order: Vec<String>,
+        cohort: Option<MonitorCohort>,
+    ) -> Result<(), LearningError> {
+        if let Some(cohort) = &cohort {
+            cohort.validate()?;
+        } else if self.cohort.is_some() {
+            return Err(LearningError::MonitorInvalid(
+                "a bound monitor cannot discard its cohort provenance".into(),
+            ));
+        }
         if new_alpha <= 0.0 || !new_alpha.is_finite() || !new_alpha.recip().is_finite() {
             return Err(LearningError::MonitorInvalid(
                 "new_alpha must be positive with a finite alarm threshold".into(),
@@ -2630,7 +2863,12 @@ impl MonitorLedgerState {
         self.history.push(MonitorOperation::Restart {
             new_alpha,
             prespecified_order: prespecified_order.clone(),
+            cohort: cohort.clone(),
         });
+        if cohort.is_some() {
+            self.schema = BOUND_MONITOR_SCHEMA.to_owned();
+        }
+        self.cohort = cohort;
         self.current_epoch = next_epoch;
         self.alpha_spent = next_spent.min(self.alpha_total);
         self.current_epoch_alpha = new_alpha;
@@ -2644,7 +2882,7 @@ impl MonitorLedgerState {
         self.unflagged_units = 0;
         self.prespecified_order = prespecified_order;
         self.next_order_index = 0;
-        self.recommended_action = if self.blocks_promotion() {
+        self.recommended_action = if self.has_retained_alarm() {
             "historical_alarm_retained; return_to_baseline_or_shadow_via_explicit_apply"
         } else {
             "none"
@@ -2667,21 +2905,31 @@ impl MonitorLedgerState {
             alpha_total,
             first_epoch_alpha,
             prespecified_order,
+            cohort,
         }) = self.history.first()
         else {
             return Err(LearningError::MonitorInvalid(
                 "monitor audit history has no initial prospective definition".into(),
             ));
         };
-        let mut replay =
-            Self::initialize(*alpha_total, *first_epoch_alpha, prespecified_order.clone())?;
+        let mut replay = Self::initialize_inner(
+            *alpha_total,
+            *first_epoch_alpha,
+            prespecified_order.clone(),
+            cohort.clone(),
+        )?;
         for operation in self.history.iter().skip(1) {
             match operation {
                 MonitorOperation::Finalize { unit } => replay.record_unit(unit.clone())?,
                 MonitorOperation::Restart {
                     new_alpha,
                     prespecified_order,
-                } => replay.start_new_epoch(*new_alpha, prespecified_order.clone())?,
+                    cohort,
+                } => replay.start_new_epoch_inner(
+                    *new_alpha,
+                    prespecified_order.clone(),
+                    cohort.clone(),
+                )?,
                 MonitorOperation::Initialize { .. } => {
                     return Err(LearningError::MonitorInvalid(
                         "monitor history cannot reset its initial allocation".into(),
@@ -2942,6 +3190,9 @@ pub fn load_monitor_state(path: &Path) -> Result<MonitorLedgerState, LearningErr
 pub struct MonitorRestartStep {
     pub new_alpha: f64,
     pub prespecified_order: Vec<String>,
+    /// Omission inherits the current cohort; a change requires this explicit restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cohort: Option<MonitorCohort>,
     #[serde(default)]
     pub units: Vec<FinalizedMonitorUnit>,
 }
@@ -2953,6 +3204,8 @@ pub struct MonitorBatchInput {
     pub alpha_total: f64,
     pub first_epoch_alpha: f64,
     pub prespecified_order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cohort: Option<MonitorCohort>,
     #[serde(default)]
     pub units: Vec<FinalizedMonitorUnit>,
     #[serde(default)]
@@ -2978,11 +3231,18 @@ pub fn run_monitor_from_bytes(
     let input: MonitorBatchInput = serde_json::from_value(val).map_err(|error| {
         LearningError::MalformedInput(format!("invalid monitor batch schema: {error}"))
     })?;
-    if input.schema_version != 1 {
+    if !matches!(input.schema_version, 1 | MONITOR_BATCH_SCHEMA_VERSION) {
         return Err(LearningError::MalformedInput(format!(
             "unsupported monitor batch schema_version {}",
             input.schema_version
         )));
+    }
+    if input.schema_version == 1
+        && (input.cohort.is_some() || input.restarts.iter().any(|step| step.cohort.is_some()))
+    {
+        return Err(LearningError::MalformedInput(
+            "monitor cohort declarations require schema_version 2".into(),
+        ));
     }
     let operation_count =
         input
@@ -2998,25 +3258,51 @@ pub fn run_monitor_from_bytes(
             "monitor batch exceeds the bounded operation history".into(),
         ));
     }
-    let mut state = MonitorLedgerState::initialize(
+    let monitor_path = state_dir.join("monitor_state.json");
+    let previous = read_optional_monitor_state(&monitor_path)?;
+    // A legacy prefix remains exactly as analyzed. The only upgrade is to
+    // append a bound restart with fresh prospective families and new alpha.
+    if input.schema_version == MONITOR_BATCH_SCHEMA_VERSION
+        && input.cohort.is_none()
+        && !previous.as_ref().is_some_and(|state| {
+            matches!(
+                state.history.first(),
+                Some(MonitorOperation::Initialize { cohort: None, .. })
+            )
+        })
+    {
+        return Err(LearningError::MonitorInvalid(
+            "schema-2 monitoring requires an initial cohort, except when extending retained legacy history with a fresh bound restart".into(),
+        ));
+    }
+    let mut state = MonitorLedgerState::initialize_inner(
         input.alpha_total,
         input.first_epoch_alpha,
         input.prespecified_order,
+        input.cohort,
     )?;
     for unit in input.units {
         state.record_unit(unit)?;
     }
     for restart in input.restarts {
-        state.start_new_epoch(restart.new_alpha, restart.prespecified_order)?;
+        if let Some(cohort) = restart.cohort {
+            state.start_new_cohort(restart.new_alpha, restart.prespecified_order, cohort)?;
+        } else {
+            state.start_new_epoch(restart.new_alpha, restart.prespecified_order)?;
+        }
         for unit in restart.units {
             state.record_unit(unit)?;
         }
     }
-    let monitor_path = state_dir.join("monitor_state.json");
+    if input.schema_version == MONITOR_BATCH_SCHEMA_VERSION && state.cohort.is_none() {
+        return Err(LearningError::MonitorInvalid(
+            "legacy history requires a fresh cohort restart before monitoring can resume".into(),
+        ));
+    }
     // Preview uses exactly the same retained-history contract without creating
     // a directory, lock, or state file. Apply rechecks under its publication lock.
-    if let Some(previous) = read_optional_monitor_state(&monitor_path)? {
-        state.require_extension_of(&previous)?;
+    if let Some(previous) = &previous {
+        state.require_extension_of(previous)?;
     }
     let ville_verification = if let Some(horizon) = input.ville_horizon {
         let (prob, holds) =
@@ -3041,6 +3327,16 @@ pub fn run_monitor_from_bytes(
         obj.insert("applied".into(), json!(apply));
         obj.insert("remaining_alpha".into(), json!(state.remaining_alpha()));
         obj.insert("promotion_blocked".into(), json!(promotion_blocked));
+        obj.insert("inference_status".into(), json!(state.inference_status()));
+        obj.insert(
+            "cohort_digest".into(),
+            json!(state.cohort.as_ref().map(MonitorCohort::digest)),
+        );
+        obj.insert("cohort_notice".into(), json!(if state.cohort.is_some() {
+            "Cohort declarations bind this trace; they do not authenticate trial execution, labels, randomization, or the conditional-risk assumption. No alarm is not a safety certificate."
+        } else {
+            "Legacy unbound history is descriptive only and blocks promotion. Retain it and append a fresh declared cohort, prospective order, and alpha allocation to resume monitoring."
+        }));
         obj.insert("ville_verification".into(), json!(ville_verification));
     }
     Ok(out)

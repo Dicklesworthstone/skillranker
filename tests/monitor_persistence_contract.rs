@@ -7,9 +7,10 @@ mod support;
 
 use serde_json::{Value, json};
 use skillranker::learning::{
-    CalibrationReport, FinalizedMonitorUnit, LearningError, ManagedRankingPolicy,
-    MonitorBatchInput, MonitorLedgerState, MonitorRestartStep, apply_calibrated_policy,
-    load_monitor_state, run_calibration_from_bytes, run_monitor_from_bytes, save_monitor_state,
+    CalibrationReport, FinalizedMonitorUnit, LearningError, MONITOR_ENDPOINT,
+    MONITOR_UNIT_DEFINITION, ManagedRankingPolicy, MonitorBatchInput, MonitorCohort,
+    MonitorLedgerState, MonitorRestartStep, apply_calibrated_policy, load_monitor_state,
+    run_calibration_from_bytes, run_monitor_from_bytes, save_monitor_state,
 };
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
@@ -28,12 +29,34 @@ fn unit(id: &str, revision: u64, harm: bool, unresolved: bool) -> FinalizedMonit
     }
 }
 
+fn cohort() -> MonitorCohort {
+    MonitorCohort {
+        endpoint: MONITOR_ENDPOINT.into(),
+        unit_definition: MONITOR_UNIT_DEFINITION.into(),
+        rubric_id: "harm-rubric-1".into(),
+        baseline_id: "frozen-control-1".into(),
+        baseline_policy: ManagedRankingPolicy::BASELINE,
+        policy: ManagedRankingPolicy {
+            gate_threshold: 0.35,
+            ..ManagedRankingPolicy::BASELINE
+        },
+        baseline_prior_digest: None,
+        policy_prior_digest: None,
+        policy_version: "ranking-v1".into(),
+        model_id: "fixture-model-revision-1".into(),
+        population_id: "prospective-task-population-1".into(),
+        schedule_id: "frozen-family-schedule-1".into(),
+        adjudication_policy_id: "frozen-deadline-and-adjudication-1".into(),
+    }
+}
+
 fn batch(order: &[&str]) -> MonitorBatchInput {
     MonitorBatchInput {
-        schema_version: 1,
+        schema_version: 2,
         alpha_total: 0.05,
         first_epoch_alpha: 0.03,
         prespecified_order: order.iter().map(|id| (*id).to_owned()).collect(),
+        cohort: Some(cohort()),
         units: Vec::new(),
         restarts: Vec::new(),
         ville_horizon: None,
@@ -216,6 +239,7 @@ fn restart_preserves_alarm_alpha_and_old_family_identity_across_processes() {
     input.restarts.push(MonitorRestartStep {
         new_alpha: 0.02,
         prespecified_order: vec!["fresh".into()],
+        cohort: None,
         units: vec![unit("fresh", 1, false, false)],
     });
     let output = home.apply(&input);
@@ -262,6 +286,7 @@ fn corrections_preserve_original_trace_and_invalidate_only_once() {
     input.restarts.push(MonitorRestartStep {
         new_alpha: 0.02,
         prespecified_order: vec!["new".into()],
+        cohort: None,
         units: vec![unit("new", 1, false, false)],
     });
     home.apply(&input);
@@ -492,4 +517,234 @@ fn missing_registered_history_cannot_reinitialize_or_enable_promotion() {
     fs::rename(&backup, home.path()).unwrap();
     run_monitor_from_bytes(&encoded(&input), true, &home.state).unwrap();
     assert_eq!(load_monitor_state(&home.path()).unwrap().alpha_spent, 0.03);
+}
+
+#[test]
+fn bound_cohort_survives_roundtrip_and_implicit_restart() {
+    let home = Home::new("monitor-cohort-inheritance");
+    let mut input = batch(&["old", "reserved"]);
+    input.units.push(unit("old", 1, false, false));
+    let first = run_monitor_from_bytes(&encoded(&input), true, &home.state).unwrap();
+    assert_eq!(first["schema"], "sr.monitor.v2");
+    assert_eq!(first["inference_status"], "active");
+    assert_eq!(first["cohort_digest"], cohort().digest());
+
+    input.restarts.push(MonitorRestartStep {
+        new_alpha: 0.02,
+        prespecified_order: vec!["fresh".into()],
+        cohort: None,
+        units: vec![unit("fresh", 1, false, false)],
+    });
+    run_monitor_from_bytes(&encoded(&input), true, &home.state).unwrap();
+    let state = load_monitor_state(&home.path()).unwrap();
+    assert_eq!(state.cohort, Some(cohort()));
+    assert_eq!(state.historical_epochs[0].cohort, Some(cohort()));
+    assert_eq!(state.inference_status(), "active");
+    assert_eq!(state.alpha_spent, 0.05);
+    state.validate().unwrap();
+    let bytes = fs::read(home.path()).unwrap();
+    run_monitor_from_bytes(&encoded(&input), true, &home.state).unwrap();
+    assert_eq!(fs::read(home.path()).unwrap(), bytes);
+}
+
+#[test]
+fn every_declared_cohort_dimension_is_frozen_until_an_explicit_restart() {
+    let home = Home::new("monitor-cohort-conflicts");
+    let mut original = batch(&["old", "reserved"]);
+    original.units.push(unit("old", 1, false, false));
+    run_monitor_from_bytes(&encoded(&original), true, &home.state).unwrap();
+    let retained = fs::read(home.path()).unwrap();
+    let original_json = serde_json::to_value(&original).unwrap();
+    for field in [
+        "rubric_id",
+        "baseline_id",
+        "policy_version",
+        "model_id",
+        "population_id",
+        "schedule_id",
+        "adjudication_policy_id",
+    ] {
+        let mut changed = original_json.clone();
+        changed["cohort"][field] = json!(format!("changed-{field}"));
+        let changed: MonitorBatchInput = serde_json::from_value(changed).unwrap();
+        assert_ne!(changed.cohort.as_ref().unwrap().digest(), cohort().digest());
+        assert!(run_monitor_from_bytes(&encoded(&changed), true, &home.state).is_err());
+        assert_eq!(fs::read(home.path()).unwrap(), retained);
+    }
+    for policy in ["baseline_policy", "policy"] {
+        let mut changed = original_json.clone();
+        changed["cohort"][policy]["gate_threshold"] = json!(0.4);
+        let changed: MonitorBatchInput = serde_json::from_value(changed).unwrap();
+        assert_ne!(changed.cohort.as_ref().unwrap().digest(), cohort().digest());
+        assert!(run_monitor_from_bytes(&encoded(&changed), true, &home.state).is_err());
+        assert_eq!(fs::read(home.path()).unwrap(), retained);
+    }
+
+    let mut next = cohort();
+    next.model_id = "model-revision-2".into();
+    next.rubric_id = "harm-rubric-2".into();
+    original.restarts.push(MonitorRestartStep {
+        new_alpha: 0.02,
+        prespecified_order: vec!["reserved".into()],
+        cohort: Some(next.clone()),
+        units: Vec::new(),
+    });
+    assert!(run_monitor_from_bytes(&encoded(&original), true, &home.state).is_err());
+    assert_eq!(fs::read(home.path()).unwrap(), retained);
+    original.restarts[0].prespecified_order = vec!["fresh".into()];
+    let result = run_monitor_from_bytes(&encoded(&original), true, &home.state).unwrap();
+    assert_eq!(result["cohort_digest"], next.digest());
+    let state = load_monitor_state(&home.path()).unwrap();
+    assert_eq!(state.cohort, Some(next));
+    assert_eq!(state.historical_epochs[0].cohort, Some(cohort()));
+    assert_eq!(state.alpha_spent, 0.05);
+}
+
+#[test]
+fn promotion_requires_both_the_monitored_baseline_and_candidate() {
+    for mismatched_baseline in [true, false] {
+        let home = Home::new("monitor-policy-binding");
+        let mut input = batch(&["a"]);
+        let declared = input.cohort.as_mut().unwrap();
+        if mismatched_baseline {
+            declared.baseline_policy.gate_threshold = 0.2;
+        } else {
+            declared.policy.gate_threshold = 0.4;
+        }
+        let result = run_monitor_from_bytes(&encoded(&input), true, &home.state).unwrap();
+        assert_eq!(result["inference_status"], "active");
+        let retained = fs::read(home.path()).unwrap();
+        assert!(matches!(
+            apply_calibrated_policy(promotable_report(), &home.config, &home.state),
+            Err(LearningError::NotPromotable(_))
+        ));
+        assert_eq!(fs::read(home.path()).unwrap(), retained);
+        assert_eq!(fs::read_to_string(&home.config).unwrap(), ORIGINAL_CONFIG);
+    }
+}
+
+#[test]
+fn legacy_history_only_upgrades_through_fresh_bound_alpha_and_keeps_alarms() {
+    for alarmed in [false, true] {
+        let home = Home::new("monitor-legacy-cohort-upgrade");
+        let mut input = batch(&["a", "b", "c"]);
+        input.schema_version = 1;
+        input.cohort = None;
+        input.units = ["a", "b", "c"]
+            .into_iter()
+            .map(|id| unit(id, 1, alarmed, false))
+            .collect();
+        let old = run_monitor_from_bytes(&encoded(&input), true, &home.state).unwrap();
+        assert_eq!(old["schema"], "sr.monitor.v1");
+        assert_eq!(old["inference_status"], "unmonitored");
+        assert!(old["cohort_digest"].is_null());
+        assert_eq!(old["promotion_blocked"], true);
+        let old_state = load_monitor_state(&home.path()).unwrap();
+        let retained = fs::read(home.path()).unwrap();
+        assert!(matches!(
+            apply_calibrated_policy(promotable_report(), &home.config, &home.state),
+            Err(LearningError::NotPromotable(_))
+        ));
+
+        let mut retrofit = input.clone();
+        retrofit.schema_version = 2;
+        retrofit.cohort = Some(cohort());
+        assert!(run_monitor_from_bytes(&encoded(&retrofit), true, &home.state).is_err());
+        assert_eq!(fs::read(home.path()).unwrap(), retained);
+
+        input.schema_version = 2;
+        input.restarts.push(MonitorRestartStep {
+            new_alpha: 0.02,
+            prespecified_order: vec!["fresh".into()],
+            cohort: Some(cohort()),
+            units: vec![unit("fresh", 1, false, false)],
+        });
+        let upgraded = run_monitor_from_bytes(&encoded(&input), true, &home.state).unwrap();
+        assert_eq!(upgraded["schema"], "sr.monitor.v2");
+        assert_eq!(
+            upgraded["inference_status"],
+            if alarmed { "alarmed" } else { "active" }
+        );
+        assert_eq!(upgraded["promotion_blocked"], alarmed);
+        let state = load_monitor_state(&home.path()).unwrap();
+        assert!(state.history.starts_with(&old_state.history));
+        assert_eq!(state.historical_epochs[0].cohort, None);
+        assert_eq!(state.historical_epochs[0].alarm_triggered, alarmed);
+        assert_eq!(state.cohort, Some(cohort()));
+        assert_eq!(state.alpha_spent, 0.05);
+        let retained = fs::read(home.path()).unwrap();
+        run_monitor_from_bytes(&encoded(&input), true, &home.state).unwrap();
+        assert_eq!(fs::read(home.path()).unwrap(), retained);
+        if !alarmed {
+            assert!(
+                apply_calibrated_policy(promotable_report(), &home.config, &home.state).is_ok()
+            );
+        }
+    }
+}
+
+#[test]
+fn missing_invalid_or_undeclared_cohorts_are_rejected_without_writes() {
+    let home = Home::new("monitor-cohort-validation");
+    let original = serde_json::to_value(batch(&["a"])).unwrap();
+    let mut invalid = Vec::new();
+    let mut changed = original.clone();
+    changed["cohort"] = Value::Null;
+    invalid.push(changed);
+    let mut changed = original.clone();
+    changed["schema_version"] = json!(1);
+    invalid.push(changed);
+    for (field, value) in [
+        ("endpoint", json!("harm-only")),
+        ("unit_definition", json!("individual-recommendation")),
+        ("rubric_id", json!("")),
+        ("model_id", json!(" trailing ")),
+        ("population_id", json!("x".repeat(257))),
+        ("schedule_id", json!("line\nbreak")),
+        ("unknown_provenance_field", json!("unexpected")),
+    ] {
+        let mut changed = original.clone();
+        changed["cohort"][field] = value;
+        invalid.push(changed);
+    }
+    let mut changed = original.clone();
+    changed["cohort"]["policy"]["gate_threshold"] = json!(2.0);
+    invalid.push(changed);
+    for changed in invalid {
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        assert!(run_monitor_from_bytes(&bytes, false, &home.state).is_err());
+        assert!(run_monitor_from_bytes(&bytes, true, &home.state).is_err());
+        assert!(!home.path().exists());
+        assert!(!home.path().with_extension("monitor-required").exists());
+        assert_eq!(fs::read_to_string(&home.config).unwrap(), ORIGINAL_CONFIG);
+    }
+}
+
+#[test]
+fn cohort_tampering_in_current_state_archives_or_journal_fails_replay() {
+    let home = Home::new("monitor-cohort-tampering");
+    let mut input = batch(&["old"]);
+    input.units.push(unit("old", 1, false, false));
+    input.restarts.push(MonitorRestartStep {
+        new_alpha: 0.02,
+        prespecified_order: vec!["fresh".into()],
+        cohort: None,
+        units: Vec::new(),
+    });
+    run_monitor_from_bytes(&encoded(&input), true, &home.state).unwrap();
+    let original: Value = serde_json::from_slice(&fs::read(home.path()).unwrap()).unwrap();
+    let mut altered_current = original.clone();
+    altered_current["cohort"]["model_id"] = json!("replacement-model");
+    let mut altered_archive = original.clone();
+    altered_archive["historical_epochs"][0]["cohort"]["rubric_id"] = json!("replacement-rubric");
+    let mut altered_journal = original.clone();
+    altered_journal["history"][0]["cohort"]["policy"]["gate_threshold"] = json!(0.4);
+    for altered in [altered_current, altered_archive, altered_journal] {
+        let bytes = serde_json::to_vec(&altered).unwrap();
+        private_write(&home.path(), &bytes);
+        assert!(load_monitor_state(&home.path()).is_err());
+        assert!(run_monitor_from_bytes(&encoded(&input), false, &home.state).is_err());
+        assert!(apply_calibrated_policy(promotable_report(), &home.config, &home.state).is_err());
+        assert_eq!(fs::read(home.path()).unwrap(), bytes);
+    }
 }

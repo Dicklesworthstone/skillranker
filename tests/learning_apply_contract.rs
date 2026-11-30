@@ -178,6 +178,107 @@ fn legacy_digest(policy: &ManagedRankingPolicy) -> String {
 }
 
 #[test]
+fn a_bound_monitor_requires_the_actual_learned_prior_not_only_equal_policy_scalars() {
+    use skillranker::learning::{
+        MONITOR_ENDPOINT, MONITOR_UNIT_DEFINITION, MonitorCohort, MonitorLedgerState,
+        save_monitor_state,
+    };
+
+    let evaluated = report();
+    assert!(evaluated.selected_policy.w_prior > 0.0);
+    assert!(evaluated.baseline_prior_digest.is_none());
+    assert!(evaluated.selected_prior_digest.is_some());
+    for scenario in ["matching", "missing", "forged", "changed-evidence"] {
+        let home = Home::new(&format!("learning-monitor-prior-{scenario}"));
+        let previous = prior("inactive-baseline-history");
+        save_active_prior_snapshot(&home.state, &previous).unwrap();
+        let mut cohort = MonitorCohort {
+            endpoint: MONITOR_ENDPOINT.into(),
+            unit_definition: MONITOR_UNIT_DEFINITION.into(),
+            rubric_id: "prospective-harm-rubric".into(),
+            baseline_id: "frozen-control".into(),
+            baseline_policy: evaluated.baseline_policy.clone(),
+            policy: evaluated.selected_policy.clone(),
+            baseline_prior_digest: evaluated.baseline_prior_digest.clone(),
+            policy_prior_digest: evaluated.selected_prior_digest.clone(),
+            policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
+            model_id: "frozen-fixture-model".into(),
+            population_id: "prospective-task-population".into(),
+            schedule_id: "frozen-family-order".into(),
+            adjudication_policy_id: "frozen-deadlines-and-rubric".into(),
+        };
+        let mut submitted = evaluated.clone();
+        match scenario {
+            "matching" => {
+                // Compatibility: report metadata is informative. Apply must
+                // recover the exported identity from the actual snapshot.
+                submitted.selected_prior_digest = None;
+            }
+            "missing" => cohort.policy_prior_digest = None,
+            "forged" => {
+                let false_digest = "0".repeat(64);
+                assert_ne!(
+                    evaluated.selected_prior_digest.as_ref(),
+                    Some(&false_digest)
+                );
+                cohort.policy_prior_digest = Some(false_digest.clone());
+                submitted.selected_prior_digest = Some(false_digest);
+            }
+            "changed-evidence" => {
+                // The scalar policy and even the supplied report digest stay
+                // fixed while the learned evidence changes underneath them.
+                let snapshot = submitted.prior_snapshot.as_mut().unwrap();
+                assert!(snapshot.pooled[0].useful > 0);
+                snapshot.pooled[0].useful -= 1;
+                assert_eq!(submitted.selected_policy, evaluated.selected_policy);
+                assert_eq!(
+                    submitted.selected_prior_digest,
+                    evaluated.selected_prior_digest
+                );
+            }
+            _ => unreachable!(),
+        }
+        let monitor = MonitorLedgerState::initialize_for_cohort(
+            0.05,
+            0.03,
+            vec!["future-task-family".into()],
+            cohort,
+        )
+        .unwrap();
+        let monitor_path = home.state.join("monitor_state.json");
+        save_monitor_state(&monitor_path, &monitor).unwrap();
+        let monitor_bytes = fs::read(&monitor_path).unwrap();
+        let config_bytes = fs::read(&home.config).unwrap();
+        let prior_bytes = fs::read(home.state.join("prior_snapshot.json")).unwrap();
+
+        let outcome = apply_calibrated_policy(submitted, &home.config, &home.state);
+        if scenario == "matching" {
+            let applied = outcome.unwrap();
+            assert!(applied.applied);
+            assert_eq!(
+                applied.selected_prior_digest,
+                evaluated.selected_prior_digest
+            );
+            assert_eq!(home.active(), evaluated.prior_snapshot);
+            assert!(home.revision(&evaluated).exists());
+        } else {
+            assert!(
+                matches!(outcome, Err(LearningError::NotPromotable(reason)) if reason.contains("learned-prior")),
+                "{scenario} must fail before policy publication"
+            );
+            assert_eq!(fs::read(&home.config).unwrap(), config_bytes);
+            assert_eq!(
+                fs::read(home.state.join("prior_snapshot.json")).unwrap(),
+                prior_bytes
+            );
+            assert!(!home.revision(&evaluated).exists());
+            assert!(!home.backup(&evaluated).exists());
+        }
+        assert_eq!(fs::read(monitor_path).unwrap(), monitor_bytes);
+    }
+}
+
+#[test]
 fn repeated_apply_preserves_original_history_and_restores_inactive_previous_priors() {
     let home = Home::new("learning-reapply");
     let report = report();

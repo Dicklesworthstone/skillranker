@@ -4,6 +4,13 @@
 
 ### Added
 
+- Schema-2 sequential monitors bind each prospective epoch to its endpoint,
+  task-family unit, rubric, baseline, candidate policy, learned-prior evidence,
+  model, population, schedule, and adjudication policy. Changes require a fresh
+  epoch and alpha allocation; policy promotion checks the actual baseline,
+  candidate, and canonical trained-prior identities. Legacy histories remain
+  replayable as unmonitored evidence and upgrade only through an explicit bound
+  restart, preserving their original traces, spent alpha, and alarms.
 - `sr eval --calibration-output` prepares a directly consumable calibration artifact
   from a complete independently labeled frame and frozen replay evidence. The
   export verifies original candidate sets, roster revisions, outcomes, and source

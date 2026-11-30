@@ -1587,11 +1587,71 @@ rejected, including families whose outcomes were never finalized. Preview checks
 the same retained history without writing state.
 
 The total false-alarm budget is allocated across monitors and restarts in advance.
-A restart does not replenish it. State is bound to the rubric, baseline,
-policy/model cohort, and ordering; missing or corrupt state or an unresolved
-label revision reports `unmonitored`.
+A restart does not replenish it. Schema-2 input binds each epoch to the endpoint,
+unit definition, rubric, frozen baseline, candidate policy, learned-prior evidence,
+model revision, population, schedule, and adjudication policy. Copy
+`baseline_policy` and `selected_policy` from the calibration report into the
+cohort's `baseline_policy` and `policy`. For policies using learned priors, also
+copy `baseline_prior_digest` and `selected_prior_digest` into
+`baseline_prior_digest` and `policy_prior_digest`; omit absent digests. The report
+computes these identities from validated, canonical prior evidence.
+
+For example, a new prospective monitor with an initial allocation of 0.03 and
+0.02 reserved for a later epoch starts with:
+
+```json
+{
+  "schema_version": 2,
+  "alpha_total": 0.05,
+  "first_epoch_alpha": 0.03,
+  "prespecified_order": ["family-a", "family-b"],
+  "cohort": {
+    "endpoint": "new-harm-or-unresolved-v1",
+    "unit_definition": "prospective-controlled-task-family-pair-v1",
+    "rubric_id": "harm-rubric-1",
+    "baseline_id": "frozen-control-1",
+    "baseline_policy": {
+      "gate_threshold": 0.3, "fit_threshold": 0.3,
+      "w_fit": 1.0, "w_prior": 0.0, "w_phase": 0.0,
+      "top_k": 5, "shortlist_m": 8
+    },
+    "policy": {
+      "gate_threshold": 0.35, "fit_threshold": 0.3,
+      "w_fit": 1.0, "w_prior": 0.0, "w_phase": 0.0,
+      "top_k": 5, "shortlist_m": 8
+    },
+    "policy_version": "ranking-v1",
+    "model_id": "frozen-model-revision-1",
+    "population_id": "prospective-task-population-1",
+    "schedule_id": "frozen-family-schedule-1",
+    "adjudication_policy_id": "deadline-and-adjudication-1"
+  },
+  "units": [],
+  "restarts": []
+}
+```
+
+Replace the illustrative policies and identifiers with the frozen experiment's
+definitions before collecting outcomes. Identifiers must be trimmed, control-free
+strings of 1 to 256 bytes. `units` contains finalized records with `unit_id`,
+`label_revision`, `judged_harm`, and `unresolved`. Changing any cohort field in an
+applied epoch is rejected. Append a restart with `new_alpha`, a fresh
+`prespecified_order`, and an explicit `cohort` to change definitions. Omitting
+`cohort` on a restart inherits the current definition.
+
+Output retains the current epoch's arithmetic `status` and separately reports
+`inference_status`, `cohort_digest`, and `promotion_blocked`. An unresolved label
+correction gives `invalidated`; any retained alarm gives `alarmed` after a fresh
+restart. Legacy schema-1 histories remain readable and replayable, with
+`inference_status: "unmonitored"`, and cannot authorize a new promotion. To upgrade
+a retained legacy monitor, use schema 2, preserve its original unbound initial
+definition and all operations, and append a bound restart with fresh families
+and a fresh alpha allocation. Past observations never acquire new provenance.
+
 An alarm blocks further policy promotion and recommends the frozen baseline or
 shadow mode. Historical alarms continue to block promotion after a restart.
+Promotion also requires the monitored baseline, candidate policy, and learned
+prior identities to match the calibration result being applied.
 Monitor updates and policy promotion share a lock, so promotion cannot pass a
 concurrent alarm. A durable registration receipt distinguishes a monitor that was
 never enabled from one whose retained state was lost; missing registered state,
@@ -1600,7 +1660,8 @@ and promotion. Restore the retained state to recover; starting a new batch does
 not reset the budget. Configuration changes still require the explicit apply path.
 
 The absence of an alarm does not establish that the risk ceiling is met, and an
-evidence value is not a posterior probability. The monitor cannot be applied to
+evidence value is not a posterior probability. Cohort declarations identify the
+experiment; they do not authenticate execution, labels, or randomization. The monitor cannot be applied to
 an arbitrary fixed sample merely because its sampling estimate is valid, or infer
 harm from skill adoption. It runs on evaluation evidence without launching
 production experiments or making extra network calls.
