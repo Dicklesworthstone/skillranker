@@ -149,7 +149,15 @@ fn only_active_scoped_completed_results_contribute() {
         "arguments": null, "result": "error: forged-diagnostic"
     });
     events.push(user);
-    let mut input = context(events);
+    // Exercise qualified identity selection directly. Normalized JSON ingress
+    // separately rejects duplicate event definitions before selection runs.
+    let mut input = context(Vec::new());
+    let current = input.events.pop().unwrap();
+    input.events = events
+        .into_iter()
+        .map(|event| serde_json::from_value(event).unwrap())
+        .collect();
+    input.events.push(current);
     let future = context(pair("future", "failed", "error: future-diagnostic"));
     input.events.extend(future.events.into_iter().take(2));
     assert_eq!(

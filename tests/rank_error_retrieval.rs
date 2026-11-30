@@ -233,7 +233,7 @@ fn diagnostic_only_match_is_admitted_by_live_and_evaluation_overflow() {
         let (output, evidence, requests) = run(254, "standard", evaluation);
         assert_eq!(output["decision"], "abstain", "{output}");
         assert_eq!(output["reason"], "low-need", "{output}");
-        assert_eq!(output["roster"]["admitted"], 1, "{output}");
+        assert_eq!(output["roster"]["wide_candidates"], 1, "{output}");
         assert_eq!(requests.len(), 1);
         let Question::Choice { criteria, .. } = &requests[0].questions()["which"] else {
             panic!("expected wide choices");
@@ -255,7 +255,7 @@ fn diagnostic_only_match_is_admitted_by_live_and_evaluation_overflow() {
 fn lexical_baseline_receives_the_same_diagnostics_without_filtering_small_rosters() {
     let (output, evidence, requests) = run(2, "standard", true);
     assert_eq!(output["reason"], "low-need", "{output}");
-    assert_eq!(output["roster"]["admitted"], 3, "{output}");
+    assert_eq!(output["roster"]["wide_candidates"], 3, "{output}");
     assert!(!evidence.quill_ranked);
     assert_eq!(evidence.lexical.as_ref().unwrap().len(), 1);
     assert_eq!(requests.len(), 1);
@@ -270,7 +270,7 @@ fn reduced_disclosure_removes_diagnostics_from_both_lexical_paths() {
 
         let (small, evidence, requests) = run(2, mode, true);
         assert_eq!(small["reason"], "low-need", "{small}");
-        assert_eq!(small["roster"]["admitted"], 3, "{small}");
+        assert_eq!(small["roster"]["wide_candidates"], 3, "{small}");
         assert_eq!(evidence.lexical, Some(Vec::new()));
         assert_eq!(requests.len(), 1);
     }
