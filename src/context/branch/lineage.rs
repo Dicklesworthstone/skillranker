@@ -396,7 +396,11 @@ impl<'a> Index<'a> {
             // the outcome does not depend on visiting order.
             let side_batches: Vec<(EventKey<'a>, Vec<EventKey<'a>>)> = kids
                 .keys()
-                .flat_map(|&fork| self.answered_side_batches(fork, &kids))
+                .flat_map(|&fork| {
+                    self.answered_side_batches(fork, &kids)
+                        .into_iter()
+                        .chain(self.answered_carrier_results(fork, &kids))
+                })
                 .collect();
             for (head, subtree) in side_batches {
                 if !pruned.contains(&head) {
@@ -413,6 +417,181 @@ impl<'a> Index<'a> {
                     && children.get(*key).is_none_or(|count| *count == 0)
             })
             .map(|(_, event)| *event)
+            .collect()
+    }
+
+    /// The source projection annotates an expanded assistant record's empty
+    /// physical tail with its provider-response or record-only group. Follow
+    /// only that contiguous, same-scope group to find its uniquely named calls.
+    /// User turns, results, lifecycle boundaries and foreign responses stop it.
+    fn carrier_calls(&self, fork: EventKey<'a>) -> Option<BTreeSet<ToolCallId>> {
+        let carrier = self.events.get(&fork).copied()?;
+        if !carries_no_conversation(carrier) || !carrier.text.as_str().is_empty() {
+            return None;
+        }
+        let response = self.responses.get(fork.2)?;
+        let mut current = Some(carrier);
+        let mut calls = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        while let Some(event) = current {
+            let node = key(event)?;
+            if (node.0, node.1) != (fork.0, fork.1) || self.responses.get(node.2) != Some(response)
+            {
+                break;
+            }
+            if !seen.insert(node) {
+                return None;
+            }
+            match (event.role, event.kind) {
+                (Role::Assistant, EventKind::ToolInvocation) => {
+                    let call = event.tool.as_ref()?.call_id.as_ref()?;
+                    if !calls.insert(call.clone()) {
+                        return None;
+                    }
+                }
+                (Role::Assistant, EventKind::Message) => {}
+                _ if carries_no_conversation(event) && event.text.as_str().is_empty() => {}
+                _ => break,
+            }
+            current = self.parent(event).ok()?;
+        }
+        (!calls.is_empty()).then_some(calls)
+    }
+
+    /// A result-only side batch answering calls from a proven physical tail.
+    /// It may contain projected result carriers, but never another invocation,
+    /// user instruction, assistant continuation, or lifecycle event.
+    fn carrier_result_batch(
+        &self,
+        head: EventKey<'a>,
+        fork: EventKey<'a>,
+        calls: &BTreeSet<ToolCallId>,
+        kids: &BTreeMap<EventKey<'a>, Vec<EventKey<'a>>>,
+    ) -> Option<Vec<EventKey<'a>>> {
+        let mut batch = vec![head];
+        let mut seen = BTreeSet::new();
+        let mut answers = BTreeSet::new();
+        let mut position = 0;
+        while let Some(&node) = batch.get(position) {
+            position += 1;
+            if (node.0, node.1) != (fork.0, fork.1) || !seen.insert(node) {
+                return None;
+            }
+            let event = self.events.get(&node).copied()?;
+            if event.kind == EventKind::ToolResult {
+                let call = event.tool.as_ref()?.call_id.as_ref()?;
+                if !calls.contains(call) || !answers.insert(call.clone()) {
+                    return None;
+                }
+            } else if !carries_no_conversation(event) || !event.text.as_str().is_empty() {
+                return None;
+            }
+            batch.extend(kids.get(&node).into_iter().flatten().copied());
+        }
+        (!answers.is_empty()).then_some(batch)
+    }
+
+    /// A companion return batch is complete evidence only when another child
+    /// really continues the conversation. An unmatched result or another empty
+    /// carrier is not such a continuation, and physical recency is irrelevant.
+    fn carrier_continues(
+        &self,
+        head: EventKey<'a>,
+        fork: EventKey<'a>,
+        calls: &BTreeSet<ToolCallId>,
+        kids: &BTreeMap<EventKey<'a>, Vec<EventKey<'a>>>,
+    ) -> bool {
+        let mut pending = vec![head];
+        let mut seen = BTreeSet::new();
+        while let Some(node) = pending.pop() {
+            if (node.0, node.1) != (fork.0, fork.1) || !seen.insert(node) {
+                return false;
+            }
+            let Some(event) = self.events.get(&node).copied() else {
+                return false;
+            };
+            if event.kind == EventKind::ToolResult {
+                if !event
+                    .tool
+                    .as_ref()
+                    .and_then(|tool| tool.call_id.as_ref())
+                    .is_some_and(|call| calls.contains(call))
+                {
+                    return false;
+                }
+            } else if !carries_no_conversation(event) {
+                return true;
+            }
+            pending.extend(kids.get(&node).into_iter().flatten().copied());
+        }
+        false
+    }
+
+    /// Answers before the next actual conversation/lifecycle boundary. This
+    /// includes a continuing child's result prefix, but not results from the
+    /// new response or turn it reaches. Distinct siblings cannot both prove
+    /// they are the unique answer to one call in the source carrier.
+    fn carrier_prefix_answers(
+        &self,
+        head: EventKey<'a>,
+        fork: EventKey<'a>,
+        calls: &BTreeSet<ToolCallId>,
+        kids: &BTreeMap<EventKey<'a>, Vec<EventKey<'a>>>,
+    ) -> Option<BTreeSet<ToolCallId>> {
+        let mut pending = vec![head];
+        let mut seen = BTreeSet::new();
+        let mut answers = BTreeSet::new();
+        while let Some(node) = pending.pop() {
+            if (node.0, node.1) != (fork.0, fork.1) || !seen.insert(node) {
+                return None;
+            }
+            let event = self.events.get(&node).copied()?;
+            if event.kind == EventKind::ToolResult {
+                let call = event.tool.as_ref()?.call_id.as_ref()?;
+                if !calls.contains(call) || !answers.insert(call.clone()) {
+                    return None;
+                }
+            } else if !carries_no_conversation(event) {
+                continue;
+            }
+            pending.extend(kids.get(&node).into_iter().flatten().copied());
+        }
+        Some(answers)
+    }
+
+    fn answered_carrier_results(
+        &self,
+        fork: EventKey<'a>,
+        kids: &BTreeMap<EventKey<'a>, Vec<EventKey<'a>>>,
+    ) -> Vec<(EventKey<'a>, Vec<EventKey<'a>>)> {
+        let Some(calls) = self.carrier_calls(fork) else {
+            return Vec::new();
+        };
+        let Some(children) = kids.get(&fork) else {
+            return Vec::new();
+        };
+        if children.len() < 2
+            || !children
+                .iter()
+                .any(|&child| self.carrier_continues(child, fork, &calls, kids))
+        {
+            return Vec::new();
+        }
+        let mut answered = BTreeSet::new();
+        for &child in children {
+            let Some(answers) = self.carrier_prefix_answers(child, fork, &calls, kids) else {
+                return Vec::new();
+            };
+            if !answers.into_iter().all(|call| answered.insert(call)) {
+                return Vec::new();
+            }
+        }
+        children
+            .iter()
+            .filter_map(|&child| {
+                self.carrier_result_batch(child, fork, &calls, kids)
+                    .map(|batch| (child, batch))
+            })
             .collect()
     }
 
@@ -556,7 +735,11 @@ impl<'a> Index<'a> {
                 continue;
             };
             let mut pending = BTreeSet::new();
-            for (_, batch) in self.answered_side_batches(fork, &kids) {
+            for (_, batch) in self
+                .answered_side_batches(fork, &kids)
+                .into_iter()
+                .chain(self.answered_carrier_results(fork, &kids))
+            {
                 if batch
                     .iter()
                     .all(|id| permitted.contains(id) && !selected.contains(id))

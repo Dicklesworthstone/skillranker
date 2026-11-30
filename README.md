@@ -781,6 +781,18 @@ Session and workspace declarations are checked across the retained records.
 Legacy linear transcripts without parent fields remain supported, including
 anonymous user records followed by assistant work.
 
+Every tool invocation and result in a multi-block Claude record is retained with
+its own stable event identity. Assistant prose and genuine user text remain
+available, while injected text keeps its lower authority. A physical record is
+admitted as a whole under the event budget, so a cursor cannot skip its remaining
+tool blocks. Content-free source records also carry a verifiable byte watermark,
+allowing observation to advance through metadata-only stretches that retain
+their session identity.
+
+Parser 5 uses fresh observation and cursor namespaces. The first observation
+rebuilds bounded source evidence; historical rows from earlier parsers remain
+unchanged and cannot be upgraded under a newly expanded tool identity.
+
 Ranking keeps the newest complete records when a byte window contains more than
 the record limit. Observation keeps its forward cursor so repeated passes can
 catch up without skipping older records; its cursor still identifies the physical

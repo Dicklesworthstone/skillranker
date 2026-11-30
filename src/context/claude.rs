@@ -107,6 +107,8 @@ pub fn validate_claude_snapshot(
     let mut had_parent_links = false;
     let mut seen_ids = BTreeSet::new();
     let mut seen_indices = BTreeSet::new();
+    let mut source_parents = BTreeSet::new();
+    let mut fragment_ids = BTreeSet::new();
     let mut omitted_attachments = BTreeSet::new();
     let mut anonymous_attachments = false;
     let mut partial = snapshot.incomplete_tail
@@ -139,47 +141,91 @@ pub fn validate_claude_snapshot(
                 return Err(ClaudeSelectionError::WorkspaceMismatch);
             }
         }
-        had_parent_links |= record.parent_declared;
+        had_parent_links |= !record.sidechain && record.parent_declared;
         partial |= record.content_omitted;
-        let event = match (record.event_index, record.placeholder.as_ref()) {
-            (Some(index), None) if seen_indices.insert(index) => snapshot
-                .events
-                .get(index)
-                .ok_or(ClaudeSelectionError::MalformedTranscript)?,
-            (None, Some(event)) => event,
-            (None, None) if !record.content_omitted => continue,
+        let projected = match (record.event_index, record.placeholder.as_ref()) {
+            (Some(index), None) if record.event_count > 0 => {
+                let end = index
+                    .checked_add(record.event_count)
+                    .ok_or(ClaudeSelectionError::MalformedTranscript)?;
+                if !(index..end).all(|index| seen_indices.insert(index)) {
+                    return Err(ClaudeSelectionError::MalformedTranscript);
+                }
+                snapshot
+                    .events
+                    .get(index..end)
+                    .ok_or(ClaudeSelectionError::MalformedTranscript)?
+            }
+            (None, Some(event)) if record.event_count == 0 && !record.carrier => {
+                std::slice::from_ref(event)
+            }
+            (None, None)
+                if record.event_count == 0 && !record.carrier && !record.content_omitted =>
+            {
+                continue;
+            }
             _ => return Err(ClaudeSelectionError::MalformedTranscript),
         };
-        if let Some(id) = &event.event_id
-            && !seen_ids.insert(id.clone())
-        {
+        // Internal fragment links do not turn a legacy source with no parent
+        // declarations into a native graph with several independent roots.
+        had_parent_links |= !record.sidechain
+            && projected
+                .first()
+                .is_some_and(|event| event.parent_id.is_some());
+        if let Some(parent) = projected.first().and_then(|event| event.parent_id.as_ref()) {
+            source_parents.insert(parent.clone());
+        }
+        if record.event_count > 1 {
+            fragment_ids.extend(
+                projected[..projected.len() - 1]
+                    .iter()
+                    .filter_map(|event| event.event_id.clone()),
+            );
+        }
+        if record.carrier && projected.len() < 2 {
             return Err(ClaudeSelectionError::MalformedTranscript);
         }
-        had_parent_links |= event.parent_id.is_some();
-        if record.sidechain {
-            continue;
-        }
-        if let Some(response) = &record.response_id {
-            let id = event
-                .event_id
-                .as_ref()
-                .ok_or(ClaudeSelectionError::MalformedTranscript)?;
-            if event.role != Role::Assistant {
+        for (position, event) in projected.iter().enumerate() {
+            if let Some(id) = &event.event_id
+                && !seen_ids.insert(id.clone())
+            {
                 return Err(ClaudeSelectionError::MalformedTranscript);
             }
-            responses.insert(id.clone(), response.clone());
-        }
-        if record.attachments_omitted {
-            match &event.event_id {
-                Some(id) => {
-                    omitted_attachments.insert(id.clone());
-                }
-                None => anonymous_attachments = true,
+            let carrier = record.carrier && position + 1 == projected.len();
+            if carrier
+                && (event.role != Role::System
+                    || event.kind != EventKind::Message
+                    || !event.text.as_str().is_empty()
+                    || event.tool.is_some())
+            {
+                return Err(ClaudeSelectionError::MalformedTranscript);
             }
+            if record.sidechain {
+                continue;
+            }
+            if let Some(response) = &record.response_id {
+                let id = event
+                    .event_id
+                    .as_ref()
+                    .ok_or(ClaudeSelectionError::MalformedTranscript)?;
+                if event.role != Role::Assistant && !carrier {
+                    return Err(ClaudeSelectionError::MalformedTranscript);
+                }
+                responses.insert(id.clone(), response.clone());
+            }
+            if record.attachments_omitted {
+                match &event.event_id {
+                    Some(id) => {
+                        omitted_attachments.insert(id.clone());
+                    }
+                    None => anonymous_attachments = true,
+                }
+            }
+            events.push(event.clone());
         }
-        events.push(event.clone());
     }
     if seen_indices.len() != snapshot.events.len()
+        || !source_parents.is_disjoint(&fragment_ids)
         || (had_parent_links && events.iter().any(|event| event.event_id.is_none()))
     {
         return Err(ClaudeSelectionError::MalformedTranscript);

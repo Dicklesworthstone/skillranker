@@ -2587,7 +2587,7 @@ fn native_observe_candidate_journey(split: bool, failed: bool, timing: &str, can
     // Verify native session cursor is isolated under native namespace
     let (cur_gen, last_ev): (i64, String) = conn
         .query_row(
-            "SELECT transcript_generation, last_complete_event_id FROM session_cursors WHERE session_id = 'native:claude_code:native-sess-1'",
+            "SELECT transcript_generation, last_complete_event_id FROM session_cursors WHERE session_id = 'native:claude_code:parser-5:native-sess-1'",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -2758,7 +2758,7 @@ fn test_observe_cli_cass_and_normalized_same_ids_cannot_move_native_cursor() {
 
     let cur_gen_native: i64 = conn
         .query_row(
-            "SELECT transcript_generation FROM session_cursors WHERE session_id = 'native:claude_code:shared-session'",
+            "SELECT transcript_generation FROM session_cursors WHERE session_id = 'native:claude_code:parser-5:shared-session'",
             [],
             |r| r.get(0),
         )
@@ -2786,7 +2786,7 @@ fn test_observe_cli_cass_and_normalized_same_ids_cannot_move_native_cursor() {
 
     let cur_gen_native_after_cass: i64 = conn
         .query_row(
-            "SELECT transcript_generation FROM session_cursors WHERE session_id = 'native:claude_code:shared-session'",
+            "SELECT transcript_generation FROM session_cursors WHERE session_id = 'native:claude_code:parser-5:shared-session'",
             [],
             |r| r.get(0),
         )
@@ -2860,10 +2860,10 @@ fn test_observe_cli_cass_and_normalized_same_ids_cannot_move_native_cursor() {
         .expect("query normalized cursor");
     assert_eq!(cur_gen_norm, 1);
 
-    // Native cursor at "native:claude_code:shared-session" STILL IS AT GENERATION 1!
+    // Native cursor at "native:claude_code:parser-5:shared-session" STILL IS AT GENERATION 1!
     let cur_gen_native_after_norm: i64 = conn
         .query_row(
-            "SELECT transcript_generation FROM session_cursors WHERE session_id = 'native:claude_code:shared-session'",
+            "SELECT transcript_generation FROM session_cursors WHERE session_id = 'native:claude_code:parser-5:shared-session'",
             [],
             |r| r.get(0),
         )
@@ -2876,7 +2876,7 @@ fn test_observe_cli_cass_and_normalized_same_ids_cannot_move_native_cursor() {
     // An import can supply a complete native cursor string as its opaque ID.
     // It must still start its own generation, never join the native namespace.
     let mut spoof = ctx_val;
-    spoof["session_id"] = serde_json::json!("native:claude_code:shared-session");
+    spoof["session_id"] = serde_json::json!("native:claude_code:parser-5:shared-session");
     fs::write(&ctx_path, spoof.to_string()).expect("write spoofed cursor ID");
     for expected in [1, 2] {
         let output = std::process::Command::new(bin)
@@ -2890,7 +2890,7 @@ fn test_observe_cli_cass_and_normalized_same_ids_cannot_move_native_cursor() {
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(value["cursor_generation"], expected);
         let native_generation: i64 = conn.query_row(
-            "SELECT transcript_generation FROM session_cursors WHERE session_id='native:claude_code:shared-session'",
+            "SELECT transcript_generation FROM session_cursors WHERE session_id='native:claude_code:parser-5:shared-session'",
             [], |row| row.get(0),
         ).unwrap();
         assert_eq!(native_generation, 1);
@@ -3234,4 +3234,188 @@ fn native_late_confirmation_clears_provisional_credit_across_observes() {
 fn native_confirmation_must_arrive_inside_the_thirty_minute_window() {
     native_observe_timed_journey(false, false, "expired-confirmation");
     native_observe_timed_journey(true, false, "expired-confirmation");
+}
+
+#[test]
+fn native_claude_projection_upgrade_keeps_legacy_rows_and_observes_every_tool_block() {
+    let fixture = ObserveBoundaryFixture::new();
+    let workspace = fixture.root.join("workspace");
+    let ledger = fixture.root.join("ledger");
+    let skill_dir = workspace.join(".claude/skills/code-review");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: code-review\ndescription: Review Rust code.\n---\nCheck ownership and tests.\n",
+    )
+    .unwrap();
+    let listing = fixture
+        .command()
+        .args(["roster", "--json"])
+        .output()
+        .unwrap();
+    assert!(listing.status.success());
+    let listing: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
+    let skill_id = listing["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["name"] == "code-review")
+        .unwrap()["skill_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let session = "projection-session";
+    let rows = [
+        serde_json::json!({
+            "type": "user", "uuid": "user-1", "sessionId": session, "cwd": workspace,
+            "message": { "role": "user", "content": "Review the Rust changes." }
+        }),
+        serde_json::json!({
+            "type": "assistant", "uuid": "assistant-batch", "parentUuid": "user-1",
+            "sessionId": session,
+            "message": {
+                "id": "response-batch", "role": "assistant",
+                "content": [
+                    { "type": "text", "text": "Review both modules." },
+                    { "type": "tool_use", "id": "call-1", "name": "code-review",
+                      "input": { "path": "src/first.rs" } },
+                    { "type": "tool_use", "id": "call-2", "name": "code-review",
+                      "input": { "path": "src/second.rs" } }
+                ]
+            }
+        }),
+        serde_json::json!({
+            "type": "user", "uuid": "result-batch", "parentUuid": "assistant-batch",
+            "sessionId": session,
+            "message": { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "call-1",
+                  "content": "First review completed", "is_error": false },
+                { "type": "tool_result", "tool_use_id": "call-2",
+                  "content": "Second review completed", "is_error": false }
+            ]}
+        }),
+    ];
+    let transcript = rows
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(workspace.join("projection.jsonl"), &transcript).unwrap();
+
+    // The old parser assigned one UUID to one selected tool. Keep that row and
+    // watermark as historical evidence; parser 5 must not reinterpret either.
+    let legacy_key = format!("native:{session}:main:assistant-batch:{skill_id}");
+    let legacy = NewObservation {
+        observation_id: format!("obs-{legacy_key}"),
+        source_event_key: legacy_key,
+        workspace_root: workspace.to_string_lossy().to_string(),
+        session_id: session.into(),
+        agent_branch: "main".into(),
+        attributed_event_id: None,
+        skill_id,
+        evidence_state: EvidenceState::Attempted,
+        observed_at_unix_ms: 1_000,
+    };
+    let legacy_cursor = SessionCursor {
+        workspace_root: workspace.to_string_lossy().to_string(),
+        session_id: format!("native:claude_code:{session}"),
+        agent_branch: "main".into(),
+        cursor_kind: CursorKind::Observation,
+        transcript_generation: 7,
+        last_complete_event_id: "result-batch".into(),
+        last_offset_bytes: transcript.len() as u64,
+        updated_at_unix_ms: 1_000,
+    };
+    let (invocation, cx) = test_invocation();
+    assert!(
+        record_observations_with_cursor(
+            &invocation,
+            &cx,
+            LedgerAccess::ExistingOnly,
+            LedgerLocation::Directory(ledger.clone()),
+            std::slice::from_ref(&legacy),
+            &legacy_cursor,
+            Some(0),
+        )
+        .unwrap()
+    );
+
+    let connection = Connection::open(ledger.join(LEDGER_FILE)).unwrap();
+    let prefix = format!(
+        "native:claude-v{}:%",
+        skillranker::context::jsonl::PARSER_VERSION
+    );
+    let current_cursor = format!(
+        "native:claude_code:parser-{}:{session}",
+        skillranker::context::jsonl::PARSER_VERSION
+    );
+    let mut first_ids = None;
+    for generation in [1, 2] {
+        let output = fixture
+            .command()
+            .args([
+                "observe",
+                "--transcript",
+                "projection.jsonl",
+                "--harness",
+                "claude_code",
+                "--dir",
+            ])
+            .arg(&ledger)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{} / {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["observations_recorded"], 2, "{value}");
+        assert_eq!(value["cursor_generation"], generation, "{value}");
+        let mut statement = connection.prepare(
+            "SELECT observation_id, evidence_state FROM observations WHERE source_event_key LIKE ?1 ORDER BY observation_id"
+        ).unwrap();
+        let observed = statement
+            .query_map([&prefix], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(observed.len(), 2);
+        assert!(observed.iter().all(|(_, state)| state == "loaded"));
+        if let Some(ids) = &first_ids {
+            assert_eq!(&observed, ids);
+        } else {
+            first_ids = Some(observed);
+        }
+        let old: String = connection
+            .query_row(
+                "SELECT evidence_state FROM observations WHERE observation_id=?1",
+                [&legacy.observation_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old, "attempted");
+        let old_generation: u64 = connection
+            .query_row(
+                "SELECT transcript_generation FROM session_cursors WHERE session_id=?1",
+                [&legacy_cursor.session_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_generation, 7);
+        let new_generation: u64 = connection
+            .query_row(
+                "SELECT transcript_generation FROM session_cursors WHERE session_id=?1",
+                [&current_cursor],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_generation, generation);
+    }
 }

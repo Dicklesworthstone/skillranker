@@ -20,7 +20,9 @@ use crate::authorized_read::{AuthorizedRoot, AuthorizedRoots, FileKind, ReadErro
 use crate::context::branch::{
     ActiveBranch, BranchResolutionTarget, resolve_active_branch_with_response_evidence,
 };
-use crate::context::jsonl::{SkipKind, parse_line};
+use crate::context::jsonl::{
+    MAX_NATIVE_PROJECTED_EVENTS, NativeRecordMetadata, SkipKind, parse_snapshot_record,
+};
 use crate::context::{CurrentRequest, EventKind, NormalizedEvent, PrivateText, Role};
 use crate::identity::{BranchId, EventId, SessionId};
 use crate::limits::{
@@ -29,7 +31,7 @@ use crate::limits::{
 use crate::output::ContextQuality;
 use crate::runtime::EntryClock;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -256,192 +258,123 @@ pub fn apply_claude_prompt_overlay_before(
         .collect::<Vec<_>>();
     partial |= records.next().is_some();
     lines.reverse();
-    let mut parsed_events = Vec::with_capacity(lines.len());
+    let mut retained: VecDeque<OverlayRecord> = VecDeque::new();
+    let mut projected_count = 0usize;
+    for line in lines {
+        checkpoint(clock)?;
+        let record = project_overlay_record(line)?;
+        while projected_count + record.events.len() > MAX_NATIVE_PROJECTED_EVENTS {
+            let Some(previous) = retained.pop_front() else {
+                return Err(malformed(
+                    "one transcript record exceeds the logical event limit",
+                ));
+            };
+            projected_count -= previous.events.len();
+            partial = true;
+        }
+        projected_count += record.events.len();
+        retained.push_back(record);
+    }
+
+    let mut parsed_events = Vec::with_capacity(projected_count);
     let mut event_ids = BTreeSet::new();
-    let mut sidechain_ids: BTreeSet<EventId> = BTreeSet::new();
+    let mut source_parents = BTreeSet::new();
+    let mut fragment_ids = BTreeSet::new();
     let mut responses: BTreeMap<EventId, String> = BTreeMap::new();
-    // Native Claude records name the hook turn with promptId and the DAG node
-    // with uuid. Only a message that actually represents this hook prompt can
-    // bind the two: tool results and injected skill bodies may share promptId.
+    // Only the actual user text event can bind promptId to the record UUID.
+    // Its accompanying tool-result fragments retain their own identities.
     let mut prompt_records: BTreeSet<EventId> = BTreeSet::new();
     let mut turn_under_way = false;
     let mut native_lineage = false;
-    let check_session = |value: &Value| -> Result<(), OverlayError> {
-        for key in ["sessionId", "session_id"] {
-            if let Some(observed) = value.get(key) {
-                let observed = observed
-                    .as_str()
-                    .and_then(|v| SessionId::new(v).ok())
-                    .ok_or_else(|| malformed("invalid transcript session identity"))?;
-                if let Some(expected) = hook_session_id.as_ref() {
-                    if expected != &observed {
-                        return Err(OverlayError::SessionMismatch {
-                            hook_session: expected.clone(),
-                            transcript_session: observed,
-                        });
-                    }
-                } else {
-                    return Err(OverlayError::CrossSessionReadForbidden);
-                }
-            }
-        }
-        Ok(())
-    };
-    for line in lines {
+    for record in retained {
         checkpoint(clock)?;
-        // Harness-internal records (attachments, queue operations, titles,
-        // mode markers) carry no conversation content for this overlay, but
-        // they ARE lineage nodes: current transcripts chain parentUuid
-        // through them, so dropping the node would shatter the graph into
-        // hundreds of one-event sub-chains. They become empty system events
-        // that preserve the edge; genuine malformation stays fatal because
-        // the overlay binds the authoritative prompt.
-        let event = match parse_line(line) {
-            Err(SkipKind::Oversize) => {
-                // Over the per-record parse limit is not malformation: a large
-                // tool result or a pasted image. Its content is dropped unread,
-                // but the chain runs through it, so its lineage identity is
-                // kept and the context is reported partial.
-                let identity = serde_json::from_slice::<LineageIdentity>(line)
-                    .map_err(|_| malformed("oversized transcript record has no valid identity"))?;
-                let sessions = [
-                    ("sessionId", identity.session_camel),
-                    ("session_id", identity.session_id),
-                ];
-                check_session(&Value::Object(
-                    sessions
-                        .into_iter()
-                        .filter_map(|(key, value)| Some((key.to_owned(), Value::String(value?))))
-                        .collect(),
-                ))?;
-                partial = true;
-                let Some(event_id) = identity
-                    .uuid
-                    .or(identity.event_id)
-                    .and_then(|v| EventId::new(v).ok())
-                else {
-                    continue;
-                };
-                if identity.is_sidechain == Some(true) {
-                    sidechain_ids.insert(event_id.clone());
+        if let Some(observed) = &record.metadata.session_id {
+            match hook_session_id.as_ref() {
+                Some(expected) if expected != observed => {
+                    return Err(OverlayError::SessionMismatch {
+                        hook_session: expected.clone(),
+                        transcript_session: observed.clone(),
+                    });
                 }
-                let parent_id = identity
-                    .parent_uuid
-                    .or(identity.parent_id)
-                    .and_then(|v| EventId::new(v).ok());
-                native_lineage |= parent_id.is_some();
-                if !event_ids.insert(event_id.clone()) {
+                None => return Err(OverlayError::CrossSessionReadForbidden),
+                Some(_) => {}
+            }
+        }
+        partial |= record.metadata.content_omitted;
+        native_lineage |= !record.metadata.sidechain && record.had_parent_links;
+        if let Some(parent) = record
+            .events
+            .first()
+            .and_then(|event| event.parent_id.as_ref())
+        {
+            source_parents.insert(parent.clone());
+        }
+        if record.events.len() > 1 {
+            fragment_ids.extend(
+                record.events[..record.events.len() - 1]
+                    .iter()
+                    .filter_map(|event| event.event_id.clone()),
+            );
+        }
+        let last = record.events.len().checked_sub(1);
+        for (position, event) in record.events.into_iter().enumerate() {
+            if let Some(id) = &event.event_id {
+                if !event_ids.insert(id.clone()) {
                     return Err(malformed("duplicate transcript event identity"));
                 }
-                parsed_events.push(placeholder(event_id, parent_id));
+                if let Some(response) = &record.metadata.response_id {
+                    let carrier = record.metadata.carrier && last == Some(position);
+                    if event.role != Role::Assistant && !carrier {
+                        return Err(malformed(
+                            "response identity belongs to a non-assistant record",
+                        ));
+                    }
+                    responses.insert(id.clone(), response.clone());
+                }
+            } else if record.metadata.response_id.is_some() {
+                return Err(malformed("response fragment lacks event identity"));
+            }
+            // Source identity is still checked above, but a sidechain never
+            // becomes main-agent context, even in an anonymous legacy file.
+            if record.metadata.sidechain {
                 continue;
             }
-            Err(SkipKind::DuplicateKey) => {
-                return Err(malformed("duplicate key in transcript record"));
-            }
-            Err(SkipKind::Corrupt) => {
-                return Err(malformed("corrupt transcript JSON record"));
-            }
-            Ok(event) => event,
-            Err(SkipKind::Unmodeled) => {
-                // Lineage pass-through: the record carries no conversation
-                // content, but current transcripts chain parentUuid through
-                // harness-internal records, so the node must survive as an
-                // empty system event or the graph shatters into one-event
-                // sub-chains.
-                let value = decode_json(line, ONE_TRANSCRIPT_RECORD_BYTES.max())
-                    .map_err(|_| malformed("corrupt, duplicate or oversized transcript record"))?;
-                check_session(&value)?;
-                let Some(event_id) = value
-                    .get("uuid")
-                    .or_else(|| value.get("event_id"))
-                    .and_then(Value::as_str)
-                    .and_then(|v| EventId::new(v.to_owned()).ok())
-                else {
-                    continue;
-                };
-                if value.get("isSidechain").and_then(Value::as_bool) == Some(true) {
-                    sidechain_ids.insert(event_id.clone());
-                }
-                native_lineage |= value.get("parentUuid").is_some();
-                let parent_id = value
-                    .get("parentUuid")
-                    .or_else(|| value.get("parent_id"))
-                    .and_then(Value::as_str)
-                    .and_then(|v| EventId::new(v.to_owned()).ok());
-                if !event_ids.insert(event_id.clone()) {
-                    return Err(malformed("duplicate transcript event identity"));
-                }
-                parsed_events.push(placeholder(event_id, parent_id));
-                continue;
-            }
-        };
-        let value = decode_json(line, ONE_TRANSCRIPT_RECORD_BYTES.max())
-            .map_err(|_| malformed("corrupt, duplicate or oversized transcript record"))?;
-        if value.get("isSidechain").and_then(Value::as_bool) == Some(true)
-            && let Some(id) = &event.event_id
-        {
-            sidechain_ids.insert(id.clone());
-        }
-        native_lineage |= value.get("parentUuid").is_some();
-        check_session(&value)?;
-        if let Some(id) = &event.event_id
-            && !event_ids.insert(id.clone())
-        {
-            return Err(malformed("duplicate transcript event identity"));
-        }
-        let recorded_prompt = if value.get("type").and_then(Value::as_str) == Some("user") {
-            value
-                .get("promptId")
-                .map(|value| {
-                    value
-                        .as_str()
-                        .and_then(|value| EventId::new(value).ok())
-                        .ok_or_else(|| malformed("invalid transcript prompt identity"))
-                })
-                .transpose()?
-        } else {
-            None
-        };
-        if let Some(prompt_id) = &prompt_event_id
-            && let Some(recorded_prompt) = &recorded_prompt
-        {
-            if event.event_id.as_ref() == Some(prompt_id) && recorded_prompt != prompt_id {
-                return Err(malformed("conflicting transcript prompt identity"));
-            }
-            let notification = event.role == Role::System
-                && value.pointer("/origin/kind").and_then(Value::as_str)
-                    == Some("task-notification")
-                && is_task_notification(value.pointer("/message/content"))
-                && prompt_text.starts_with(TASK_NOTIFICATION);
-            if recorded_prompt == prompt_id
-                && event.kind == EventKind::Message
-                && (event.role == Role::User || notification)
+            if let Some(prompt_id) = &prompt_event_id
+                && let Some(recorded_prompt) = &record.recorded_prompt
             {
-                let id = event
-                    .event_id
-                    .clone()
-                    .ok_or_else(|| malformed("recorded prompt lacks event identity"))?;
-                prompt_records.insert(id);
+                if event.event_id.as_ref() == Some(prompt_id) && recorded_prompt != prompt_id {
+                    return Err(malformed("conflicting transcript prompt identity"));
+                }
+                let notification = event.role == Role::System
+                    && record.notification_origin
+                    && record.task_notification
+                    && prompt_text.starts_with(TASK_NOTIFICATION);
+                if recorded_prompt == prompt_id
+                    && event.kind == EventKind::Message
+                    && (event.role == Role::User || notification)
+                {
+                    let id = event
+                        .event_id
+                        .clone()
+                        .ok_or_else(|| malformed("recorded prompt lacks event identity"))?;
+                    prompt_records.insert(id);
+                }
             }
+            parsed_events.push(event);
         }
-        // Claude writes each content block of one API response as its own
-        // record; they share `message.id`.
-        if let Some(id) = &event.event_id
-            && value.get("type").and_then(Value::as_str) == Some("assistant")
-            && let Some(response) = value.pointer("/message/id").and_then(Value::as_str)
-        {
-            responses.insert(id.clone(), response.to_owned());
-        }
-        // A record of this prompt's turn that is not itself a notification
-        // proves the turn already began under this prompt id.
         if let Some(prompt_id) = &prompt_event_id
-            && recorded_prompt.as_ref() == Some(prompt_id)
-            && !is_task_notification(value.pointer("/message/content"))
+            && !record.metadata.sidechain
+            && record.recorded_prompt.as_ref() == Some(prompt_id)
+            && !record.task_notification
         {
             turn_under_way = true;
         }
-        parsed_events.push(event);
+    }
+
+    if !source_parents.is_disjoint(&fragment_ids) {
+        return Err(malformed(
+            "native parent refers to an internal content fragment",
+        ));
     }
 
     // Claude runs this hook again when a background task finishes inside a
@@ -452,32 +385,13 @@ pub fn apply_claude_prompt_overlay_before(
         return Err(OverlayError::NotificationInTurn);
     }
 
-    let had_parent_links =
-        native_lineage || parsed_events.iter().any(|event| event.parent_id.is_some());
+    let had_parent_links = native_lineage;
 
     // 3. Overlay the authoritative prompt
 
-    // The overlay advises the main agent, so subagent sidechain records
-    // (isSidechain: true) are out of its scope: they are not the chain a new
-    // user prompt extends, and their leaves would otherwise be
-    // indistinguishable from the main-chain tip, making every session that
-    // ever spawned a subagent unresolvable. Excluding them here — not from
-    // the normalized model, so observation and ranking semantics are
-    // untouched — keeps genuine sibling forks and multiple roots ambiguous,
-    // as they must be.
-    let mut work_events: Vec<NormalizedEvent> = if had_parent_links {
-        parsed_events
-            .into_iter()
-            .filter(|event| {
-                event
-                    .event_id
-                    .as_ref()
-                    .is_none_or(|id| !sidechain_ids.contains(id))
-            })
-            .collect()
-    } else {
-        parsed_events
-    };
+    // Sidechains were excluded record by record after source validation.
+    // Remaining main-agent forks still require an unambiguous continuation.
+    let mut work_events = parsed_events;
 
     let mut matched_index = None;
     if let Some(target_pid) = &prompt_event_id {
@@ -634,39 +548,78 @@ pub fn apply_claude_prompt_overlay_before(
     })
 }
 
-/// The lineage fields of a record whose content is not read. Every other
-/// field is skipped without being built, so reading this is bounded by the
-/// record's bytes, not by its structure. A repeated identity key is an error.
-/// Claude records carry both session key spellings, so each is read and
-/// checked, as for any other record.
-#[derive(serde::Deserialize)]
-struct LineageIdentity {
-    uuid: Option<String>,
-    event_id: Option<String>,
-    #[serde(rename = "parentUuid")]
-    parent_uuid: Option<String>,
-    parent_id: Option<String>,
-    #[serde(rename = "sessionId")]
-    session_camel: Option<String>,
-    session_id: Option<String>,
-    #[serde(rename = "isSidechain")]
-    is_sidechain: Option<bool>,
+/// One physical record and its bounded projection. Source metadata is retained
+/// once, while event fragments never carry provider-independent user authority.
+struct OverlayRecord {
+    events: Vec<NormalizedEvent>,
+    metadata: NativeRecordMetadata,
+    had_parent_links: bool,
+    recorded_prompt: Option<EventId>,
+    task_notification: bool,
+    notification_origin: bool,
 }
 
-/// A content-free system event that keeps a parent link intact.
-fn placeholder(event_id: EventId, parent_id: Option<EventId>) -> NormalizedEvent {
-    NormalizedEvent {
-        event_id: Some(event_id),
-        parent_id,
-        turn_id: None,
-        agent_id: None,
-        branch_id: None,
-        role: Role::System,
-        kind: EventKind::Message,
-        timestamp_unix_ms: None,
-        text: PrivateText::new(String::new()),
-        tool: None,
+fn project_overlay_record(line: &[u8]) -> Result<OverlayRecord, OverlayError> {
+    let (parsed, metadata) =
+        parse_snapshot_record(line).map_err(|error| malformed(&error.to_string()))?;
+    if matches!(&parsed, Err(SkipKind::DuplicateKey)) {
+        return Err(malformed("duplicate key in transcript record"));
     }
+    let metadata = metadata.ok_or_else(|| malformed("corrupt transcript JSON record"))?;
+    let (events, modeled) = match parsed {
+        Ok(events) => (events, true),
+        Err(SkipKind::Oversize | SkipKind::Unmodeled) => {
+            (metadata.placeholder.iter().cloned().collect(), false)
+        }
+        Err(SkipKind::DuplicateKey) => return Err(malformed("duplicate key in transcript record")),
+        Err(SkipKind::Corrupt) => return Err(malformed("corrupt transcript JSON record")),
+    };
+    let mut had_parent_links = metadata.parent_declared
+        || events
+            .first()
+            .is_some_and(|event| event.parent_id.is_some());
+    let mut recorded_prompt = None;
+    let mut task_notification = false;
+    let mut notification_origin = false;
+    if line.len() <= ONE_TRANSCRIPT_RECORD_BYTES.max() {
+        let value = decode_json(line, ONE_TRANSCRIPT_RECORD_BYTES.max())
+            .map_err(|_| malformed("corrupt transcript JSON record"))?;
+        for key in ["sessionId", "session_id"] {
+            if value.get(key).is_some_and(Value::is_null) {
+                return Err(malformed("invalid transcript session identity"));
+            }
+        }
+        // Preserve the existing flat normalized-record compatibility. Only
+        // native parent declarations are graph evidence; internal fragment
+        // links do not establish a relationship between physical records.
+        if value.get("role").is_some() && value.get("kind").is_some() {
+            had_parent_links = events
+                .first()
+                .is_some_and(|event| event.parent_id.is_some());
+        }
+        if modeled && value.get("type").and_then(Value::as_str) == Some("user") {
+            recorded_prompt = value
+                .get("promptId")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .and_then(|value| EventId::new(value).ok())
+                        .ok_or_else(|| malformed("invalid transcript prompt identity"))
+                })
+                .transpose()?;
+        }
+        task_notification = is_task_notification(value.pointer("/message/content"));
+        notification_origin =
+            value.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification");
+    }
+    Ok(OverlayRecord {
+        events,
+        metadata,
+        had_parent_links,
+        recorded_prompt,
+        task_notification,
+        notification_origin,
+    })
 }
 
 /// The wrapper Claude puts around a background task's completion message.

@@ -3031,8 +3031,9 @@ fn observe_owned(
                     .cloned()
                     .unwrap_or_else(|| "main".to_string());
                 let key = format!(
-                    "native:{}:{}",
+                    "native:{}:parser-{}:{}",
                     harness_opt.map_or("", |h| h.as_str()),
+                    crate::context::jsonl::PARSER_VERSION,
                     session_id.as_str()
                 );
                 let stored = crate::storage::get_session_cursor(
@@ -3283,7 +3284,16 @@ fn observe_owned(
     let evidence_resolver =
         crate::pipeline::skill_evidence_resolver_from_roster(&roster, pi_native || codex_native);
 
-    let cursor_session_id = if is_native {
+    let cursor_session_id = if is_native && !pi_native && !codex_native {
+        // A new physical-record projection must rebuild its own watermark;
+        // older cursors cannot prove that every block was already processed.
+        format!(
+            "native:{}:parser-{}:{}",
+            crate::adapter::CLAUDE_CODE_ID,
+            crate::context::jsonl::PARSER_VERSION,
+            session_id
+        )
+    } else if is_native {
         format!("native:{}:{}", harness_opt.unwrap(), session_id)
     } else {
         // Frame every import, including absent producer/agent identities. Epoch
@@ -3465,10 +3475,21 @@ fn observe_owned(
                 ])
             )
         } else {
-            // Preserve the native source namespace.
+            // Pre-expansion UUID observations belong to their original parser.
+            // Preserve those rows without reinterpreting their tool identity.
             format!(
-                "native:{session_id}:{agent_branch}:{event_id_str}:{}",
-                obs.skill_id.as_str()
+                "native:claude-v{}:{}",
+                crate::context::jsonl::PARSER_VERSION,
+                serde_json::json!([
+                    workspace.to_string_lossy(),
+                    crate::adapter::CLAUDE_CODE_ID,
+                    normalized_context.agent_id.as_ref().map(|id| id.as_str()),
+                    session_id,
+                    agent_branch,
+                    normalized_context.context_epoch,
+                    event_id_str,
+                    obs.skill_id.as_str(),
+                ])
             )
         };
         // Derived from the uniqueness key rather than from a subset of it. `observation_id`

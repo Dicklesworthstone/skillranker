@@ -23,13 +23,18 @@ use nix::errno::Errno;
 use nix::fcntl::{OFlag, open};
 use nix::sys::stat::{Mode, SFlag, fstat};
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 // Identity validation and attribution changed: rebuild prior cursor state.
-pub const PARSER_VERSION: u32 = 4;
+pub const PARSER_VERSION: u32 = 5;
+
+/// Physical records and their logical expansion share a fixed event budget.
+/// A single record is never partially admitted or split across cursor commits.
+pub(crate) const MAX_NATIVE_PROJECTED_EVENTS: usize = NATIVE_TRANSCRIPT_TAIL_RECORDS.max();
 
 /// How far an observation read rewinds behind its own watermark.
 ///
@@ -42,8 +47,9 @@ pub const PARSER_VERSION: u32 = 4;
 /// re-reading costs nothing but the parse.
 ///
 /// This window IS the pending state: nothing is retained between passes, so the bound is also
-/// the expiry. The overlap also retains at most half the record budget so new records can
-/// advance. A pair outside either overlap bound is not re-paired and its row stays
+/// the expiry. The overlap retains at most half the physical and logical record budgets,
+/// except that its final physical record is always kept for exact watermark proof. A pair
+/// outside either overlap bound is not re-paired and its row stays
 /// `attempted`, which undercounts rather than invents. One transcript record is bounded at
 /// 256 KiB, so this holds several maximal records, and it is charged against the same
 /// OBSERVATION_DELTA_BYTES budget as the new bytes.
@@ -130,12 +136,19 @@ pub struct JsonlSnapshot {
     pub native_records: Vec<NativeRecordMetadata>,
 }
 
-/// Local provenance that is lost by ordinary content normalization. An event
-/// index refers only to this snapshot's events; a placeholder keeps an opaque
+/// Local provenance that is lost by ordinary content normalization. The event
+/// range refers only to this snapshot's events; a placeholder keeps an opaque
 /// native record's parent link without reading its content into the context.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeRecordMetadata {
+    /// Complete physical-record watermark; never an internal fragment identity.
+    pub source_record_id: Option<EventId>,
+    pub byte_end: u64,
     pub event_index: Option<usize>,
+    /// Number of consecutive logical events beginning at event_index.
+    pub event_count: usize,
+    /// The final empty system event is a proven physical-record carrier.
+    pub carrier: bool,
     pub placeholder: Option<NormalizedEvent>,
     pub session_id: Option<SessionId>,
     pub workspace: Option<String>,
@@ -152,6 +165,7 @@ pub enum JsonlError {
     Io,
     Deadline,
     Cancelled,
+    ProjectionLimit,
 }
 
 impl std::fmt::Display for JsonlError {
@@ -161,6 +175,7 @@ impl std::fmt::Display for JsonlError {
             Self::Io => "transcript could not be read",
             Self::Deadline => "transcript read reached the cleanup reserve",
             Self::Cancelled => "transcript read cancelled",
+            Self::ProjectionLimit => "one transcript record exceeds the logical event limit",
         })
     }
 }
@@ -295,20 +310,20 @@ fn read_snapshot(
     // it cannot do that by inode: the ledger persists an offset, a generation and the id of the
     // last complete record, not (dev, ino), so the caller can only supply the identity of the file
     // it just opened. Content is the available proof. The record the watermark names must be
-    // inside the window -- the rewind above guarantees it is, for a file that was appended to --
+    // inside the projected window -- read_window bounds overlap in logical events as well as
+    // physical records, always retaining the last physical record for this proof --
     // and if it is absent the transcript was replaced, rewritten or compacted, so the watermark
     // describes bytes that no longer mean what they meant. Re-read from the beginning rather than
     // trust an offset into a different file, and mark the read rebuilt so the generation advances
     // (sr-jgez).
     if kind == CursorKind::Observation
         && !rebuilt
-        && start > 0
         && let Some(cursor) = previous
         && let Some(expected) = cursor.last_event_id.as_ref()
-        && !snapshot
-            .events
-            .iter()
-            .any(|event| event.event_id.as_ref() == Some(expected))
+        && !snapshot.native_records.iter().any(|record| {
+            record.source_record_id.as_ref() == Some(expected)
+                && record.byte_end == cursor.byte_offset
+        })
     {
         return read_window(
             &mut file,
@@ -390,23 +405,21 @@ fn read_window(
     let mut buf = vec![0_u8; to_read as usize];
     file.read_exact(&mut buf).map_err(|_| JsonlError::Io)?;
 
-    // Reserve at least half the record budget for forward progress. The byte
-    // rewind alone can contain more than an entire record window when records
-    // are small. Keep the newest bounded overlap rather than abandoning all
-    // pending invocations when that happens. Scan only bytes already read under
-    // the existing byte cap; do not allocate or read a second overlap buffer.
+    // Reserve half of both record budgets for forward progress. A physical
+    // record can project to many tool events, so counting newlines alone may
+    // exhaust the logical budget before reaching the watermark to verify it.
+    // Inspect only bytes already read under the existing cap, retaining the
+    // newest whole records and always the final record that proves resumption.
     let mut offset = 0;
     if window.kind == CursorKind::Observation
         && let Some(watermark) = overlap_watermark
     {
         let prefix_len = watermark.saturating_sub(window.start).min(buf.len() as u64) as usize;
-        offset = buf[..prefix_len]
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, byte)| **byte == b'\n')
-            .nth(window.kind.record_cap() / 2)
-            .map_or(0, |(index, _)| index + 1);
+        offset = bounded_overlap_start(
+            &buf[..prefix_len],
+            window.align_to_record,
+            window.kind.record_cap() / 2,
+        )?;
     }
     parse_window(
         &buf[offset..],
@@ -422,6 +435,57 @@ fn read_window(
             rebuilt: window.rebuilt,
         },
     )
+}
+
+/// Keep complete source records nearest the watermark. The most recent one
+/// may consume over half the event budget; retaining it alone still permits
+/// identity verification before the no-progress path resumes without overlap.
+fn bounded_overlap_start(
+    prefix: &[u8],
+    leading_partial: bool,
+    record_cap: usize,
+) -> Result<usize, JsonlError> {
+    if prefix.last() != Some(&b'\n') {
+        // A rewritten watermark is not a source boundary. Normal parsing and
+        // exact byte-end identity validation will rebuild it without guessing.
+        return Ok(0);
+    }
+    let mut end = prefix.len();
+    let mut retained_start = end;
+    let mut logical_count = 0usize;
+    let mut physical_count = 0usize;
+    while end > 0 && physical_count < record_cap {
+        let line_end = end - 1;
+        let start = prefix[..line_end]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |index| index + 1);
+        if start == 0 && leading_partial {
+            break;
+        }
+        let (parsed, metadata) = parse_snapshot_record(&prefix[start..line_end])?;
+        let projected = parsed.as_ref().map_or_else(
+            |_| {
+                usize::from(
+                    metadata
+                        .as_ref()
+                        .is_some_and(|record| record.placeholder.is_some()),
+                )
+            },
+            Vec::len,
+        );
+        if physical_count > 0 && logical_count + projected > MAX_NATIVE_PROJECTED_EVENTS / 2 {
+            break;
+        }
+        retained_start = start;
+        logical_count += projected;
+        physical_count += 1;
+        end = start;
+        if logical_count >= MAX_NATIVE_PROJECTED_EVENTS / 2 {
+            break;
+        }
+    }
+    Ok(retained_start)
 }
 
 fn generation_after(previous: Option<&JsonlCursor>, rebuilt: bool) -> u64 {
@@ -485,9 +549,8 @@ fn parse_window(
         }
     }
 
-    // Ranking needs the newest complete records, not an arbitrary prefix of
-    // the bounded byte tail. Observation keeps its forward-only record cap so
-    // a persisted watermark never skips an unprocessed record.
+    // First bound physical parsing work. Logical expansion below keeps complete
+    // record groups, so a tool-rich old record cannot displace the newest turn.
     if kind == CursorKind::Ranking {
         if let Some((index, _)) = buf[offset..]
             .iter()
@@ -501,69 +564,111 @@ fn parse_window(
         }
     }
 
-    let mut events = Vec::new();
-    let mut skipped = Vec::new();
-    let mut native_records = Vec::new();
+    let mut retained = VecDeque::new();
+    let mut logical_count = 0usize;
+    let mut physical_count = 0usize;
     let mut complete_end = start + offset as u64;
-    let mut invocations = std::collections::BTreeSet::new();
-    let mut results = Vec::new();
     let mut hit_record_cap = false;
-
     while offset < buf.len() {
         let rest = &buf[offset..];
         let Some(nl) = rest.iter().position(|&b| b == b'\n') else {
             break;
         };
-        let line = &rest[..nl];
-        let record_offset = start + offset as u64;
-        offset += nl + 1;
-        if events.len() + skipped.len() >= record_cap {
+        if physical_count >= record_cap {
             hit_record_cap = true;
-            offset -= nl + 1;
             break;
         }
-        let (parsed, metadata) = parse_snapshot_record(line);
-        if let Some(mut metadata) = metadata {
-            if parsed.is_ok() {
-                metadata.event_index = Some(events.len());
-            }
-            native_records.push(metadata);
+        let line = &rest[..nl];
+        let record_offset = start + offset as u64;
+        let (parsed, mut metadata) = parse_snapshot_record(line)?;
+        if let Some(record) = metadata.as_mut() {
+            record.byte_end = record_offset + nl as u64 + 1;
+            record.source_record_id = parsed
+                .as_ref()
+                .ok()
+                .and_then(|events| events.last())
+                .or(record.placeholder.as_ref())
+                .and_then(|event| event.event_id.clone())
+                .or_else(|| Some(source_record_watermark(record_offset, line)));
         }
+        let projected = parsed.as_ref().map_or_else(
+            |_| {
+                usize::from(
+                    metadata
+                        .as_ref()
+                        .is_some_and(|record| record.placeholder.is_some()),
+                )
+            },
+            Vec::len,
+        );
+        if kind == CursorKind::Observation
+            && logical_count + projected > MAX_NATIVE_PROJECTED_EVENTS
+        {
+            // Re-read this entire record on the next forward cursor pass.
+            // No fragment, observation or byte watermark is committed here.
+            hit_record_cap = true;
+            break;
+        }
+        while kind == CursorKind::Ranking && logical_count + projected > MAX_NATIVE_PROJECTED_EVENTS
+        {
+            let Some((_, _, _, prior_count)) = retained.pop_front() else {
+                return Err(JsonlError::ProjectionLimit);
+            };
+            logical_count -= prior_count;
+            truncated_history = true;
+        }
+        retained.push_back((record_offset, parsed, metadata, projected));
+        logical_count += projected;
+        physical_count += 1;
+        offset += nl + 1;
+        complete_end = start + offset as u64;
+    }
+
+    let mut events = Vec::with_capacity(logical_count);
+    let mut skipped = Vec::new();
+    let mut native_records = Vec::with_capacity(retained.len());
+    let mut invocations = std::collections::BTreeSet::new();
+    let mut results = Vec::new();
+    for (record_offset, parsed, mut metadata, _) in retained {
         match parsed {
-            Ok(event) => {
-                if let Some(tool) = event.tool.as_ref()
-                    && let Some(id) = tool.call_id.as_ref()
-                {
-                    match event.kind {
-                        EventKind::ToolInvocation => {
-                            invocations.insert(id.as_str().to_owned());
+            Ok(projected) => {
+                if let Some(record) = metadata.as_mut() {
+                    record.event_index = Some(events.len());
+                    record.event_count = projected.len();
+                }
+                for event in projected {
+                    if let Some(tool) = event.tool.as_ref()
+                        && let Some(id) = tool.call_id.as_ref()
+                    {
+                        match event.kind {
+                            EventKind::ToolInvocation => {
+                                invocations.insert(id.as_str().to_owned());
+                            }
+                            EventKind::ToolResult => results.push(id.as_str().to_owned()),
+                            _ => {}
                         }
-                        EventKind::ToolResult => results.push(id.as_str().to_owned()),
-                        _ => {}
                     }
+                    events.push(event);
                 }
-                if let Some(id) = event.event_id.clone() {
-                    last_event_id = Some(id);
-                }
-                events.push(event);
-                complete_end = start + offset as u64;
             }
             Err(kind) => {
                 skipped.push(SkippedRecord {
                     byte_offset: record_offset,
                     kind,
                 });
-                complete_end = start + offset as u64;
             }
         }
+        if let Some(record) = metadata {
+            // Source-only records can advance a watermark without inventing
+            // conversation content. Byte-end identity verifies exact resumption.
+            if let Some(id) = record.source_record_id.clone() {
+                last_event_id = Some(id);
+            }
+            native_records.push(record);
+        }
     }
-
     let incomplete_tail = offset < buf.len() && !hit_record_cap;
-    if hit_record_cap {
-        complete_end = start + offset as u64;
-    }
     let missing_tool_counterpart = results.iter().any(|id| !invocations.contains(id.as_str()));
-
     Ok(JsonlSnapshot {
         cursor: JsonlCursor {
             kind,
@@ -584,52 +689,65 @@ fn parse_window(
     })
 }
 
-fn parse_snapshot_record(
+fn source_record_watermark(offset: u64, bytes: &[u8]) -> EventId {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"skillranker.claude-record-watermark.v1\0");
+    hash.update(&offset.to_le_bytes());
+    hash.update(blake3::hash(bytes).as_bytes());
+    EventId::new(format!("claude-watermark-{}", hash.finalize().to_hex()))
+        .expect("bounded derived record watermark")
+}
+
+pub(crate) fn parse_snapshot_record(
     line: &[u8],
-) -> (
-    Result<NormalizedEvent, SkipKind>,
-    Option<NativeRecordMetadata>,
-) {
+) -> Result<
+    (
+        Result<Vec<NormalizedEvent>, SkipKind>,
+        Option<NativeRecordMetadata>,
+    ),
+    JsonlError,
+> {
     if line.len() > ONE_TRANSCRIPT_RECORD_BYTES.max() {
-        // Read identity fields only; the large content value is skipped.
-        // Public JSONL callers still see an oversize skip. Native selection
-        // keeps an opaque edge and cannot promote an older request to latest.
-        return match opaque_metadata(line) {
+        return Ok(match opaque_metadata(line) {
             Some(metadata) => (Err(SkipKind::Oversize), Some(metadata)),
             None => (Err(SkipKind::Corrupt), None),
-        };
+        });
     }
     let value = match decode_json(line, ONE_TRANSCRIPT_RECORD_BYTES.max()) {
         Ok(value) => value,
-        Err(AdapterError::DuplicateKey) => return (Err(SkipKind::DuplicateKey), None),
-        Err(_) => return (Err(SkipKind::Corrupt), None),
+        Err(AdapterError::DuplicateKey) => return Ok((Err(SkipKind::DuplicateKey), None)),
+        Err(_) => return Ok((Err(SkipKind::Corrupt), None)),
     };
     let Some(mut metadata) = native_metadata(&value) else {
-        return (Err(SkipKind::Corrupt), None);
+        return Ok((Err(SkipKind::Corrupt), None));
     };
     if is_unmodeled_record(&value) {
         let Some(object) = value.as_object() else {
-            return (Err(SkipKind::Corrupt), None);
+            return Ok((Err(SkipKind::Corrupt), None));
         };
         let Some(event_id) = native_identity(object, &["event_id", "uuid"], EventId::new) else {
-            return (Err(SkipKind::Corrupt), None);
+            return Ok((Err(SkipKind::Corrupt), None));
         };
         let Some(parent_id) = native_identity(object, &["parent_id", "parentUuid"], EventId::new)
         else {
-            return (Err(SkipKind::Corrupt), None);
+            return Ok((Err(SkipKind::Corrupt), None));
         };
         if let Some(event_id) = event_id {
             metadata.placeholder = Some(native_placeholder(event_id, parent_id, Role::System));
         }
-        return (Err(SkipKind::Unmodeled), Some(metadata));
+        return Ok((Err(SkipKind::Unmodeled), Some(metadata)));
     }
-    (
-        event_from_value(&value).ok_or(SkipKind::Corrupt),
-        Some(metadata),
-    )
+    match project_native_events(&value) {
+        Ok(projected) => {
+            metadata.carrier = projected.carrier;
+            Ok((Ok(projected.events), Some(metadata)))
+        }
+        Err(NativeProjectionError::InvalidRecord) => Ok((Err(SkipKind::Corrupt), Some(metadata))),
+        Err(NativeProjectionError::EventLimit) => Err(JsonlError::ProjectionLimit),
+    }
 }
 
-fn native_metadata(value: &Value) -> Option<NativeRecordMetadata> {
+pub(crate) fn native_metadata(value: &Value) -> Option<NativeRecordMetadata> {
     let object = value.as_object()?;
     let session_id = native_identity(object, &["sessionId", "session_id"], SessionId::new)?;
     let workspace = match object.get("cwd") {
@@ -644,8 +762,24 @@ fn native_metadata(value: &Value) -> Option<NativeRecordMetadata> {
     };
     let response_id = if object.get("type").and_then(Value::as_str) == Some("assistant") {
         match value.pointer("/message/id") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(value)) if bounded_native_text(value, 256) => Some(value.clone()),
+            None | Some(Value::Null) => {
+                // Group only this physical record when no provider response ID
+                // exists. Provider strings and record groups have disjoint
+                // namespaces, so an arbitrary message.id cannot impersonate it.
+                native_identity(object, &["event_id", "uuid"], EventId::new)?.map(|id| {
+                    let identity = serde_json::json!([
+                        session_id.as_ref().map(SessionId::as_str),
+                        id.as_str()
+                    ]);
+                    format!(
+                        "claude:record:{}",
+                        blake3::hash(identity.to_string().as_bytes()).to_hex()
+                    )
+                })
+            }
+            Some(Value::String(value)) if bounded_native_text(value, 256) => {
+                Some(format!("claude:provider:{value}"))
+            }
             _ => return None,
         }
     } else {
@@ -664,7 +798,11 @@ fn native_metadata(value: &Value) -> Option<NativeRecordMetadata> {
             })
         });
     Some(NativeRecordMetadata {
+        source_record_id: None,
+        byte_end: 0,
         event_index: None,
+        event_count: 0,
+        carrier: false,
         placeholder: None,
         session_id,
         workspace,
@@ -789,7 +927,11 @@ fn opaque_metadata(line: &[u8]) -> Option<NativeRecordMetadata> {
         event
     });
     Some(NativeRecordMetadata {
+        source_record_id: None,
+        byte_end: 0,
         event_index: None,
+        event_count: 0,
+        carrier: false,
         placeholder,
         session_id,
         workspace,
@@ -818,6 +960,189 @@ fn native_placeholder(
         text: PrivateText::new(""),
         tool: None,
     }
+}
+
+/// Expansion is local source projection, not additional native event authority.
+/// The original UUID is always the final event so native children retain the
+/// complete physical record. Tools in an expanded record never reuse the UUID
+/// that older single-event readers attributed to only one of its blocks.
+pub(crate) struct NativeProjection {
+    pub events: Vec<NormalizedEvent>,
+    pub carrier: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NativeProjectionError {
+    InvalidRecord,
+    EventLimit,
+}
+
+pub(crate) fn project_native_events(
+    value: &Value,
+) -> Result<NativeProjection, NativeProjectionError> {
+    let invalid = NativeProjectionError::InvalidRecord;
+    let template = event_from_value(value).ok_or(invalid)?;
+    let object = value.as_object().ok_or(invalid)?;
+    let blocks = value
+        .pointer("/message/content")
+        .or_else(|| object.get("content"))
+        .and_then(Value::as_array);
+    let Some(blocks) = blocks else {
+        return Ok(NativeProjection {
+            events: vec![template],
+            carrier: false,
+        });
+    };
+    if (object.contains_key("role") && object.contains_key("kind"))
+        || matches!(template.kind, EventKind::Compaction | EventKind::Resume)
+    {
+        return Ok(NativeProjection {
+            events: vec![template],
+            carrier: false,
+        });
+    }
+    let tool_count = blocks
+        .iter()
+        .filter(|block| {
+            matches!(
+                block.get("type").and_then(Value::as_str),
+                Some("tool_use" | "tool_result")
+            )
+        })
+        .count();
+    let has_text = !template.text.as_str().is_empty();
+    if tool_count == 0 || (tool_count == 1 && !has_text) {
+        return Ok(NativeProjection {
+            events: vec![template],
+            carrier: false,
+        });
+    }
+
+    let default_role = map_native_type(string_field(object, &["type"]).unwrap_or("message")).0;
+    let role = match value.pointer("/message/role").and_then(Value::as_str) {
+        Some("user") => Role::User,
+        Some("assistant") => Role::Assistant,
+        Some("tool") => Role::Tool,
+        Some("system") => Role::System,
+        Some(_) => return Err(invalid),
+        None => default_role,
+    };
+    // A real submitted user text remains one authoritative physical message,
+    // after its accompanying tool-result context. Other expanded containers
+    // finish with an empty carrier, keeping every tool's identity separate.
+    let user_tail = role == Role::User && has_text;
+    let carrier = !user_tail;
+    let count = tool_count + usize::from(has_text) + usize::from(carrier);
+    if count > MAX_NATIVE_PROJECTED_EVENTS {
+        return Err(NativeProjectionError::EventLimit);
+    }
+    let mut fragments: Vec<(u64, NormalizedEvent)> = Vec::with_capacity(count);
+    let event = |role, kind, text, tool| NormalizedEvent {
+        event_id: template.event_id.clone(),
+        parent_id: None,
+        turn_id: template.turn_id.clone(),
+        agent_id: template.agent_id.clone(),
+        branch_id: template.branch_id.clone(),
+        role,
+        kind,
+        timestamp_unix_ms: template.timestamp_unix_ms,
+        text,
+        tool,
+    };
+    let text_role = if role == Role::User && injected_user_record(object, template.text.as_str()) {
+        Role::System
+    } else {
+        role
+    };
+    if has_text && !user_tail {
+        fragments.push((
+            u64::MAX,
+            event(text_role, EventKind::Message, template.text.clone(), None),
+        ));
+    }
+    let mut calls = std::collections::BTreeSet::new();
+    for (index, block) in blocks.iter().enumerate() {
+        let block_type = block.get("type").and_then(Value::as_str).ok_or(invalid)?;
+        if !matches!(block_type, "tool_use" | "tool_result") {
+            continue;
+        }
+        if !matches!(
+            (role, block_type),
+            (Role::Assistant, "tool_use") | (Role::User, "tool_result")
+        ) {
+            return Err(invalid);
+        }
+        let parsed =
+            parse_blocks(std::slice::from_ref(block), role, EventKind::Message).ok_or(invalid)?;
+        let tool = parsed.tool.ok_or(invalid)?;
+        let call = tool.call_id.as_ref().ok_or(invalid)?;
+        if !calls.insert(call.clone()) {
+            return Err(invalid);
+        }
+        fragments.push((
+            index as u64,
+            event(parsed.role, parsed.kind, PrivateText::default(), Some(tool)),
+        ));
+    }
+    if user_tail {
+        fragments.push((
+            u64::MAX,
+            event(text_role, EventKind::Message, template.text.clone(), None),
+        ));
+    } else {
+        fragments.push((
+            u64::MAX - 1,
+            event(
+                Role::System,
+                EventKind::Message,
+                PrivateText::default(),
+                None,
+            ),
+        ));
+    }
+    let mut parent = template.parent_id.clone();
+    let last = fragments.len() - 1;
+    let session =
+        native_identity(object, &["sessionId", "session_id"], SessionId::new).ok_or(invalid)?;
+    for (position, (block, fragment)) in fragments.iter_mut().enumerate() {
+        fragment.event_id = if position == last {
+            template.event_id.clone()
+        } else {
+            fragment_identity(&template, session.as_ref(), *block)?
+        };
+        fragment.parent_id = parent;
+        parent = fragment.event_id.clone();
+    }
+    Ok(NativeProjection {
+        events: fragments.into_iter().map(|(_, event)| event).collect(),
+        carrier,
+    })
+}
+
+fn fragment_identity(
+    source: &NormalizedEvent,
+    session: Option<&SessionId>,
+    block: u64,
+) -> Result<Option<EventId>, NativeProjectionError> {
+    let Some(id) = source.event_id.as_ref() else {
+        // No native UUID means no durable fragment identity. Legacy invocation-
+        // local selection can still retain the complete bounded sequence.
+        return Ok(None);
+    };
+    let identity = serde_json::json!([
+        "skillranker.claude-content-fragment.v1",
+        session.map(SessionId::as_str),
+        source.agent_id.as_ref().map(AgentId::as_str),
+        source.branch_id.as_ref().map(BranchId::as_str),
+        id.as_str(),
+        block,
+    ]);
+    EventId::new(format!(
+        "claude-fragment-{}",
+        blake3::hash(identity.to_string().as_bytes()).to_hex(),
+    ))
+    .map(Some)
+    .map_err(|_| NativeProjectionError::InvalidRecord)
 }
 
 pub fn parse_line(line: &[u8]) -> Result<NormalizedEvent, SkipKind> {

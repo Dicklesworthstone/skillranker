@@ -4,6 +4,13 @@
 
 ### Added
 
+- Claude native records now preserve every tool invocation/result block and
+  associated prose with stable projected identities. Snapshot and hook readers
+  share the projection, admit whole physical records within event bounds, and
+  keep parallel call associations through their source carriers. Parser-5
+  observation/cursor namespaces preserve older rows without reinterpreting
+  partial tool evidence; source-record watermarks advance through metadata-only
+  stretches without skipping unprocessed blocks.
 - Native observation attribution now ends at the next user/task/lifecycle
   boundary and requires ordered source invocation and confirmation evidence.
   Loads remain observable when adoption is unknown. Delayed confirmation cannot
