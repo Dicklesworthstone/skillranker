@@ -257,13 +257,15 @@ impl DisclosureReceipt {
             }
         }
 
-        // Verify MessageHistory
+        // The preserved task anchor is one disclosed historical instruction,
+        // even when the minimal profile omits every optional recent message.
         if let Some(cat) = self.category(SourceCategory::MessageHistory) {
             let non_tool_count = payload
                 .recent_messages
                 .iter()
                 .filter(|m| m.role != "tool")
-                .count();
+                .count()
+                + usize::from(payload.task_anchor.is_some());
             if cat.included_count != non_tool_count {
                 return Err(ReceiptVerificationError::ItemCountMismatch {
                     category: SourceCategory::MessageHistory,

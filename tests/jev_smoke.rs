@@ -573,6 +573,7 @@ fn capacity_requests(model: &str) -> [Request; 2] {
                 .chars()
                 .take(12_000)
                 .collect(),
+        task_anchor: None,
     };
     let wide = skillranker::jev::wide::build(&roster, &ids, &state, model, true).unwrap();
     let rerank = skillranker::jev::rerank::build(&roster, &ids[..32], &state, model).unwrap();

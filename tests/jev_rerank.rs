@@ -102,6 +102,7 @@ fn state(messages: Vec<RenderedMessage>, latest: &str) -> RenderedContextPayload
         session_state: Default::default(),
         recent_messages: messages,
         latest_user_request: latest.into(),
+        task_anchor: None,
     }
 }
 
@@ -325,7 +326,8 @@ fn an_oversized_request_trims_context_then_excerpts_and_never_the_shortlist() {
     let messages = (0..12)
         .map(|i| message(&format!("message {i} {}", "context ".repeat(400))))
         .collect();
-    let big = state(messages, "Keep this request.");
+    let mut big = state(messages, "Keep this request.");
+    big.task_anchor = Some("Preserve the original parser task while continuing.".to_owned());
     let rerank = build(&roster, &ids(&roster), &big, "jev-latest").unwrap();
     let trimming = rerank.trimming();
     assert!(rerank.bytes().len() <= MAX_REQUEST_BYTES);
@@ -357,12 +359,23 @@ fn an_oversized_request_trims_context_then_excerpts_and_never_the_shortlist() {
         "rerank plus 32 fits"
     );
     assert_eq!(value["state"]["latest_user_request"], "Keep this request.");
+    assert_eq!(
+        value["state"]["task_anchor"],
+        big.task_anchor.as_deref().unwrap()
+    );
     let again = build(&roster, &ids(&roster), &big, "jev-latest").unwrap();
     assert_eq!(again.bytes(), rerank.bytes());
     let huge = state(Vec::new(), &"x".repeat(MAX_REQUEST_BYTES));
     assert_eq!(
         build(&roster, &ids(&roster), &huge, "jev-latest").err(),
         Some(WideError::RequestTooLarge)
+    );
+    let mut huge_anchor = state(Vec::new(), "continue");
+    huge_anchor.task_anchor = Some("x".repeat(MAX_REQUEST_BYTES));
+    assert_eq!(
+        build(&roster, &ids(&roster), &huge_anchor, "jev-latest").err(),
+        Some(WideError::RequestTooLarge),
+        "byte pressure cannot silently discard essential task context"
     );
 }
 

@@ -9,6 +9,27 @@ SkillRanker constructs bounded, privacy-sanitized provider context payloads from
 - **Standard Profile (`ContextProfile::Standard`)**: Preserves the default request-first context architecture. Includes the latest user request, indispensable task anchor, explicit constraints, loaded skill references, recent message history within budget, structured tool summaries (with redacted head/tail excerpts), and safe repository-relative dirty paths.
 - **Minimal Profile (`ContextProfile::Minimal`)**: Drastically reduces disclosed surface area. Sends only the current request, indispensable bounded task anchor, explicit constraints, and per-stage candidate material required for ranking, while **completely omitting** optional message history, tool bodies/arguments/results, and repository dirty paths.
 
+For a terse continuation such as `continue`, `go ahead`, or `next`, the provider
+payload carries the latest substantive user instruction from the selected active
+history in `task_anchor`. Its source event and branch identifiers remain local.
+A substantive current request already supplies its own instruction, so it omits
+this optional field and is never duplicated into it.
+
+The anchor is redacted in full before budgeting and consumes one history-message
+slot plus its share of the existing context scalar budget. It appears only once:
+the selected source event is removed from optional `recent_messages`, without
+collapsing distinct turns that happen to contain equal prose. The `message_history`
+disclosure receipt counts it as one included instruction, also under the minimal
+profile, and includes its bytes, scalars, and redactions.
+
+The current request and essential anchor take priority over optional history.
+Neither stage's serialized-request trimming can drop the anchor. Missing task
+ancestry, a task boundary before the antecedent, or an instruction that cannot fit
+the remaining context budget makes the request unavailable before inference;
+the renderer does not send a bare continuation or a truncated essential task.
+When that task itself depends on omitted tool output, minimal/`--no-tools`
+essential-context checks apply to it as well.
+
 This boundary guarantees that:
 1. `--context-profile standard|minimal` governs remote payload construction without altering local observation semantics.
 2. `--no-tools` acts as an orthogonal restriction that further strips all tool arguments and results under both profiles.

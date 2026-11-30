@@ -12,6 +12,7 @@ fn fixture() -> (RenderedContextPayload, DisclosureReceipt) {
         session_state: Default::default(),
         recent_messages: vec![],
         latest_user_request: "Review the parser".into(),
+        task_anchor: None,
     };
     let categories = [
         SourceCategory::UserRequest,

@@ -109,6 +109,7 @@ fn state(messages: Vec<RenderedMessage>, latest: &str) -> RenderedContextPayload
         session_state: Default::default(),
         recent_messages: messages,
         latest_user_request: latest.into(),
+        task_anchor: None,
     }
 }
 
@@ -441,7 +442,8 @@ fn budget_pressure_trims_older_context_then_excerpts_but_never_candidates() {
         .map(|i| message(&format!("message {i} {}", "context ".repeat(600))))
         .collect();
     let latest = "Keep this latest request intact.";
-    let big = state(messages, latest);
+    let mut big = state(messages, latest);
+    big.task_anchor = Some("Preserve the original parser task while continuing.".to_owned());
     let wide = build(&roster, &ids(&roster), &big, "jev-latest", false).unwrap();
     let trimming = wide.trimming();
     assert!(
@@ -459,6 +461,10 @@ fn budget_pressure_trims_older_context_then_excerpts_but_never_candidates() {
         "every admitted candidate and the sentinel remain"
     );
     assert_eq!(value["state"]["latest_user_request"], latest);
+    assert_eq!(
+        value["state"]["task_anchor"],
+        big.task_anchor.as_deref().unwrap()
+    );
     // The oldest messages go first; the newest that fit remain, in order.
     let kept = value["state"]["recent_messages"].as_array().unwrap();
     assert_eq!(kept.len(), 12 - trimming.dropped_messages);
@@ -478,6 +484,13 @@ fn budget_pressure_trims_older_context_then_excerpts_but_never_candidates() {
     assert_eq!(
         WideError::RequestTooLarge.kind().as_str(),
         "oversized-input"
+    );
+    let mut huge_anchor = state(Vec::new(), "continue");
+    huge_anchor.task_anchor = Some("x".repeat(MAX_REQUEST_BYTES));
+    assert_eq!(
+        build(&roster, &ids(&roster), &huge_anchor, "jev-latest", false).err(),
+        Some(WideError::RequestTooLarge),
+        "byte pressure cannot silently discard essential task context"
     );
 }
 

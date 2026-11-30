@@ -103,6 +103,25 @@ pub fn is_terse_continuation(text: &str) -> bool {
     false
 }
 
+/// Find the most recent substantive user instruction in already-selected
+/// active history. Both local directive resolution and provider rendering use
+/// this exact boundary; rendering must not lose the antecedent when it later
+/// windows optional messages or applies the minimal disclosure profile.
+pub(crate) fn task_antecedent(history: &[NormalizedEvent]) -> Option<usize> {
+    for (index, event) in history.iter().enumerate().rev() {
+        if event.kind == EventKind::TaskBoundary {
+            break;
+        }
+        if event.role == Role::User
+            && event.kind == EventKind::Message
+            && !is_terse_continuation(event.text.as_str().trim())
+        {
+            return Some(index);
+        }
+    }
+    None
+}
+
 /// Kind of explicit directive preserved on a task anchor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -375,25 +394,9 @@ pub(crate) fn resolve_task_anchor_with_branch(
     }
 
     // 5. Look back through history for the most recent substantive user instruction
-    let mut antecedent: Option<(&NormalizedEvent, &str)> = None;
-
-    for ev in history.iter().rev() {
-        // Task boundaries demarcate separate user workflows
-        if ev.kind == EventKind::TaskBoundary {
-            break;
-        }
-
-        if ev.role == Role::User && ev.kind == EventKind::Message {
-            let txt = ev.text.as_str().trim();
-            if !is_terse_continuation(txt) {
-                antecedent = Some((ev, txt));
-                break;
-            }
-        }
-    }
-
-    match antecedent {
-        Some((ev, text)) => {
+    match task_antecedent(&history).map(|index| &history[index]) {
+        Some(ev) => {
+            let text = ev.text.as_str().trim();
             let redacted = match redactor.redact_field(text) {
                 Ok(r) => r.into_string(),
                 Err(_) => {

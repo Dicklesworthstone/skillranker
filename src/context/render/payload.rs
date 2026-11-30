@@ -213,6 +213,11 @@ pub struct RenderedContextPayload {
     pub session_state: RenderedSessionState,
     pub recent_messages: Vec<RenderedMessage>,
     pub latest_user_request: String,
+    /// Indispensable earlier user instruction for a terse continuation. Its
+    /// source identity stays local. Unlike optional history, neither request
+    /// builder may discard it to fit the serialized request limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_anchor: Option<String>,
 }
 
 impl RenderedContextPayload {
@@ -239,7 +244,7 @@ impl RenderedContextPayload {
         serde_json::to_vec(self).map(|v| v.len()).unwrap_or(0)
     }
 
-    /// Total Unicode scalar count across latest request and all recent messages.
+    /// Total Unicode scalars across the request, essential anchor and history.
     pub fn total_message_scalars(&self) -> usize {
         let req_scalars = self.latest_user_request.chars().count();
         let msg_scalars: usize = self
@@ -252,7 +257,7 @@ impl RenderedContextPayload {
                     + m.status.as_deref().unwrap_or("").chars().count()
             })
             .sum();
-        req_scalars + msg_scalars
+        req_scalars + self.task_anchor.as_deref().unwrap_or("").chars().count() + msg_scalars
     }
 }
 
@@ -357,6 +362,24 @@ pub fn render_context_and_receipt(
 ) -> Result<(RenderedContextPayload, DisclosureReceipt), RenderContextError> {
     let redactor = options.redactor;
 
+    // The outer renderer has already selected the exact active history. Keep
+    // the antecedent outside optional history so minimal disclosure, the recent
+    // message window, and later request-byte trimming cannot turn a meaningful
+    // continuation into a bare "continue" sent to the provider.
+    let anchor_index =
+        if crate::context::anchor::is_terse_continuation(context.current_request.text.as_str()) {
+            Some(
+                crate::context::anchor::task_antecedent(&context.events).ok_or_else(|| {
+                    RenderContextError::UnsupportedContext(
+                        "terse continuation lacks a recoverable task instruction".to_owned(),
+                    )
+                })?,
+            )
+        } else {
+            None
+        };
+    let anchor_text = anchor_index.map(|index| context.events[index].text.as_str().trim());
+
     // 1. Check essential attachments and tool results
     let tool_bodies_omitted =
         options.no_tools || options.context_profile == ContextProfile::Minimal;
@@ -365,7 +388,9 @@ pub fn render_context_and_receipt(
         .iter()
         .any(|e| matches!(e.kind, EventKind::ToolInvocation | EventKind::ToolResult));
     let essential_tool_indicated = options.essential_tool_missing
-        || (had_tool_events && is_essential_tool_reference(context.current_request.text.as_str()));
+        || (had_tool_events
+            && (is_essential_tool_reference(context.current_request.text.as_str())
+                || anchor_text.is_some_and(is_essential_tool_reference)));
     let essential_tool_omitted = essential_tool_indicated && tool_bodies_omitted;
     let essential_missing =
         context.current_request.essential_attachment_missing || essential_tool_omitted;
@@ -391,12 +416,33 @@ pub fn render_context_and_receipt(
 
     // 3. Reserve room for latest_user_request first within max_total_scalars
     let req_scalars = req_text.chars().count();
-    let remaining_budget = if req_scalars > options.max_total_scalars {
+    let mut remaining_budget = if req_scalars > options.max_total_scalars {
         req_text = head_tail_truncate(&req_text, options.max_total_scalars);
         req_truncated = true;
         0
     } else {
         options.max_total_scalars - req_scalars
+    };
+
+    let mut history_redactions = 0;
+    let task_anchor = if let Some(text) = anchor_text {
+        // Redact the complete bounded source before checking its disclosed
+        // length. Essential instructions are never silently truncated: if they
+        // do not fit alongside the request, no provider request is adequate.
+        let sanitized = sanitize_media_data(text);
+        let redacted = redactor.redact_field(&sanitized)?;
+        history_redactions += redacted.redaction_count();
+        let text = redacted.into_string();
+        let scalars = text.chars().count();
+        if scalars > remaining_budget || options.max_messages == 0 {
+            return Err(RenderContextError::UnsupportedContext(
+                "the task instruction and current request do not fit the context budget".to_owned(),
+            ));
+        }
+        remaining_budget -= scalars;
+        Some(text)
+    } else {
+        None
     };
 
     let latest_event_id = context.current_request.event_id.as_ref();
@@ -421,7 +467,6 @@ pub fn render_context_and_receipt(
         }
     }
 
-    let mut history_redactions = 0;
     let mut tool_redactions = 0;
     let mut tool_truncations = 0;
     let mut history_truncations = 0;
@@ -431,7 +476,12 @@ pub fn render_context_and_receipt(
 
     // In Minimal profile, optional history and tool bodies are omitted entirely
     if options.context_profile != ContextProfile::Minimal {
-        for event in &context.events {
+        for (index, event) in context.events.iter().enumerate() {
+            if Some(index) == anchor_index {
+                // Remove only the selected source event, never equal prose
+                // from a distinct turn. It is already disclosed as the anchor.
+                continue;
+            }
             // Do not duplicate latest request in recent_messages
             if let (Some(ev_id), Some(cur_id)) = (&event.event_id, latest_event_id)
                 && ev_id == cur_id
@@ -559,9 +609,10 @@ pub fn render_context_and_receipt(
         }
     }
 
-    // 5. Window to max_messages
-    if candidates.len() > options.max_messages {
-        let drop_count = candidates.len() - options.max_messages;
+    // 5. The preserved anchor occupies one logical-message slot.
+    let optional_messages = options.max_messages - usize::from(task_anchor.is_some());
+    if candidates.len() > optional_messages {
+        let drop_count = candidates.len() - optional_messages;
         candidates.drain(0..drop_count);
         history_truncated = true;
     }
@@ -667,6 +718,7 @@ pub fn render_context_and_receipt(
         session_state,
         recent_messages: selected_messages,
         latest_user_request: req_text,
+        task_anchor,
     };
 
     // 8. Final full-payload inspection
@@ -679,7 +731,8 @@ pub fn render_context_and_receipt(
         .recent_messages
         .iter()
         .filter(|m| m.role != "tool")
-        .count();
+        .count()
+        + usize::from(payload.task_anchor.is_some());
     let tools_included = payload
         .recent_messages
         .iter()
