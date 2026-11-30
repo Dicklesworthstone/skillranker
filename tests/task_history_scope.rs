@@ -136,6 +136,66 @@ fn task_boundaries_only_stop_recovery_on_the_active_lineage() {
 }
 
 #[test]
+fn task_boundaries_retire_requirements_and_exclusions_without_losing_the_current_prompt() {
+    for (prior, current, expected) in [
+        ("/use-skill alpha", "Review the new task", None),
+        ("/use-skill alpha", "/exclude-skill alpha", Some("alpha")),
+        ("/exclude-skill alpha", "/use-skill alpha", Some("alpha")),
+    ] {
+        let mut boundary = event("boundary", Some("root"), "");
+        boundary.kind = EventKind::TaskBoundary;
+        let input = context(
+            vec![
+                event("root", None, prior),
+                boundary,
+                event("current", Some("boundary"), current),
+            ],
+            current,
+        );
+        let resolved = resolve(&input);
+        let anchor = resolved.anchor().expect("only the new task has authority");
+        assert_eq!(anchor.text, current);
+        assert_eq!(anchor.directives.len(), usize::from(expected.is_some()));
+        assert_eq!(
+            anchor
+                .directives
+                .first()
+                .map(|directive| directive.target.as_str()),
+            expected,
+        );
+    }
+}
+
+#[test]
+fn continuation_retains_only_its_active_task_directives_and_conflicts() {
+    let mut boundary = event("boundary", Some("old"), "");
+    boundary.kind = EventKind::TaskBoundary;
+    for prompt in ["continue", "/exclude-skill alpha"] {
+        let input = context(
+            vec![
+                event("old", None, "/exclude-skill alpha"),
+                boundary.clone(),
+                event("task", Some("boundary"), "/use-skill alpha"),
+                event("current", Some("task"), prompt),
+            ],
+            prompt,
+        );
+        let resolved = resolve(&input);
+        if prompt == "continue" {
+            let anchor = resolved.anchor().expect("the new task remains recoverable");
+            assert_eq!(anchor.text, "/use-skill alpha");
+            assert_eq!(anchor.directives.len(), 1);
+            assert_eq!(anchor.directives[0].target, "alpha");
+        } else {
+            assert!(matches!(
+                resolved,
+                AnchorResolution::ConflictingDirectives { .. }
+            ));
+        }
+    }
+}
+
+#[test]
 fn authoritative_prompt_replaces_stale_same_event_but_not_a_distinct_equal_turn() {
     let input = context(
         vec![
@@ -262,7 +322,7 @@ fn flat_pending_prompt_and_empty_prompt_only_context_keep_working() {
 
 #[cfg(unix)]
 #[test]
-fn offline_cli_never_turns_a_sibling_directive_into_an_explicit_request() {
+fn offline_cli_only_resolves_directives_from_the_active_task_lineage() {
     use std::fs;
     use std::os::unix::fs::DirBuilderExt;
     use std::process::Command;
@@ -277,7 +337,12 @@ fn offline_cli_never_turns_a_sibling_directive_into_an_explicit_request() {
             .as_nanos(),
     ));
     fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-    for directory in ["workspace/.claude/skills/alpha", "home", "config/sr"] {
+    for directory in [
+        "workspace/.claude/skills/alpha",
+        "workspace/.claude/skills/beta",
+        "home",
+        "config/sr",
+    ] {
         fs::create_dir_all(root.join(directory)).unwrap();
     }
     fs::write(
@@ -285,23 +350,74 @@ fn offline_cli_never_turns_a_sibling_directive_into_an_explicit_request() {
         "---\nname: alpha\ndescription: Debug Rust tests\n---\nUse cargo test.\n",
     )
     .unwrap();
+    fs::write(
+        root.join("workspace/.claude/skills/beta/SKILL.md"),
+        "---\nname: beta\ndescription: Review a Rust implementation\n---\nInspect the patch.\n",
+    )
+    .unwrap();
     let workspace = root.join("workspace");
-    for (prior, expected_exit, expected_decision) in [
-        ("Debug failing Rust tests", 11, "unavailable"),
-        ("/use-skill alpha", 0, "explicit"),
-    ] {
-        let mut input = context(
-            vec![
-                event("root", None, prior),
-                event(
-                    "sibling",
-                    Some("root"),
-                    "/use-skill nonexistent-sibling-skill",
-                ),
-                event("current", Some("root"), "continue"),
-            ],
+    for (prior, new_task, prompt, expected_exit, expected_decision, expected_error) in [
+        (
+            "Debug failing Rust tests",
+            false,
             "continue",
-        );
+            11,
+            "unavailable",
+            Some("cache-miss"),
+        ),
+        ("/use-skill alpha", false, "continue", 0, "explicit", None),
+        (
+            "/use-skill alpha",
+            true,
+            "Review the new implementation",
+            11,
+            "unavailable",
+            Some("cache-miss"),
+        ),
+        (
+            "/use-skill alpha",
+            true,
+            "/exclude-skill alpha",
+            11,
+            "unavailable",
+            Some("cache-miss"),
+        ),
+        (
+            "/exclude-skill alpha",
+            true,
+            "/use-skill alpha",
+            0,
+            "explicit",
+            None,
+        ),
+        (
+            "/use-skill alpha",
+            false,
+            "/exclude-skill alpha",
+            5,
+            "unavailable",
+            Some("explicit-resolution"),
+        ),
+    ] {
+        let mut events = vec![
+            event("root", None, prior),
+            event(
+                "sibling",
+                Some("root"),
+                "/use-skill nonexistent-sibling-skill",
+            ),
+        ];
+        if new_task {
+            let mut boundary = event("boundary", Some("root"), "");
+            boundary.kind = EventKind::TaskBoundary;
+            events.push(boundary);
+        }
+        events.push(event(
+            "current",
+            Some(if new_task { "boundary" } else { "root" }),
+            prompt,
+        ));
+        let mut input = context(events, prompt);
         input.workspace_root = PrivateText::new(workspace.to_str().unwrap());
         fs::write(
             workspace.join("context.json"),
@@ -331,8 +447,8 @@ fn offline_cli_never_turns_a_sibling_directive_into_an_explicit_request() {
         assert_eq!(output.status.code(), Some(expected_exit), "{value}");
         assert_eq!(value["decision"], expected_decision, "{value}");
         assert_eq!(value["usage"]["http_attempts"], 0);
-        if expected_exit == 11 {
-            assert_eq!(value["error"]["kind"], "cache-miss");
+        if let Some(error) = expected_error {
+            assert_eq!(value["error"]["kind"], error, "{value}");
         } else {
             assert_eq!(value["skills"][0]["invocation_name"], "alpha");
         }

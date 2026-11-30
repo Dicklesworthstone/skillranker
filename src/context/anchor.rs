@@ -7,7 +7,8 @@
 //! - Accept supplied task summary only with verifiable provenance; never invent a summary using an unspecified LLM.
 //! - Preserve explicit directives and task anchors even when the originating turn falls outside the rendered 12-message cutoff.
 //! - Reject oversized uninspectable requests rather than resolving only a prefix.
-//! - Detect contradictory directives across turns as `conflicting-directives`.
+//! - Detect contradictory directives within the active task as `conflicting-directives`.
+//! - Retire historical directives at an explicit task boundary.
 
 use crate::context::{EventKind, NormalizedContext, NormalizedEvent, Role};
 use crate::identity::EventId;
@@ -248,7 +249,7 @@ impl From<RedactionError> for AnchorError {
 /// Invariants:
 /// 1. If `current_request.text` exceeds `HOOK_STDIN_BYTES` (1 MiB), rejects immediately as `OversizedInput`.
 /// 2. Selects active history before parsing directives; sibling turns never gain authority.
-/// 3. Detects any contradictory require/exclude directives across history and the current prompt.
+/// 3. Detects contradictory require/exclude directives within the active task and current prompt.
 /// 4. If the current request is substantive (not terse), it becomes the anchor with `AnchorProvenance::CurrentRequest`.
 /// 5. If the current request is a terse continuation ("continue", "proceed", etc.):
 ///    - If a supplied summary is provided with valid provenance, accepts it as `AnchorProvenance::SuppliedSummary`.
@@ -299,7 +300,14 @@ pub(crate) fn resolve_task_anchor_with_branch(
         Err(reason) => return AnchorResolution::MissingTaskContext { reason },
     };
 
-    // 2. Extract and check directives across active history before any windowing
+    // 2. Extract and check directives within the active task before windowing.
+    // A completed task's local requests must not become permanent session-wide
+    // requirements or exclusions. Select the lineage first, so a sibling's
+    // boundary cannot retire constraints belonging to the active task.
+    let task_start = history
+        .iter()
+        .rposition(|event| event.kind == EventKind::TaskBoundary)
+        .map_or(0, |index| index + 1);
     let mut all_directives: Vec<AnchorDirective> = Vec::new();
     let mut positive_skills: HashSet<String> = HashSet::new();
     let mut negative_skills: HashSet<String> = HashSet::new();
@@ -328,8 +336,9 @@ pub(crate) fn resolve_task_anchor_with_branch(
         Ok(())
     };
 
-    // Scan history in chronological order
-    for ev in &history {
+    // Scan the current task's history in chronological order. The authoritative
+    // current request is parsed separately even when it is not yet persisted.
+    for ev in &history[task_start..] {
         if ev.role == Role::User && ev.kind == EventKind::Message {
             let hist_directives = parse_prompt_directives(ev.text.as_str());
             for d in &hist_directives {
