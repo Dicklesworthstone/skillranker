@@ -861,37 +861,54 @@ fn native_lifecycle(kind: &str, owner: &str) -> Value {
 #[test]
 fn ordinary_legacy_turn_lifecycle_preserves_the_continuation_objective() {
     use skillranker::context::{
-        RenderContextOptions, render_context_and_receipt, resolve_task_anchor,
+        AnchorResolution, RenderContextOptions, render_context_and_receipt, resolve_task_anchor,
     };
     use skillranker::privacy::{ContextProfile, redaction::Redactor};
 
     for start in ["task_started", "turn_started"] {
-        let mut records = base();
-        records.push(message("assistant", "The parser failure is reproducible."));
-        records.push(native_lifecycle("task_complete", "native-turn-1"));
-        records.push(native_lifecycle(start, "native-turn-2"));
-        records.push(user("continue"));
-        let snapshot = parse(&records);
-        let resolved = resolve_task_anchor(&snapshot.context, None, &Redactor::default());
-        let anchor = resolved
-            .anchor()
-            .expect("a new execution turn retains its task");
-        assert_eq!(anchor.text, "Diagnose the failing Rust tests.");
-        assert!(anchor.is_terse);
+        for terminal in ["task_complete", "turn_complete", "turn_aborted"] {
+            let mut records = base();
+            records.push(message("assistant", "The parser failure is reproducible."));
+            records.push(native_lifecycle(terminal, "native-turn-1"));
+            records.push(native_lifecycle(start, "native-turn-2"));
+            records.push(user("continue"));
+            let snapshot = parse(&records);
+            let resolved = resolve_task_anchor(&snapshot.context, None, &Redactor::default());
+            let anchor = resolved
+                .anchor()
+                .expect("a new execution turn retains its task");
+            assert_eq!(anchor.text, "Diagnose the failing Rust tests.");
+            assert!(anchor.is_terse);
 
-        for profile in [ContextProfile::Standard, ContextProfile::Minimal] {
-            let options = RenderContextOptions {
-                context_profile: profile,
-                ..Default::default()
-            };
-            let (payload, receipt) =
-                render_context_and_receipt(&snapshot.context, &options).unwrap();
-            assert_eq!(payload.latest_user_request, "continue");
-            assert_eq!(
-                payload.task_anchor.as_deref(),
-                Some("Diagnose the failing Rust tests.")
-            );
-            receipt.verify_against_payload(&payload).unwrap();
+            for profile in [ContextProfile::Standard, ContextProfile::Minimal] {
+                let options = RenderContextOptions {
+                    context_profile: profile,
+                    ..Default::default()
+                };
+                let (payload, receipt) =
+                    render_context_and_receipt(&snapshot.context, &options).unwrap();
+                assert_eq!(payload.latest_user_request, "continue");
+                assert_eq!(
+                    payload.task_anchor.as_deref(),
+                    Some("Diagnose the failing Rust tests.")
+                );
+                receipt.verify_against_payload(&payload).unwrap();
+            }
+
+            // An independent task boundary must still stop recovery. Only
+            // the operational boundary changes; the conversation is identical.
+            let mut independent = snapshot.context;
+            independent
+                .events
+                .iter_mut()
+                .rev()
+                .find(|event| event.kind == EventKind::TurnBoundary)
+                .unwrap()
+                .kind = EventKind::TaskBoundary;
+            assert!(matches!(
+                resolve_task_anchor(&independent, None, &Redactor::default()),
+                AnchorResolution::MissingTaskContext { .. }
+            ));
         }
     }
 }

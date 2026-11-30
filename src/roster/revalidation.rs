@@ -12,7 +12,7 @@
 //! of the dependencies. Size and modification time are never used. A scan is
 //! an observation, not a freeze; the harness still validates its later load.
 
-use super::discovery::{DiscoveryPlan, claude_code_plan};
+use super::discovery::{DiscoveryError, DiscoveryPlan, claude_code_plan_with_roots_checkpoint};
 use super::evidence::{record_code, source_code};
 use super::resolution::{ResolutionError, ResolvedRoster, resolve_claude_plan};
 use super::{InvocationRestrictions, Visibility};
@@ -279,8 +279,20 @@ pub fn revalidate_claude(
     cx: &Cx,
     clock: &EntryClock,
 ) -> Result<Validated, RevalidationError> {
-    revalidation_clock(captured, clock)?;
-    let plan = claude_code_plan(workspace, user_home, visibility)
-        .map_err(|_| RevalidationError::Incomplete)?;
+    let bounded_clock = revalidation_clock(captured, clock)?;
+    let plan =
+        claude_code_plan_with_roots_checkpoint(workspace, user_home, visibility, &[], || {
+            if cx.is_cancel_requested() {
+                return Err(DiscoveryError::Cancelled);
+            }
+            bounded_clock
+                .admit_new_work()
+                .map_err(|_| DiscoveryError::Deadline)
+        })
+        .map_err(|error| match error {
+            DiscoveryError::Deadline => RevalidationError::Deadline,
+            DiscoveryError::Cancelled => RevalidationError::Cancelled,
+            _ => RevalidationError::Incomplete,
+        })?;
     revalidate_plan(captured, &plan, overrides, cx, clock)
 }

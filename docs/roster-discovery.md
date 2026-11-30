@@ -9,16 +9,41 @@ identities or collisions (`.3.5`), or revalidate a decision's dependencies
 ## Only declared roots, never a union
 
 A `DiscoveryPlan` carries one `HarnessId` and the roots that harness's adapter
-declares. Building a Claude Code plan yields the documented project root
-(`<workspace>/.claude/skills`) and user root (`<home>/.claude/skills`) and
-nothing else: no `.codex/skills`, no `./skills`, no `/mnt/skills`, and no
-ancestor directory, because the plan is given explicit paths rather than a
-search. Each root is opened once into an `AuthorizedRoot`, so the descriptor,
-not the name, anchors the walk.
+declares. Building a Claude Code plan yields the personal root
+(`<home>/.claude/skills`) and project `.claude/skills` roots from the starting
+directory through its nearest repository or worktree boundary, inclusive.
+This follows [Claude's documented startup discovery](https://code.claude.com/docs/en/skills#where-skills-live).
+It never adds `.codex/skills`, `./skills`, `/mnt/skills`, sibling projects, or
+unvisited descendants. Each root is opened once into an `AuthorizedRoot`, so
+the descriptor, not the name, anchors the content walk.
+
+Ancestor scope is established first with a metadata-only search of at most
+64 directories, including the starting directory. The nearest `.git` directory
+or regular file is the boundary. A `.git` file is never read or followed to
+another checkout. The starting directory must exist and have an unambiguous
+canonical path before ancestor discovery is permitted. A symlinked marker,
+unreadable marker, unknown repository, or exhausted bound retains only the
+current project root and reports `claude_code.project-ancestors` as
+`SourceNotEnumerated`. No ancestor skill content is opened before the boundary
+is established.
+
+The current workspace retains source `claude_code.project`, preserving the
+authority of existing relative-path manifests. Each added ancestor uses a
+stable hash of its canonical directory in `claude_code.project-ancestor.*`.
+An ancestor therefore keeps its source when another deeper directory is used
+as the starting workspace; becoming the starting workspace itself uses the
+legacy current-root source. All project roots have equal priority, below the personal root.
+Distinct files with the same invocation remain ambiguous and are withheld;
+this build does not invent nearest-directory precedence or synthesize Claude's
+qualified nested invocation names. Unique ancestor skills are available for
+ranking and exact local requests.
 
 `claude_code_plan` additionally declares Claude's plugin and managed sources as
 **not enumerated by this build**. That keeps the result honestly partial instead
 of implying a complete inventory of what Claude can load.
+It does not infer linked-worktree fallback to another checkout, dynamically
+activated descendants, additional session directories, or plugin visibility
+from installed files.
 
 | Outcome | Result | Partial? |
 | --- | --- | --- |
@@ -75,6 +100,12 @@ examined and 32 MiB of candidate bytes (`DISCOVERY_FILES` and
 any ceiling stops enumeration, records the diagnostic and marks the pass
 partial. Tests drive the same code paths with small injected limits and separately
 assert that the defaults equal the documented values.
+These ceilings apply to all discovered roots together, including ancestors;
+each root does not receive a new budget. Production plan construction also
+checks deadline/cancellation before and after filesystem operations. A stopped
+plan is discarded rather than returned as an incomplete but usable authority.
+Publication rebuilds the same bounded scope, so changed ancestor content, new
+skills, or a nearer repository marker invalidate the captured dependencies.
 
 ## Candidates
 
@@ -104,7 +135,7 @@ load contract stays `Unverified`, and discovery never upgrades it.
 ## Verification
 
 `tests/roster_discovery.rs` builds real trees and covers: documented Claude
-roots only with no cross-harness union and no ancestor traversal; personal (user)
+roots only with no cross-harness union and no unproven ancestor traversal; personal (user)
 before project precedence; unenumerated sources forcing partial; missing (normal) versus
 unreadable (partial) roots; entry, byte and depth ceilings, each with a
 generous-bound success twin; symlinked directory skipped while a symlinked skill
@@ -112,3 +143,10 @@ file is flagged and shares its target's inode; only the declared file name
 matching, with a second declared name finding a disjoint set and invalid names
 rejected; generic roots keeping `Unverified` visibility; and diagnostics
 containing no path or content canary.
+
+`tests/roster_ancestor_discovery.rs` covers nested startup, stable source IDs,
+personal precedence, nested repositories and worktree marker files, unknown or
+unsafe boundaries, the inclusive search ceiling, ambiguous and malformed
+ancestors, aggregate discovery budgets, explicit manifest replacement,
+publication revalidation, and real offline CLI resolution from a deep working
+directory.

@@ -545,6 +545,7 @@ fn collecting_evidence_changes_no_result_and_rediscovers_nothing() {
 #[test]
 fn partial_sources_and_excluded_records_are_counted_by_cause() {
     let workspace = tree();
+    fs::create_dir(workspace.join(".git")).unwrap();
     let home = tree();
     // The project root exists but is not a directory, so it is unreadable.
     fs::create_dir_all(workspace.join(".claude")).unwrap();

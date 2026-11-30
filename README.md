@@ -937,13 +937,24 @@ or its visibility adapter determines roots, overrides, plugins, and load targets
 The presence of a directory does not mean the selected harness loads its skills.
 Generic file mode uses explicitly configured roots and exposes uncertain visibility.
 
+For Claude sessions, project discovery includes `.claude/skills` in the starting
+directory and each parent through the nearest repository or worktree boundary.
+The search examines at most 64 directories and stops at a `.git` directory or
+regular file without following a worktree pointer. An unknown or unsafe boundary
+retains the current project root and reports partial ancestor coverage. Personal
+skills remain available from `~/.claude/skills`. Siblings, unvisited descendants,
+other checkouts and installed plugin caches are outside this discovery scope.
+Distinct same-name project skills remain ambiguous; qualified nested invocations
+are not synthesized. See [root discovery](docs/roster-discovery.md) for the bounds
+and publication checks.
+
 Each skill has an opaque stable ID, its actual invocation name, display name,
 source, content hash, load target, metadata, and visibility. Same-name skills
 remain distinct where the harness permits; shadowed or ambiguously invocable
 entries are excluded from hook suggestions.
 
 For Claude, `sr rank` resolves same-name skills by Claude's documented
-precedence (project skills over personal ones). That precedence is not yet
+precedence (personal skills over project ones). That precedence is not yet
 backed by conformance evidence, so every rank result carries
 `"visibility": "unverified"`, and the decision's first warning is
 `unverified-visibility`: confirm that a suggested skill loads before relying on

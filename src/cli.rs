@@ -3227,7 +3227,9 @@ fn observe_owned(
             config.effective().roster_roots(),
         )
     } else {
-        crate::roster::discovery::claude_code_plan_with_roots(
+        plan_claude_roots_on_worker(
+            invocation,
+            cx,
             &workspace,
             home.as_deref(),
             crate::roster::Visibility::Verified {
@@ -3236,12 +3238,14 @@ fn observe_owned(
             config.effective().roster_roots(),
         )
     }
-    .map_err(|_| {
-        (
+    .map_err(|error| match error {
+        crate::roster::discovery::DiscoveryError::Deadline
+        | crate::roster::discovery::DiscoveryError::Cancelled => observe_roster_timeout(),
+        _ => (
             5u8,
             "unusable-roster",
             "Failed to create roster source plan".into(),
-        )
+        ),
     })?;
     let overrides = std::collections::BTreeMap::new();
     let roster = match roster_file {
@@ -5516,8 +5520,16 @@ fn render_eval_report(
                 experiment.unknown_cases,
             ));
             for (name, score, usage) in [
-                ("Baseline", &experiment.baseline, &experiment.baseline_accounting),
-                ("Intervention", &experiment.intervention, &experiment.intervention_accounting),
+                (
+                    "Baseline",
+                    &experiment.baseline,
+                    &experiment.baseline_accounting,
+                ),
+                (
+                    "Intervention",
+                    &experiment.intervention,
+                    &experiment.intervention_accounting,
+                ),
             ] {
                 let loss = score
                     .mean_loss
@@ -7016,6 +7028,51 @@ fn roster_listing(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<Stri
     Ok(format!("{}\n", page.to_json()))
 }
 
+/// Keep ancestor metadata probes and root opens on the invocation's owned
+/// filesystem worker, with cancellation/deadline checks between operations.
+fn plan_claude_roots_on_worker(
+    invocation: &crate::runtime::ProcessInvocation,
+    cx: &asupersync::Cx,
+    workspace: &Path,
+    home: Option<&Path>,
+    visibility: crate::roster::Visibility,
+    configured: &[crate::privacy::SkillRoot],
+) -> Result<crate::roster::discovery::DiscoveryPlan, crate::roster::discovery::DiscoveryError> {
+    use crate::roster::discovery::{DiscoveryError, claude_code_plan_with_roots_checkpoint};
+    let workspace = workspace.to_owned();
+    let home = home.map(Path::to_owned);
+    let configured = configured.to_vec();
+    let work_cx = cx.clone();
+    let clock = invocation.clock();
+    crate::blocking::run_blocking_leaf(
+        invocation,
+        cx,
+        crate::blocking::BlockingLeafKind::Filesystem,
+        false,
+        move || {
+            claude_code_plan_with_roots_checkpoint(
+                &workspace,
+                home.as_deref(),
+                visibility,
+                &configured,
+                || {
+                    if work_cx.is_cancel_requested() {
+                        return Err(DiscoveryError::Cancelled);
+                    }
+                    clock.admit_new_work().map_err(|_| DiscoveryError::Deadline)
+                },
+            )
+        },
+    )
+    .map_err(|error| match error {
+        crate::runtime::RuntimeError::Cancelled => DiscoveryError::Cancelled,
+        crate::runtime::RuntimeError::Deadline(_)
+        | crate::runtime::RuntimeError::LateResultSuppressed => DiscoveryError::Deadline,
+        _ => DiscoveryError::InvalidRootPath,
+    })?
+    .value
+}
+
 /// Discover and resolve the documented Claude roots of `workspace` under the
 /// given visibility. `sr roster` claims no precedence (`Unverified`); doctor
 /// uses rank's provisional contract so its readiness matches ranking.
@@ -7038,10 +7095,6 @@ fn resolve_workspace_roster_with_manifest(
     manifest: Option<&Path>,
 ) -> Result<crate::roster::resolution::ResolvedRoster, Failure> {
     let unusable = |message: &str| (5u8, "unusable-roster", message.to_owned());
-    let plan = crate::roster::discovery::claude_code_plan_with_roots(
-        workspace, home, visibility, configured,
-    )
-    .map_err(|_| unusable("The documented skill roots could not be planned"))?;
     let runtime_failure = |error| {
         if matches!(error, crate::runtime::RuntimeError::Deadline(_)) {
             (6u8, "timeout", "Local inspection deadline exceeded".into())
@@ -7055,6 +7108,21 @@ fn resolve_workspace_roster_with_manifest(
         .request_cx()
         .map_err(runtime_failure)
         .and_then(|cx| {
+            let plan = plan_claude_roots_on_worker(
+                &invocation,
+                &cx,
+                workspace,
+                home,
+                visibility,
+                configured,
+            )
+            .map_err(|error| match error {
+                crate::roster::discovery::DiscoveryError::Deadline
+                | crate::roster::discovery::DiscoveryError::Cancelled => {
+                    (6u8, "timeout", "Local inspection deadline exceeded".into())
+                }
+                _ => unusable("The documented skill roots could not be planned"),
+            })?;
             if let Some(path) = manifest {
                 let path = if path.is_absolute() {
                     path.to_owned()

@@ -33,6 +33,10 @@ pub const CLAUDE_SKILL_FILE: &str = "SKILL.md";
 /// Documented Claude Code roots, in precedence order.
 pub const CLAUDE_PROJECT_SOURCE: &str = "claude_code.project";
 pub const CLAUDE_USER_SOURCE: &str = "claude_code.user";
+/// Includes the starting directory. No skill roots are opened during this
+/// metadata-only search for the nearest repository/worktree boundary.
+pub const MAX_CLAUDE_ANCESTOR_LEVELS: usize = 64;
+pub const CLAUDE_ANCESTOR_SOURCE: &str = "claude_code.project-ancestors";
 /// Claude sources this build does not enumerate; declaring them keeps the
 /// roster honestly partial instead of implying a complete inventory.
 pub const CLAUDE_UNENUMERATED_SOURCES: &[&str] = &["claude_code.plugin", "claude_code.managed"];
@@ -57,6 +61,8 @@ pub enum SourceKind {
 pub enum DiscoveryError {
     InvalidSkillFileName,
     InvalidRootPath,
+    Deadline,
+    Cancelled,
     Identity(IdentityError),
 }
 
@@ -65,6 +71,8 @@ impl fmt::Display for DiscoveryError {
         match self {
             Self::InvalidSkillFileName => f.write_str("skill file name is not a single component"),
             Self::InvalidRootPath => f.write_str("root path is not usable"),
+            Self::Deadline => f.write_str("root planning deadline exceeded"),
+            Self::Cancelled => f.write_str("root planning cancelled"),
             Self::Identity(error) => write!(f, "invalid identity: {error}"),
         }
     }
@@ -741,33 +749,123 @@ fn sflag_to_type(mode: nix::sys::stat::mode_t) -> Type {
     }
 }
 
-/// Build the documented Claude Code plan: the project and user skill roots and
-/// nothing else. Plugin and managed sources are declared unenumerated, so the
-/// result stays partial rather than implying a complete inventory. Ancestor
-/// directories are never walked, and no other harness's roots are added.
+/// Build Claude's personal root and project roots from the starting directory
+/// through its nearest repository/worktree boundary. Unknown ancestor scope,
+/// plugin and managed sources stay explicitly partial. No descendants, other
+/// worktrees, or other harness's roots are added.
 pub fn claude_code_plan(
     workspace: &Path,
     user_home: Option<&Path>,
     visibility: Visibility,
 ) -> Result<DiscoveryPlan, DiscoveryError> {
+    claude_code_plan_with_roots_checkpoint(workspace, user_home, visibility, &[], || Ok(()))
+}
+
+/// Prove the ancestor scope before opening any ancestor skill directory. A
+/// symlinked/ambiguous starting path, unreadable marker, or exhausted search
+/// does not grant authority to inspect skill content outside the current root.
+fn claude_project_directories(
+    workspace: &Path,
+    checkpoint: &mut impl FnMut() -> Result<(), DiscoveryError>,
+) -> Result<Option<Vec<PathBuf>>, DiscoveryError> {
+    if !workspace.is_absolute()
+        || workspace.components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err(DiscoveryError::InvalidRootPath);
+    }
+    checkpoint()?;
+    let canonical = std::fs::canonicalize(workspace);
+    checkpoint()?;
+    let canonical = match canonical {
+        Ok(path) if path == workspace => path,
+        _ => return Ok(None),
+    };
+    let metadata = std::fs::symlink_metadata(&canonical);
+    checkpoint()?;
+    if !metadata.is_ok_and(|metadata| metadata.is_dir()) {
+        return Ok(None);
+    }
+    let mut directories = Vec::new();
+    for directory in canonical.ancestors().take(MAX_CLAUDE_ANCESTOR_LEVELS) {
+        checkpoint()?;
+        let marker = std::fs::symlink_metadata(directory.join(".git"));
+        checkpoint()?;
+        directories.push(directory.to_path_buf());
+        match marker {
+            // A .git file is also a boundary. Never read its gitdir pointer or
+            // extend visibility into a linked worktree's main checkout.
+            Ok(metadata) if metadata.is_dir() || metadata.is_file() => {
+                return Ok(Some(directories));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) | Err(_) => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// The production planner checks deadline/cancellation before and after
+/// filesystem work, including each bounded ancestor probe. An interrupted
+/// plan is never returned as a usable partial snapshot. Individual blocking
+/// syscalls remain subject to the caller's blocking-leaf containment.
+pub fn claude_code_plan_with_roots_checkpoint(
+    workspace: &Path,
+    user_home: Option<&Path>,
+    visibility: Visibility,
+    configured: &[crate::privacy::SkillRoot],
+    mut checkpoint: impl FnMut() -> Result<(), DiscoveryError>,
+) -> Result<DiscoveryPlan, DiscoveryError> {
+    checkpoint()?;
+    // At most 32 roots in each of the trusted-user and project layers.
+    if configured.len() > 64 {
+        return Err(DiscoveryError::InvalidRootPath);
+    }
     let harness =
         HarnessId::new(crate::adapter::CLAUDE_CODE_ID).map_err(DiscoveryError::Identity)?;
     let mut plan = DiscoveryPlan::new(harness);
-    let declared = [
-        (
-            CLAUDE_PROJECT_SOURCE,
+    let projects = match claude_project_directories(workspace, &mut checkpoint)? {
+        Some(directories) => directories,
+        None => {
+            plan.note_unenumerated(
+                SourceId::new(CLAUDE_ANCESTOR_SOURCE).map_err(DiscoveryError::Identity)?,
+            );
+            vec![workspace.to_path_buf()]
+        }
+    };
+    let mut declared = Vec::with_capacity(projects.len() + 1);
+    for (index, directory) in projects.iter().enumerate() {
+        // Preserve the existing meaning of claude_code.project: it always
+        // authorizes the current workspace's root. Reassigning it to an outer
+        // repository would silently retarget existing relative-path manifests.
+        // Added ancestors use distinct stable path hashes rather than depth.
+        let id = if index == 0 {
+            CLAUDE_PROJECT_SOURCE.to_owned()
+        } else {
+            format!(
+                "claude_code.project-ancestor.{}",
+                blake3::hash(directory.as_os_str().as_bytes()).to_hex()
+            )
+        };
+        declared.push((
+            id,
             SourceKind::Project,
             CLAUDE_PROJECT_PRIORITY,
-            Some(workspace.join(".claude").join("skills")),
-        ),
-        (
-            CLAUDE_USER_SOURCE,
-            SourceKind::User,
-            CLAUDE_USER_PRIORITY,
-            user_home.map(|home| home.join(".claude").join("skills")),
-        ),
-    ];
+            Some(directory.join(".claude").join("skills")),
+        ));
+    }
+    declared.push((
+        CLAUDE_USER_SOURCE.to_owned(),
+        SourceKind::User,
+        CLAUDE_USER_PRIORITY,
+        user_home.map(|home| home.join(".claude").join("skills")),
+    ));
     for (id, kind, priority, path) in declared {
+        checkpoint()?;
         let source = SourceId::new(id).map_err(DiscoveryError::Identity)?;
         let Some(path) = path else {
             plan.note_missing(source);
@@ -780,7 +878,9 @@ pub fn claude_code_plan(
             visibility.clone(),
             CLAUDE_SKILL_FILE,
         )?;
-        match PlannedRoot::open(spec, &path)? {
+        let opened = PlannedRoot::open(spec, &path);
+        checkpoint()?;
+        match opened? {
             Some(root) => plan.push_root(root),
             None => plan.note_missing(source),
         }
@@ -788,6 +888,14 @@ pub fn claude_code_plan(
     for id in CLAUDE_UNENUMERATED_SOURCES {
         plan.note_unenumerated(SourceId::new(*id).map_err(DiscoveryError::Identity)?);
     }
+    append_configured_roots(
+        &mut plan,
+        workspace,
+        visibility,
+        configured,
+        &mut checkpoint,
+    )?;
+    checkpoint()?;
     Ok(plan)
 }
 
@@ -804,13 +912,7 @@ pub fn claude_code_plan_with_roots(
     visibility: Visibility,
     configured: &[crate::privacy::SkillRoot],
 ) -> Result<DiscoveryPlan, DiscoveryError> {
-    // At most 32 roots in each of the trusted-user and project layers.
-    if configured.len() > 64 {
-        return Err(DiscoveryError::InvalidRootPath);
-    }
-    let mut plan = claude_code_plan(workspace, user_home, visibility.clone())?;
-    append_configured_roots(&mut plan, workspace, visibility, configured)?;
-    Ok(plan)
+    claude_code_plan_with_roots_checkpoint(workspace, user_home, visibility, configured, || Ok(()))
 }
 
 /// Inspect only explicitly configured direct-layout roots for the supplied
@@ -826,7 +928,7 @@ pub fn configured_roots_plan(
     plan.note_unenumerated(
         SourceId::new("configured.harness-inventory").map_err(DiscoveryError::Identity)?,
     );
-    append_configured_roots(&mut plan, workspace, visibility, configured)?;
+    append_configured_roots(&mut plan, workspace, visibility, configured, &mut || Ok(()))?;
     Ok(plan)
 }
 
@@ -835,20 +937,24 @@ fn append_configured_roots(
     workspace: &Path,
     visibility: Visibility,
     configured: &[crate::privacy::SkillRoot],
+    checkpoint: &mut impl FnMut() -> Result<(), DiscoveryError>,
 ) -> Result<(), DiscoveryError> {
     use crate::privacy::SkillRoot;
+    checkpoint()?;
     if configured.len() > 64 {
         return Err(DiscoveryError::InvalidRootPath);
     }
     if configured.is_empty() {
         return Ok(());
     }
-    let workspace_root =
-        AuthorizedRoot::open_absolute(workspace).map_err(|_| DiscoveryError::InvalidRootPath)?;
+    let workspace_root = AuthorizedRoot::open_absolute(workspace);
+    checkpoint()?;
+    let workspace_root = workspace_root.map_err(|_| DiscoveryError::InvalidRootPath)?;
     let mut ordered: Vec<_> = configured.iter().collect();
     ordered.sort();
     ordered.dedup();
     for configured_root in ordered {
+        checkpoint()?;
         let (declared, kind, opened) = match configured_root {
             SkillRoot::WorkspaceRelative(relative) => (
                 workspace.join(relative.as_path()),
@@ -861,6 +967,7 @@ fn append_configured_roots(
                 AuthorizedRoot::open_trusted(absolute),
             ),
         };
+        checkpoint()?;
         if let Ok(root) = &opened
             && plan
                 .roots

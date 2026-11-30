@@ -7,7 +7,9 @@ use crate::identity::SkillId;
 use crate::output::ErrorKind;
 use crate::privacy::SkillRoot;
 use crate::roster::Visibility;
-use crate::roster::discovery::{DiscoveryPlan, claude_code_plan_with_roots, configured_roots_plan};
+use crate::roster::discovery::{
+    DiscoveryError, DiscoveryPlan, claude_code_plan_with_roots_checkpoint, configured_roots_plan,
+};
 use crate::roster::import::{ImportError, import_authorized, read_roster_file};
 use crate::roster::resolution::{
     ResolutionError, ResolvedRoster, resolve_claude_plan, resolve_claude_plan_concurrent,
@@ -61,7 +63,7 @@ impl Source<'_> {
                 if source.manifest.is_some() {
                     source.load(&work_cx, &work_clock).map(Prepared::Manifest)
                 } else {
-                    source.plan(&work_clock).map(Prepared::Discovery)
+                    source.plan(&work_cx, &work_clock).map(Prepared::Discovery)
                 }
             },
         )
@@ -88,10 +90,13 @@ impl Source<'_> {
         }
     }
 
-    fn plan(&self, clock: &EntryClock) -> Result<DiscoveryPlan, PipelineFailure> {
+    fn plan(&self, cx: &Cx, clock: &EntryClock) -> Result<DiscoveryPlan, PipelineFailure> {
         clock
             .admit_new_work()
             .map_err(|_| validation_error(RevalidationError::Deadline))?;
+        if cx.is_cancel_requested() {
+            return Err(resolution_error(ResolutionError::Cancelled));
+        }
         if matches!(
             self.harness.as_str(),
             crate::context::pi::HARNESS_ID | crate::context::codex::HARNESS_ID
@@ -139,19 +144,27 @@ impl Source<'_> {
                 )
             });
         }
-        claude_code_plan_with_roots(
+        claude_code_plan_with_roots_checkpoint(
             self.workspace,
             self.home,
             Visibility::Verified {
                 contract_version: PROVISIONAL_CLAUDE_CONTRACT.into(),
             },
             self.configured,
+            || {
+                if cx.is_cancel_requested() {
+                    return Err(DiscoveryError::Cancelled);
+                }
+                clock.admit_new_work().map_err(|_| DiscoveryError::Deadline)
+            },
         )
-        .map_err(|_| {
-            failure(
+        .map_err(|error| match error {
+            DiscoveryError::Deadline => validation_error(RevalidationError::Deadline),
+            DiscoveryError::Cancelled => resolution_error(ResolutionError::Cancelled),
+            _ => failure(
                 ErrorKind::UnusableRoster,
                 "Failed to create roster source plan",
-            )
+            ),
         })
     }
 
@@ -163,7 +176,7 @@ impl Source<'_> {
         clock
             .admit_new_work()
             .map_err(|_| validation_error(RevalidationError::Deadline))?;
-        let plan = self.plan(clock)?;
+        let plan = self.plan(cx, clock)?;
         let overrides = BTreeMap::new();
         match self.manifest {
             Some(path) => {

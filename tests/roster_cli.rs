@@ -85,6 +85,7 @@ fn names(page: &Value) -> Vec<String> {
 #[test]
 fn records_report_status_counts_and_partial_sources_without_a_key() {
     let f = Fixture::new();
+    std::fs::create_dir(f.root.join("workspace/.git")).unwrap();
     f.project("alpha", "");
     f.project("manual", "disable-model-invocation: true\n");
     f.project("shared", "");

@@ -160,6 +160,7 @@ fn documented_claude_roots_are_enumerated_without_unrelated_harness_roots() {
 #[test]
 fn unenumerated_sources_keep_the_roster_partial() {
     let tree = temp_tree("partial");
+    fs::create_dir(tree.join(".git")).expect("known repository boundary");
     write(&tree.join(".claude/skills/alpha/SKILL.md"), "alpha");
     let plan = claude_code_plan(&tree, None, verified()).expect("plan");
 

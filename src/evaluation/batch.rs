@@ -2205,7 +2205,10 @@ fn summarize_ranking_application(
             let mut summary = PassageApplication::default();
             for stages in evidence {
                 summary.cases_with_included_passage += usize::from(
-                    stages.passages.iter().any(|passage| passage.selected_passage_included),
+                    stages
+                        .passages
+                        .iter()
+                        .any(|passage| passage.selected_passage_included),
                 );
                 for passage in &stages.passages {
                     summary.examined_skills += 1;

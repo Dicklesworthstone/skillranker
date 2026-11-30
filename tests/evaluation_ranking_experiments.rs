@@ -649,7 +649,12 @@ fn application_distinguishes_inactive_views_from_missing_or_partial_evidence() {
             },
         )
         .unwrap();
-        let application = report.baselines.unwrap().ranking_experiment.unwrap().application;
+        let application = report
+            .baselines
+            .unwrap()
+            .ranking_experiment
+            .unwrap()
+            .application;
         assert!(application.passages.is_none());
         let multiview = application.multiview.unwrap();
         assert_eq!(multiview.activated_cases, 1);
@@ -672,19 +677,25 @@ fn application_distinguishes_inactive_views_from_missing_or_partial_evidence() {
 
 #[test]
 fn application_counts_prepared_excerpts_without_inventing_trimmed_failed_builds() {
-    let receipt = |skill: &str, selected: bool, cap: Option<usize>, included: bool| PassageEvidence {
-        skill_id: skill.into(),
-        content_hash: ContentHash::from_bytes(skill.as_bytes()).as_str().into(),
-        selection_mode: if selected { "quill-heading-passage" } else { "opening-fallback" }.into(),
-        selected_passage_index: selected.then_some(1),
-        passage_count: 2,
-        excerpt_scalars: 700,
-        max_budget_scalars: 700,
-        secrets_redacted: 0,
-        query_fuel_budget: 100,
-        rerank_body_cap: cap,
-        selected_passage_included: included,
-    };
+    let receipt =
+        |skill: &str, selected: bool, cap: Option<usize>, included: bool| PassageEvidence {
+            skill_id: skill.into(),
+            content_hash: ContentHash::from_bytes(skill.as_bytes()).as_str().into(),
+            selection_mode: if selected {
+                "quill-heading-passage"
+            } else {
+                "opening-fallback"
+            }
+            .into(),
+            selected_passage_index: selected.then_some(1),
+            passage_count: 2,
+            excerpt_scalars: 700,
+            max_budget_scalars: 700,
+            secrets_redacted: 0,
+            query_fuel_budget: 100,
+            rerank_body_cap: cap,
+            selected_passage_included: included,
+        };
     let report = run(
         Some(RankingExperiment::PassageExcerpts),
         &["prepared", "builder-failed", "unknown"],
@@ -733,7 +744,10 @@ fn application_counts_prepared_excerpts_without_inventing_trimmed_failed_builds(
     assert_eq!(passages.examined_skills, 4);
     assert_eq!(passages.selected_skills, 3);
     assert_eq!(passages.fallback_skills, 1);
-    assert_eq!(passages.trimmed_skills, 1, "no cap means no observed request build");
+    assert_eq!(
+        passages.trimmed_skills, 1,
+        "no cap means no observed request build"
+    );
     assert_eq!(passages.cases_with_included_passage, 1);
     assert!(application.scope.contains("not confirmed transmission"));
 }

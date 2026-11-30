@@ -143,6 +143,19 @@ pub fn registry() -> Value {
         "planned_flags": planned_flags,
         "adapters": foundation.adapters,
         "adapter_contract_version": foundation.adapter_contract_version,
+        "roster_discovery": {
+            "claude_code": {
+                "project_ancestors": cfg!(unix),
+                "max_ancestor_levels": crate::roster::discovery::MAX_CLAUDE_ANCESTOR_LEVELS,
+                "boundary": "nearest-git-directory-or-regular-file",
+                "unknown_boundary": "current-project-only-with-partial-ancestor-coverage",
+                "nested_name_collisions": "ambiguous",
+                "qualified_nested_invocations": false,
+                "linked_worktree_fallback": false,
+                "plugin_inventory": false,
+                "installed_harness_qualified": false,
+            },
+        },
         "native_transcript_inputs": {
             "codex": {
                 "implemented": cfg!(unix),
