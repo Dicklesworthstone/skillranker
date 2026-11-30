@@ -419,10 +419,151 @@ pub struct SkillDescriptionEntry {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct DescriptionOverlaySpec {
     pub skill_id: String,
     pub expected_content_hash: String,
     pub proposed_description: String,
+}
+
+/// A local, explicitly supplied evaluation artifact. The bytes are never
+/// adopted as skill files, invocation authority, or production configuration.
+pub const DESCRIPTION_OVERLAY_SCHEMA: &str = "sr.description_overlay.v1";
+pub const DESCRIPTION_OVERLAY_MAX_BYTES: usize = 256 * 1024;
+pub const DESCRIPTION_OVERLAY_MAX_ENTRIES: usize = 128;
+
+#[derive(Clone)]
+pub struct DescriptionOverlays {
+    digest: String,
+    entries: Vec<DescriptionOverlaySpec>,
+}
+
+impl fmt::Debug for DescriptionOverlays {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DescriptionOverlays")
+            .field("digest", &self.digest)
+            .field("entries", &self.entries.len())
+            .finish()
+    }
+}
+
+/// Public provenance deliberately omits the private description text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DescriptionOverlayTarget {
+    pub skill_id: String,
+    pub expected_content_hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DescriptionOverlayIdentity {
+    pub artifact_digest: String,
+    pub targets: Vec<DescriptionOverlayTarget>,
+}
+
+impl DescriptionOverlays {
+    /// Reject ambiguous JSON and validate the entire bounded artifact before
+    /// any source is changed in memory or any evaluation request is admitted.
+    pub fn parse(bytes: &[u8]) -> Result<Self, ExperimentError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Artifact {
+            schema: String,
+            overlays: Vec<DescriptionOverlaySpec>,
+        }
+        if bytes.len() > DESCRIPTION_OVERLAY_MAX_BYTES {
+            return Err(ExperimentError::InvalidInput(
+                "description overlay exceeds the 262144-byte limit".into(),
+            ));
+        }
+        let value = crate::evaluation::parse_bounded_json(bytes, 8).map_err(|_| {
+            ExperimentError::InvalidInput(
+                "description overlay must be bounded JSON without duplicate keys".into(),
+            )
+        })?;
+        let artifact: Artifact = serde_json::from_value(value).map_err(|_| {
+            ExperimentError::InvalidInput(
+                "description overlay requires schema and overlays with exact fields".into(),
+            )
+        })?;
+        if artifact.schema != DESCRIPTION_OVERLAY_SCHEMA
+            || artifact.overlays.is_empty()
+            || artifact.overlays.len() > DESCRIPTION_OVERLAY_MAX_ENTRIES
+        {
+            return Err(ExperimentError::InvalidInput(
+                "description overlay requires sr.description_overlay.v1 and 1 to 128 entries"
+                    .into(),
+            ));
+        }
+        let mut ids = BTreeSet::new();
+        for entry in &artifact.overlays {
+            crate::identity::SkillId::new(entry.skill_id.clone())
+                .map_err(|_| ExperimentError::InvalidInput("invalid overlay skill_id".into()))?;
+            crate::identity::ContentHash::parse(entry.expected_content_hash.clone()).map_err(
+                |_| {
+                    ExperimentError::InvalidInput(
+                        "overlay expected_content_hash must be a lowercase BLAKE3 digest".into(),
+                    )
+                },
+            )?;
+            if !ids.insert(&entry.skill_id) {
+                return Err(ExperimentError::InvalidInput(
+                    "description overlay repeats a skill_id".into(),
+                ));
+            }
+            validate_proposed_description(&entry.proposed_description)?;
+        }
+        Ok(Self {
+            digest: crate::identity::ContentHash::from_bytes(bytes)
+                .as_str()
+                .to_owned(),
+            entries: artifact.overlays,
+        })
+    }
+
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    /// Versioned request identity, including edits that the stage's disclosure
+    /// cap or redaction makes invisible in its outgoing request bytes.
+    pub fn fingerprint_strategy(&self) -> String {
+        format!("description-overlay.v1:{}", self.digest())
+    }
+
+    pub fn identity(&self) -> DescriptionOverlayIdentity {
+        DescriptionOverlayIdentity {
+            artifact_digest: self.digest.clone(),
+            targets: self
+                .entries
+                .iter()
+                .map(|entry| DescriptionOverlayTarget {
+                    skill_id: entry.skill_id.clone(),
+                    expected_content_hash: entry.expected_content_hash.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn entries(&self) -> &[DescriptionOverlaySpec] {
+        &self.entries
+    }
+}
+
+fn validate_proposed_description(description: &str) -> Result<&str, ExperimentError> {
+    let trimmed = description.trim();
+    if trimmed.is_empty() {
+        return Err(ExperimentError::InvalidInput(
+            "proposed_description must not be empty".into(),
+        ));
+    }
+    let scalar_len = trimmed.chars().count();
+    if scalar_len > RERANK_DESCRIPTION_SCALARS.max() {
+        return Err(ExperimentError::InvalidInput(format!(
+            "proposed_description has {scalar_len} scalars, exceeding RERANK_DESCRIPTION_SCALARS ({})",
+            RERANK_DESCRIPTION_SCALARS.max()
+        )));
+    }
+    Ok(trimmed)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -459,19 +600,7 @@ pub fn apply_description_overlay(
             actual: entry.content_hash.clone(),
         });
     }
-    let trimmed = overlay.proposed_description.trim();
-    if trimmed.is_empty() {
-        return Err(ExperimentError::InvalidInput(
-            "proposed_description must not be empty".into(),
-        ));
-    }
-    let scalar_len = trimmed.chars().count();
-    if scalar_len > RERANK_DESCRIPTION_SCALARS.max() {
-        return Err(ExperimentError::InvalidInput(format!(
-            "proposed_description has {scalar_len} scalars, exceeding RERANK_DESCRIPTION_SCALARS ({})",
-            RERANK_DESCRIPTION_SCALARS.max()
-        )));
-    }
+    let trimmed = validate_proposed_description(&overlay.proposed_description)?;
     let mut updated = entry.clone();
     updated.description = redact_text(trimmed).redacted;
     Ok(updated)
@@ -1080,7 +1209,7 @@ pub fn p9_experiment_dispositions() -> Value {
                 "disposition": "implemented-opt-in-evaluation",
                 "default_production_selector_changed": false,
                 "budget_neutral": true,
-                "summary": "Content-hash-bound evaluation-only description overlays without mutating skill files."
+                "summary": "sr eval --online --description-overlay compares digest-bound descriptions on the same judged cases with fresh requests, shared budgets, and no skill-file mutation."
             },
             {
                 "id": "p9_description_diagnostics_and_gaps",

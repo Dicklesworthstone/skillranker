@@ -944,6 +944,11 @@ pub struct DisclosurePreflight {
     pub wire_variants_refused: usize,
     #[serde(default)]
     pub roster_variants_refused: usize,
+    /// Evaluation-only description arms use the same physical roster.
+    #[serde(default)]
+    pub description_overlay_checked: usize,
+    #[serde(default)]
+    pub description_overlay_refused: usize,
     /// CLI-frozen local inventories, keyed by baseline or roster-arm kind.
     /// Empty when a library caller supplies no physical snapshot evidence.
     #[serde(default)]
@@ -1001,6 +1006,7 @@ pub fn execute_live_frame_evaluation<L: BufRead>(
         EvaluationVariants {
             rosters: &BTreeMap::new(),
             wire: false,
+            description_overlays: None,
         },
         limits,
         clock,
@@ -1034,6 +1040,42 @@ pub fn execute_live_frame_evaluation_with_roster_variants<L: BufRead>(
         EvaluationVariants {
             rosters: variant_rosters,
             wire: true,
+            description_overlays: None,
+        },
+        limits,
+        clock,
+        created_at_unix_ms,
+        preflight,
+        rank,
+    )
+}
+
+/// A paired description experiment uses the same frozen, independently judged
+/// advisory cohort. It is separate from robustness, which only varies answered
+/// baseline cases; failed baseline attempts must stay in this comparison.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_live_frame_evaluation_with_description_overlays<L: BufRead>(
+    cases: Vec<LiveEvaluationCase>,
+    labels: L,
+    sampling: Option<FrameSampling>,
+    current_roster: &BTreeSet<String>,
+    variant_rosters: &BTreeMap<VariantKind, BTreeSet<String>>,
+    description_overlays: Option<&crate::experiments::DescriptionOverlays>,
+    limits: LiveBatchLimits,
+    clock: &EntryClock,
+    created_at_unix_ms: u64,
+    preflight: impl FnMut(&LiveEvaluationCase, Option<VariantKind>) -> Result<Option<Value>, String>,
+    rank: impl FnMut(&LiveEvaluationCase, Option<VariantKind>) -> LiveRankOutcome,
+) -> Result<EvaluationBatchReport, EvaluationError> {
+    execute_live_frame_variants(
+        cases,
+        labels,
+        sampling,
+        current_roster,
+        EvaluationVariants {
+            rosters: variant_rosters,
+            wire: true,
+            description_overlays,
         },
         limits,
         clock,
@@ -1046,6 +1088,7 @@ pub fn execute_live_frame_evaluation_with_roster_variants<L: BufRead>(
 struct EvaluationVariants<'a> {
     rosters: &'a BTreeMap<VariantKind, BTreeSet<String>>,
     wire: bool,
+    description_overlays: Option<&'a crate::experiments::DescriptionOverlays>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1098,6 +1141,29 @@ fn execute_live_frame_variants<L: BufRead>(
     let (selected, manifest) = select_frame(stubs, sampling, created_at_unix_ms)?;
     let by_key: BTreeMap<&CaseKey, &LiveEvaluationCase> =
         cases.iter().map(|case| (&case.key, case)).collect();
+    // Freeze the declared cohort before preflight, budget, or provider outcomes
+    // can select a favorable subset. Off-roster and never-started arms remain
+    // unknown in this fixed cohort.
+    let overlay_cohort: Vec<CaseKey> = variants.description_overlays.map_or_else(Vec::new, |_| {
+        selected
+            .iter()
+            .filter(|record| {
+                judgments
+                    .get(&record.key.case_id)
+                    .is_some_and(|label| label.explicit_directive.is_none())
+            })
+            .map(|record| record.key.clone())
+            .collect()
+    });
+    let overlay_explicit_excluded = selected
+        .iter()
+        .filter(|record| {
+            judgments
+                .get(&record.key.case_id)
+                .is_some_and(|label| label.explicit_directive.is_some())
+        })
+        .count();
+    let mut overlay_baseline_accounting = BatchAccounting::default();
 
     let expires = clock
         .now()
@@ -1146,14 +1212,25 @@ fn execute_live_frame_variants<L: BufRead>(
     let mut frozen = DisclosurePreflight::default();
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"skillranker:live_disclosure_preflight:v1\n");
+    if let Some(overlays) = variants.description_overlays {
+        hasher.update(b"description-overlay\0");
+        hasher.update(overlays.digest().as_bytes());
+    }
     let mut admitted = Vec::with_capacity(pending.len());
     let mut previewed_variants = BTreeSet::new();
+    let mut overlay_disclosure = DescriptionOverlayPreflight::default();
     for record in pending {
         frozen.cases_checked += 1;
         let case_id = record.key.case_id.as_bytes();
         hasher.update(&(case_id.len() as u64).to_le_bytes());
         hasher.update(case_id);
-        match preflight(by_key[&record.key], None) {
+        let receipt = preflight(by_key[&record.key], None);
+        if variants.description_overlays.is_some()
+            && judgments[&record.key.case_id].explicit_directive.is_none()
+        {
+            overlay_disclosure.original.record(&receipt);
+        }
+        match receipt {
             Ok(receipt) => {
                 let bytes = serde_json::to_vec(&receipt).unwrap_or_default();
                 hasher.update(&(bytes.len() as u64).to_le_bytes());
@@ -1169,18 +1246,34 @@ fn execute_live_frame_variants<L: BufRead>(
                     }
                     None => frozen.cases_without_request += 1,
                 }
-                for kind in variant_rosters.keys().copied().chain(
-                    WIRE_VARIANTS
-                        .into_iter()
-                        .filter(|_| limits.robustness_variants && variants.wire),
-                ) {
-                    if kind.is_wire_variant() {
+                for kind in variant_rosters
+                    .keys()
+                    .copied()
+                    .chain(
+                        WIRE_VARIANTS
+                            .into_iter()
+                            .filter(|_| limits.robustness_variants && variants.wire),
+                    )
+                    .chain(
+                        variants
+                            .description_overlays
+                            .filter(|_| judgments[&record.key.case_id].explicit_directive.is_none())
+                            .map(|_| VariantKind::DescriptionOverlay),
+                    )
+                {
+                    if kind == VariantKind::DescriptionOverlay {
+                        frozen.description_overlay_checked += 1;
+                    } else if kind.is_wire_variant() {
                         frozen.wire_variants_checked += 1;
                     } else {
                         frozen.roster_variants_checked += 1;
                     }
                     hasher.update(kind.name().as_bytes());
-                    match preflight(by_key[&record.key], Some(kind)) {
+                    let receipt = preflight(by_key[&record.key], Some(kind));
+                    if kind == VariantKind::DescriptionOverlay {
+                        overlay_disclosure.overlay.record(&receipt);
+                    }
+                    match receipt {
                         Ok(receipt) => {
                             let bytes = serde_json::to_vec(&receipt).unwrap_or_default();
                             hasher.update(&(bytes.len() as u64).to_le_bytes());
@@ -1198,7 +1291,9 @@ fn execute_live_frame_variants<L: BufRead>(
                         Err(error_kind) => {
                             hasher.update(b"refused\0");
                             hasher.update(error_kind.as_bytes());
-                            if kind.is_wire_variant() {
+                            if kind == VariantKind::DescriptionOverlay {
+                                frozen.description_overlay_refused += 1;
+                            } else if kind.is_wire_variant() {
                                 frozen.wire_variants_refused += 1;
                             } else {
                                 frozen.roster_variants_refused += 1;
@@ -1222,7 +1317,7 @@ fn execute_live_frame_variants<L: BufRead>(
         }
     }
     frozen.receipts_digest = hasher.finalize().to_hex().to_string();
-    frozen.scope = "Baseline, configured roster variants and prespecified wire-variant wide requests exactly as previewed, each bound to its send by digest; \
+    frozen.scope = "Baseline, configured description-overlay and roster arms, and prespecified wire-variant wide requests exactly as previewed, each bound to its send by digest; \
         receipt counts describe the context before per-stage trimming. Rerank requests (which \
         add shortlisted skill descriptions and excerpts), context-ablation arms (a subset of \
         the previewed context) and request robustness variants (fixed synthetic text added) are not \
@@ -1284,6 +1379,15 @@ fn execute_live_frame_variants<L: BufRead>(
             accounting.input_tokens += outcome.input_tokens;
             accounting.output_tokens += outcome.output_tokens;
         }
+        if variants.description_overlays.is_some()
+            && judgments[&record.key.case_id].explicit_directive.is_none()
+        {
+            overlay_baseline_accounting.requests += outcome.requests;
+            overlay_baseline_accounting.http_attempts += attempts;
+            overlay_baseline_accounting.unknown_usage_attempts += unknown_usage;
+            overlay_baseline_accounting.input_tokens += outcome.input_tokens;
+            overlay_baseline_accounting.output_tokens += outcome.output_tokens;
+        }
         main_cases += usize::from(!outcome.preview_refused);
         // The request changed after its preview (for example a newly dirtied
         // path), so it was withheld: the case was never evaluated, and the
@@ -1344,6 +1448,54 @@ fn execute_live_frame_variants<L: BufRead>(
             ablation_queue.push((record.key.clone(), ablated));
         }
         executed.push(record);
+    }
+    // Description changes get a dedicated paired arm after the primary
+    // rankings, before optional ablations/robustness consume leftover budget.
+    // In particular, do not skip an operationally failed baseline.
+    let mut overlay_outcomes = BTreeMap::new();
+    let mut overlay_accounting = BatchAccounting::default();
+    if variants.description_overlays.is_some() {
+        for key in &overlay_cohort {
+            if !previewed_variants.contains(&(key.clone(), VariantKind::DescriptionOverlay))
+                || stopped.is_some()
+                || run
+                    .accounting
+                    .http_attempts
+                    .saturating_add(limits.attempts_per_case)
+                    > limits.max_requests
+                || clock.now().as_millis() >= expires
+            {
+                continue;
+            }
+            let outcome = rank(by_key[key], Some(VariantKind::DescriptionOverlay));
+            let (attempts, unknown_usage) = charged_attempts(&outcome, limits.attempts_per_case);
+            for accounting in [&mut run.accounting, &mut overlay_accounting] {
+                accounting.requests += outcome.requests;
+                accounting.http_attempts += attempts;
+                accounting.unknown_usage_attempts += unknown_usage;
+                accounting.input_tokens += outcome.input_tokens;
+                accounting.output_tokens += outcome.output_tokens;
+            }
+            if let Some((kind, code)) = FATAL_LIVE_KINDS
+                .iter()
+                .find(|(kind, _)| outcome.error_kind.as_deref() == Some(*kind))
+            {
+                stopped = Some((
+                    format!("stopped after a fatal {kind} error"),
+                    ReportError {
+                        code: *code,
+                        kind: (*kind).into(),
+                        message: "A fatal provider error stopped the description experiment".into(),
+                        hint: "Fix the credential or network authorization, then rerun".into(),
+                        retryable: false,
+                    },
+                ));
+            }
+            // A refusal at the send fence is an unstarted arm, never loss 2.
+            if !outcome.preview_refused {
+                overlay_outcomes.insert(key.clone(), outcome);
+            }
+        }
     }
     for (key, ablated) in ablation_queue {
         let fits = stopped.is_none()
@@ -1543,6 +1695,23 @@ fn execute_live_frame_variants<L: BufRead>(
         .not_computed
         .retain(|note| !note.starts_with("context ablation"));
     comparison.robustness = robustness;
+    comparison.description_overlay = variants.description_overlays.map(|overlays| {
+        description_overlay_comparison(
+            overlays,
+            &overlay_cohort,
+            overlay_explicit_excluded,
+            &executed,
+            &judgments,
+            &evidence_by_case,
+            &overlay_outcomes,
+            overlay_baseline_accounting,
+            overlay_accounting,
+            overlay_disclosure,
+            run.preflight
+                .as_ref()
+                .map_or(0, |frozen| frozen.description_overlay_refused),
+        )
+    });
     run.baselines = Some(comparison);
     run.resource_usage = Some(ResourceUsage {
         peak_rss_bytes: peak_rss_bytes(),
@@ -1669,6 +1838,193 @@ pub struct BaselineComparison {
     /// Decision and coverage changes under prespecified request variants.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub robustness: Option<RobustnessReport>,
+    /// Explicit description edits compared with untouched sources, using the
+    /// same declared advisory cohort and fresh requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description_overlay: Option<DescriptionOverlayComparison>,
+}
+
+/// Descriptive comparison of one frozen description intervention against
+/// untouched files. Variants remain within their original task families.
+/// A missing arm is unknown; an attempted operational failure scores loss 2.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DescriptionOverlayComparison {
+    pub schema: String,
+    pub identity: crate::experiments::DescriptionOverlayIdentity,
+    pub cohort_digest: String,
+    pub cohort_cases: usize,
+    pub explicit_cases_excluded: usize,
+    pub paired_cases: usize,
+    pub unknown_cases: usize,
+    pub complete: bool,
+    pub baseline: PolicyScore,
+    pub overlay: PolicyScore,
+    pub baseline_accounting: BatchAccounting,
+    pub overlay_accounting: BatchAccounting,
+    pub disclosure: DescriptionOverlayPreflight,
+    pub overlay_preflight_refused: usize,
+    pub admitted_coverage: PairedStageCoverage,
+    pub intrinsic_shortlist_coverage: PairedStageCoverage,
+    /// Overlay minus baseline on the entire declared cohort. Absent unless
+    /// every case has both outcomes; observed subsets are not substitutes.
+    pub mean_loss_delta: Option<f64>,
+    pub interpretation: String,
+}
+
+/// Side-by-side local disclosure receipts, including truncation/redaction
+/// counts. These describe previews, not provider usage or unpreviewed reranks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DescriptionOverlayPreflight {
+    pub original: DescriptionArmDisclosure,
+    pub overlay: DescriptionArmDisclosure,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DescriptionArmDisclosure {
+    pub cases_checked: usize,
+    pub refused: usize,
+    pub without_request: usize,
+    pub wide_request_bytes: u64,
+    pub disclosed_bytes: u64,
+    pub total_redactions: u64,
+    pub total_truncated: u64,
+    pub total_omitted: u64,
+}
+
+impl DescriptionArmDisclosure {
+    fn record(&mut self, receipt: &Result<Option<Value>, String>) {
+        self.cases_checked += 1;
+        match receipt {
+            Ok(Some(receipt)) => {
+                let count = |name: &str| receipt[name].as_u64().unwrap_or(0);
+                self.wide_request_bytes += count("wide_request_bytes");
+                self.disclosed_bytes += count("disclosed_bytes");
+                self.total_redactions += count("total_redactions");
+                self.total_truncated += count("total_truncated");
+                self.total_omitted += count("total_omitted");
+            }
+            Ok(None) => self.without_request += 1,
+            Err(_) => self.refused += 1,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn description_overlay_comparison(
+    overlays: &crate::experiments::DescriptionOverlays,
+    cohort: &[CaseKey],
+    explicit_cases_excluded: usize,
+    executed: &[EvaluationCaseRecord],
+    judgments: &BTreeMap<String, crate::evaluation::JudgedLabel>,
+    baseline_evidence: &BTreeMap<CaseKey, crate::pipeline::StageEvidence>,
+    outcomes: &BTreeMap<CaseKey, LiveRankOutcome>,
+    baseline_accounting: BatchAccounting,
+    overlay_accounting: BatchAccounting,
+    disclosure: DescriptionOverlayPreflight,
+    overlay_preflight_refused: usize,
+) -> DescriptionOverlayComparison {
+    let baseline: BTreeMap<_, _> = executed
+        .iter()
+        .map(|record| (&record.key, record))
+        .collect();
+    let mut base_picks = Vec::with_capacity(cohort.len());
+    let mut overlay_picks = Vec::with_capacity(cohort.len());
+    let mut paired_cases = 0;
+    let mut admitted_coverage = PairedStageCoverage::default();
+    let mut intrinsic_shortlist_coverage = PairedStageCoverage::default();
+    let mut cohort_hash = blake3::Hasher::new();
+    cohort_hash.update(b"skillranker.description-overlay-cohort.v1");
+    for key in cohort {
+        let label = &judgments[&key.case_id];
+        let bytes = serde_json::to_vec(&(key, label)).unwrap_or_default();
+        cohort_hash.update(&(bytes.len() as u64).to_le_bytes());
+        cohort_hash.update(&bytes);
+        let original = baseline.get(key);
+        let varied = outcomes.get(key);
+        paired_cases += usize::from(original.is_some() && varied.is_some());
+        base_picks.push(Pick {
+            label,
+            top: original.map_or(Err(()), |record| {
+                Ok(record.suggested_skills.first().cloned())
+            }),
+            published: original.map(|record| record.suggested_skills.as_slice()),
+            failed: original.is_some_and(|record| record.operational_failure),
+        });
+        overlay_picks.push(Pick {
+            label,
+            top: varied.map_or(Err(()), |outcome| {
+                Ok(outcome.suggested_skills.first().cloned())
+            }),
+            published: varied.map(|outcome| outcome.suggested_skills.as_slice()),
+            failed: varied.is_some_and(|outcome| outcome.decision == "unavailable"),
+        });
+        if positive_case(label) {
+            let admitted = |evidence: Option<&crate::pipeline::StageEvidence>| {
+                evidence
+                    .filter(|evidence| !evidence.admitted.is_empty())
+                    .map(|evidence| evidence.admitted.iter().any(|id| acceptable_for(label, id)))
+            };
+            let shortlisted = |evidence: Option<&crate::pipeline::StageEvidence>| {
+                evidence
+                    .and_then(|evidence| evidence.wide.as_ref())
+                    .map(|wide| {
+                        wide.intrinsic_shortlist
+                            .iter()
+                            .any(|id| acceptable_for(label, id))
+                    })
+            };
+            let original = baseline_evidence.get(key);
+            let varied = varied.and_then(|outcome| outcome.evidence.as_ref());
+            admitted_coverage.record(admitted(original), admitted(varied));
+            intrinsic_shortlist_coverage.record(shortlisted(original), shortlisted(varied));
+        }
+    }
+    let mut baseline_score = score_picks(
+        "original descriptions",
+        "Untouched source descriptions on the declared advisory cohort; failed attempts cost 2.",
+        &base_picks,
+    );
+    let mut overlay_score = score_picks(
+        "description overlay",
+        "Fresh ranking with the digest-bound description edits, same contexts and judgments; failed attempts cost 2.",
+        &overlay_picks,
+    );
+    // Never present a mean for a favorable observed subset as a cohort mean.
+    if baseline_score.not_evaluated_cases > 0 {
+        baseline_score.mean_loss = None;
+    }
+    if overlay_score.not_evaluated_cases > 0 {
+        overlay_score.mean_loss = None;
+    }
+    let complete = !cohort.is_empty() && paired_cases == cohort.len();
+    let mean_loss_delta = complete
+        .then(|| {
+            overlay_score
+                .mean_loss
+                .zip(baseline_score.mean_loss)
+                .map(|(overlay, original)| overlay - original)
+        })
+        .flatten();
+    DescriptionOverlayComparison {
+        schema: "sr.description_overlay_comparison.v1".into(),
+        identity: overlays.identity(),
+        cohort_digest: cohort_hash.finalize().to_hex().to_string(),
+        cohort_cases: cohort.len(),
+        explicit_cases_excluded,
+        paired_cases,
+        unknown_cases: cohort.len().saturating_sub(paired_cases),
+        complete,
+        baseline: baseline_score,
+        overlay: overlay_score,
+        baseline_accounting,
+        overlay_accounting,
+        disclosure,
+        overlay_preflight_refused,
+        admitted_coverage,
+        intrinsic_shortlist_coverage,
+        mean_loss_delta,
+        interpretation: "Evaluation-only descriptive comparison; no source files or production defaults changed. Missing arms remain unknown, observed rates show their exact denominators, and a cohort loss delta requires both arms for every case. Variants are not independent samples. Prespecify edits before untouched-family validation; this report does not establish a promotion gate.".into(),
+    }
 }
 
 /// Recent context against the latest request alone. Only judged advisory
@@ -2514,6 +2870,9 @@ fn harmful_outcome_card(report: &EvaluationBatchReport) -> Option<ExplainedQuant
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VariantKind {
+    /// An explicitly supplied, digest-bound description intervention.
+    /// It has its own paired cohort and never enters the robustness variants.
+    DescriptionOverlay,
     /// Reverse only the skill Choice's wire criteria order.
     OptionOrder,
     /// Bijection of opaque handles, including rerank fit-question keys.
@@ -2553,6 +2912,7 @@ impl VariantKind {
 
     fn name(self) -> &'static str {
         match self {
+            Self::DescriptionOverlay => "description-overlay",
             Self::OptionOrder => "option-order",
             Self::OptionHandleRenaming => "option-handle-renaming",
             Self::DecoyRoster => "decoy-roster",
@@ -2592,7 +2952,8 @@ fn request_variant(case: &LiveEvaluationCase, kind: VariantKind) -> Option<LiveE
     let text = case.context.get("current_request")?.get("text")?.as_str()?;
     let varied = match kind {
         VariantKind::OptionOrder | VariantKind::OptionHandleRenaming => return Some(case.clone()),
-        VariantKind::DecoyRoster
+        VariantKind::DescriptionOverlay
+        | VariantKind::DecoyRoster
         | VariantKind::LookalikeRoster
         | VariantKind::HostileDescriptionRoster => return None,
         VariantKind::EquivalentWhitespace => {

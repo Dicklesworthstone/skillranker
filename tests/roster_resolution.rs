@@ -877,3 +877,154 @@ fn concurrent_shared_byte_ceiling_preserves_sequential_coverage() {
     assert_eq!(roster.skills().len(), 128);
     assert!(roster.is_partial());
 }
+
+#[test]
+fn evaluation_description_view_preserves_physical_identity_and_publication_revalidation() {
+    use skillranker::experiments::{DESCRIPTION_OVERLAY_SCHEMA, DescriptionOverlays};
+    use skillranker::roster::{evidence::snapshot_id, revalidation};
+    let root = tree();
+    let source = "---\nname: alpha\ndescription: Original source description\n---\nBody.\n";
+    let path = write(&root, "alpha.md", source);
+    let (clock, runtime, cx) = invocation();
+    let load = || {
+        ResolvedRoster::resolve(
+            vec![entry(&root, "alpha.md", "alpha", "test", Some(1), ALLOW)],
+            false,
+            &cx,
+            &clock,
+        )
+        .unwrap()
+    };
+    let roster = load();
+    let skill = &roster.skills()[0];
+    let id = skill.bindings()[0].id.clone();
+    let proposed = format!("{} revised tail", "x".repeat(180));
+    let artifact = serde_json::to_vec(&serde_json::json!({
+        "schema": DESCRIPTION_OVERLAY_SCHEMA,
+        "overlays": [{
+            "skill_id": id.as_str(),
+            "expected_content_hash": skill.record().source_content.as_str(),
+            "proposed_description": proposed
+        }]
+    }))
+    .unwrap();
+    let overlays = DescriptionOverlays::parse(&artifact).unwrap();
+    let varied = roster.with_description_overlays(&overlays).unwrap();
+    assert_eq!(
+        roster.skills()[0].record().description_full.as_str(),
+        "Original source description"
+    );
+    assert_eq!(
+        varied.skills()[0].record().description_full.as_str(),
+        proposed
+    );
+    assert_eq!(
+        varied.skills()[0]
+            .record()
+            .description_short
+            .as_str()
+            .chars()
+            .count(),
+        160
+    );
+    assert_eq!(
+        varied.skills()[0].record().body_window,
+        skill.record().body_window
+    );
+    assert_eq!(
+        varied.skills()[0].record().source_content,
+        skill.record().source_content
+    );
+    assert_eq!(snapshot_id(&roster), snapshot_id(&varied));
+    assert_eq!(fs::read(&path).unwrap(), source.as_bytes());
+    assert_eq!(roster.exact_id(&id), varied.exact_id(&id));
+    let dependencies = revalidation::capture(&varied, [&id], &clock).unwrap();
+    assert!(revalidation::revalidate(&dependencies, &roster, &clock).is_ok());
+
+    fs::write(&path, source.replace("Original", "Changed")).unwrap();
+    let changed = load();
+    assert!(changed.with_description_overlays(&overlays).is_err());
+    assert_eq!(
+        revalidation::revalidate(&dependencies, &changed, &clock).unwrap_err(),
+        revalidation::RevalidationError::Changed
+    );
+    assert!(runtime.shutdown());
+}
+
+#[test]
+fn description_overlay_refuses_duplicate_physical_targets_and_manual_only_bindings() {
+    use skillranker::experiments::{DESCRIPTION_OVERLAY_SCHEMA, DescriptionOverlays};
+    let root = tree();
+    write(
+        &root,
+        "alpha.md",
+        "---\nname: alpha\ndescription: Original\n---\nBody",
+    );
+    write(
+        &root,
+        "manual.md",
+        "---\nname: manual\ndescription: Manual\ndisable-model-invocation: true\n---\nBody",
+    );
+    let (clock, runtime, cx) = invocation();
+    let roster = ResolvedRoster::resolve(
+        vec![
+            entry(&root, "alpha.md", "alpha", "test", Some(1), ALLOW),
+            entry(&root, "alpha.md", "alias", "other-source", Some(1), ALLOW),
+            entry(&root, "manual.md", "manual", "test", Some(1), ALLOW),
+        ],
+        false,
+        &cx,
+        &clock,
+    )
+    .unwrap();
+    let aliased = roster
+        .skills()
+        .iter()
+        .find(|skill| skill.bindings().len() == 2)
+        .unwrap();
+    let repeated: Vec<_> = aliased
+        .bindings()
+        .iter()
+        .map(|binding| {
+            serde_json::json!({
+                "skill_id": binding.id.as_str(),
+                "expected_content_hash": aliased.record().source_content.as_str(),
+                "proposed_description": "Repeated physical source edit"
+            })
+        })
+        .collect();
+    let overlays = DescriptionOverlays::parse(
+        &serde_json::to_vec(&serde_json::json!({
+            "schema": DESCRIPTION_OVERLAY_SCHEMA, "overlays": repeated
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(roster.with_description_overlays(&overlays).is_err());
+
+    let manual = roster
+        .skills()
+        .iter()
+        .find(|skill| {
+            skill
+                .bindings()
+                .iter()
+                .any(|binding| binding.invocation.as_str() == "manual")
+        })
+        .unwrap();
+    let overlays = DescriptionOverlays::parse(
+        &serde_json::to_vec(&serde_json::json!({
+            "schema": DESCRIPTION_OVERLAY_SCHEMA,
+            "overlays": [{
+                "skill_id": manual.bindings()[0].id.as_str(),
+                "expected_content_hash": manual.record().source_content.as_str(),
+                "proposed_description": "An edit cannot grant advisory eligibility"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(roster.with_description_overlays(&overlays).is_err());
+    assert_eq!(roster.advisory().count(), 1);
+    assert!(runtime.shutdown());
+}

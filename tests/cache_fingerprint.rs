@@ -250,6 +250,100 @@ fn request_fingerprint_stage_and_field_sensitivity() {
     );
 }
 
+/// An overlay must remain a distinct experiment even when disclosure trimming
+/// removes the edited tail and both arms send exactly the same request bytes.
+#[test]
+fn description_overlay_identity_survives_identical_wire_excerpts_in_both_stages() {
+    use skillranker::experiments::{DESCRIPTION_OVERLAY_SCHEMA, DescriptionOverlays};
+    use skillranker::privacy::redaction::Redactor;
+
+    let key = test_key();
+    let ns = sample_namespace();
+    let candidates = sample_candidates();
+    let prefix = "Review Rust code. ".repeat(10);
+    let first_description = format!("{prefix}Focus on reliable retries.");
+    let second_description = format!("{prefix}Focus on reliable parsing.");
+    let artifact = |description: &str| {
+        serde_json::to_vec(&serde_json::json!({
+            "schema": DESCRIPTION_OVERLAY_SCHEMA,
+            "overlays": [{
+                "skill_id": candidates[0].skill_id.as_str(),
+                "expected_content_hash": candidates[0].content_hash.as_str(),
+                "proposed_description": description,
+            }],
+        }))
+        .unwrap()
+    };
+    let first_bytes = artifact(&first_description);
+    let first = DescriptionOverlays::parse(&first_bytes).unwrap();
+    let repeated = DescriptionOverlays::parse(&first_bytes).unwrap();
+    let second = DescriptionOverlays::parse(&artifact(&second_description)).unwrap();
+    let first_strategy = first.fingerprint_strategy();
+    let repeated_strategy = repeated.fingerprint_strategy();
+    let second_strategy = second.fingerprint_strategy();
+    assert_eq!(first_strategy, repeated_strategy);
+    assert_ne!(first_strategy, second_strategy);
+
+    let redactor = Redactor::default();
+    let wire = |description: &str| {
+        let excerpt = redactor.redact_field_excerpt(description, 160).unwrap();
+        serde_json::to_vec(&serde_json::json!({"description": excerpt.as_str()})).unwrap()
+    };
+    let first_wire = wire(&first_description);
+    let second_wire = wire(&second_description);
+    assert_eq!(
+        first_wire, second_wire,
+        "the differing tail is not disclosed"
+    );
+
+    let fingerprint = |stage, strategy: &str, paired_wide| {
+        compute_request_fingerprint(
+            &key,
+            &ns,
+            &RequestFingerprintInput {
+                stage,
+                canonical_redacted_state: b"{\"request\":\"review this change\"}",
+                candidates: &candidates,
+                questions_digest: *blake3::hash(&first_wire).as_bytes(),
+                endpoint_url: "https://api.typesafe.ai",
+                model: "sys1-preview",
+                prompt_version: "v1.2",
+                adapter_version: "0.8.0",
+                privacy_policy_version: "standard",
+                excerpt_strategy: strategy,
+                paired_wide,
+            },
+        )
+    };
+    let original_wide = fingerprint(RequestStage::Wide, "default", None);
+    let first_wide = fingerprint(RequestStage::Wide, &first_strategy, None);
+    let second_wide = fingerprint(RequestStage::Wide, &second_strategy, None);
+    assert_ne!(original_wide, first_wide);
+    assert_ne!(first_wide, second_wide);
+    assert_eq!(
+        first_wide,
+        fingerprint(RequestStage::Wide, &repeated_strategy, None)
+    );
+
+    // Holding the paired wide key fixed proves rerank includes the overlay
+    // identity itself, in addition to its existing wide-pair binding.
+    let original_rerank = fingerprint(RequestStage::Rerank, "default", Some(&first_wide));
+    let first_rerank = fingerprint(RequestStage::Rerank, &first_strategy, Some(&first_wide));
+    assert_ne!(original_rerank, first_rerank);
+    assert_ne!(
+        first_rerank,
+        fingerprint(RequestStage::Rerank, &second_strategy, Some(&first_wide))
+    );
+    assert_eq!(
+        first_rerank,
+        fingerprint(RequestStage::Rerank, &repeated_strategy, Some(&first_wide))
+    );
+    assert_ne!(
+        first_rerank,
+        fingerprint(RequestStage::Rerank, &second_strategy, Some(&second_wide))
+    );
+}
+
 #[test]
 fn namespace_isolation_across_sessions_and_key_generations() {
     let key = test_key();

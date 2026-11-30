@@ -42,6 +42,7 @@ fn stages(
     quill_ranked: bool,
 ) -> StageEvidence {
     StageEvidence {
+        description_overlay_digest: None,
         admitted: admitted.iter().map(|s| (*s).to_owned()).collect(),
         quill_ranked,
         lexical: None,

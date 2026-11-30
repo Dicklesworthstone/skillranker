@@ -4,6 +4,13 @@
 
 ### Added
 
+- `sr eval --description-overlay FILE` compares source-hash-bound description
+  edits against original descriptions on a fixed independently judged cohort.
+  Both arms receive disclosure previews and fresh, separately fingerprinted
+  requests under the shared budget. Reports retain failed attempts and unknown
+  arms and expose coverage, false suggestions, cost, disclosure, and full-cohort
+  loss differences. Skill files remain immutable; the experiment does not alter
+  normal ranking, hooks, or promotion gates.
 - Schema-2 sequential monitors bind each prospective epoch to its endpoint,
   task-family unit, rubric, baseline, candidate policy, learned-prior evidence,
   model, population, schedule, and adjudication policy. Changes require a fresh

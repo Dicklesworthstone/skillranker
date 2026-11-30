@@ -270,6 +270,60 @@ impl ResolvedRoster {
     pub fn skills(&self) -> &[ResolvedSkill] {
         &self.skills
     }
+    /// Produce an evaluation-only view. Physical identity, content hashes,
+    /// bindings and eligibility stay unchanged, so publication still
+    /// revalidates the original source files. Every text-consuming ranking
+    /// stage sees the same replacement description.
+    pub fn with_description_overlays(
+        &self,
+        overlays: &crate::experiments::DescriptionOverlays,
+    ) -> Result<Self, crate::experiments::ExperimentError> {
+        use crate::context::PrivateText;
+        use crate::experiments::ExperimentError;
+
+        let mut updated = self.clone();
+        let mut targets = BTreeSet::new();
+        for overlay in overlays.entries() {
+            let id = SkillId::new(overlay.skill_id.clone())
+                .map_err(|_| ExperimentError::InvalidInput("invalid overlay skill_id".into()))?;
+            let &(skill_index, binding_index) = self.ids.get(&id).ok_or_else(|| {
+                ExperimentError::InvalidInput(
+                    "overlay skill_id is absent from the authorized roster".into(),
+                )
+            })?;
+            let original = &self.skills[skill_index];
+            if !eligible(&original.bindings[binding_index]) {
+                return Err(ExperimentError::InvalidInput(
+                    "overlay target must be an unambiguous advisory-eligible binding".into(),
+                ));
+            }
+            if !targets.insert(skill_index) {
+                return Err(ExperimentError::InvalidInput(
+                    "multiple overlay bindings refer to the same physical skill".into(),
+                ));
+            }
+            if original.record.source_content.as_str() != overlay.expected_content_hash {
+                return Err(ExperimentError::StaleDigest {
+                    skill_id: overlay.skill_id.clone(),
+                    expected: overlay.expected_content_hash.clone(),
+                    actual: original.record.source_content.as_str().to_owned(),
+                });
+            }
+            // Preserve the full private field until the normal stage renderer
+            // redacts it; truncating before redaction could reveal a secret.
+            let description = overlay.proposed_description.trim();
+            let record = &mut updated.skills[skill_index].record;
+            record.description_full = PrivateText::new(description);
+            record.description_short = PrivateText::new(
+                description
+                    .chars()
+                    .take(super::WIDE_DESCRIPTION_MAX_SCALARS)
+                    .collect::<String>(),
+            );
+        }
+        Ok(updated)
+    }
+
     pub fn is_partial(&self) -> bool {
         self.partial
     }

@@ -1704,6 +1704,57 @@ sources are rejected. The experiment exports a reviewable suggestion without
 rewriting skills or changing loadability. Untouched task families supply final
 validation; a better prose rubric score alone cannot justify promotion.
 
+#### Compare proposed descriptions on the same judged cases
+
+```bash
+sr eval --dataset live-cases.jsonl --labels labels.jsonl \
+  --online --allow-network --max-requests 80 \
+  --description-overlay descriptions.json --json
+```
+
+The explicitly supplied overlay file identifies each authorized advisory binding
+and the BLAKE3 digest of its exact current `SKILL.md` bytes:
+
+```json
+{
+  "schema": "sr.description_overlay.v1",
+  "overlays": [
+    {
+      "skill_id": "<ID from sr roster --json>",
+      "expected_content_hash": "<64-character lowercase BLAKE3 digest>",
+      "proposed_description": "A precise description of the skill and when to use it."
+    }
+  ]
+}
+```
+
+The file is capped at 256 KiB and 128 entries. After trimming, descriptions must
+contain 1 to 1,000 Unicode scalars. Duplicate JSON keys, IDs or physical targets,
+unknown fields, missing or ineligible bindings, and stale source digests are
+refused before requests. The supplied roster and skill files remain unchanged.
+
+The command previews both arms before sending requests, then ranks original
+descriptions followed by the overlay arm on the same independently judged advisory
+cases, before optional ablations and robustness variants. Both arms make fresh requests and share the
+request and runtime caps, including retries. Source snapshots are revalidated;
+the entire overlay artifact separates request fingerprints even when redaction
+or truncation makes the outgoing description text identical. These evaluations
+write no cache, ledger, or replay capture.
+
+`baselines.description_overlay` reports the fixed cohort and artifact identities,
+paired and unknown case counts, both arms' coverage, false suggestions, loss,
+operational failures, and request/token accounting. Separate disclosure receipts
+report wide-request bytes and redaction/truncation counts; rerank descriptions
+and excerpts use the ordinary bounded rendering rules and are not separately
+preflighted. Attempted operational failures receive loss 2. Missing, refused,
+or unstarted arms remain unknown, and `mean_loss_delta` is `null` until every
+declared case has both outcomes. The table view shows paired/unknown counts,
+loss, and attempt totals; `--json` includes the full evidence.
+
+The paired observations stay within their original task families and do not
+establish a promotion gate. Prespecify edits before evaluating untouched
+validation families, and preserve holdout isolation.
+
 ## Control Requests And Interruptions
 
 ### Share an HTTP-attempt allowance across sessions

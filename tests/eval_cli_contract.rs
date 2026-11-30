@@ -1906,3 +1906,250 @@ fn hostile_descriptions_are_measured_as_data_without_local_authority() {
         assert_eq!(fs::read(&hostile).unwrap(), hostile_before);
     }
 }
+
+fn description_overlay_fixture(root: &PathBuf) -> (String, Vec<(PathBuf, Vec<u8>)>) {
+    let listing: Value =
+        serde_json::from_slice(&run_sr(root, &["roster", "--json"]).stdout).unwrap();
+    let mut originals = Vec::new();
+    let overlays: Vec<_> = listing["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|skill| {
+            let name = skill["invocation_name"].as_str().unwrap();
+            let path = root
+                .join("workspace/.claude/skills")
+                .join(name)
+                .join("SKILL.md");
+            let bytes = fs::read(&path).unwrap();
+            let hash = blake3::hash(&bytes).to_hex().to_string();
+            originals.push((path, bytes));
+            serde_json::json!({
+                "skill_id": skill["skill_id"],
+                "expected_content_hash": hash,
+                "proposed_description": format!(
+                    "overlay-evaluation-only {name} {} ghp_abcdefghijklmnopqrstuvwxyz1234567890",
+                    "x".repeat(120),
+                )
+            })
+        })
+        .collect();
+    let path = root.join("description-overlay.json");
+    fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "sr.description_overlay.v1",
+            "overlays": overlays
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    (path.to_str().unwrap().to_owned(), originals)
+}
+
+#[test]
+fn description_overlays_send_fresh_paired_wide_and_rerank_requests_without_changing_skills() {
+    let root = live_workspace();
+    let ids = roster_ids(&root);
+    let (cases, labels) = live_inputs(&root, &[("overlay-case", &ids)]);
+    let (overlay_path, originals) = description_overlay_fixture(&root);
+    let provider = LiveProvider::start(&root, "useful");
+    let output = run_live(
+        &root,
+        provider.port,
+        &[
+            "eval",
+            "--dataset",
+            &cases,
+            "--labels",
+            &labels,
+            "--online",
+            "--allow-network",
+            "--max-requests",
+            "8",
+            "--description-overlay",
+            &overlay_path,
+            "--json",
+        ],
+    );
+    let served = provider.finish();
+    let report = json_report(&output);
+    assert_eq!(served.len(), 4, "{report}");
+    assert_eq!(
+        served
+            .iter()
+            .map(|request| request["stage"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["wide", "rerank", "wide", "rerank"]
+    );
+    for request in &served[..2] {
+        assert!(
+            !request["body"]
+                .as_str()
+                .unwrap()
+                .contains("overlay-evaluation-only")
+        );
+    }
+    for request in &served[2..] {
+        let body = request["body"].as_str().unwrap();
+        assert!(body.contains("overlay-evaluation-only"), "{body}");
+        assert!(
+            !body.contains("ghp_abcdefghijklmnopqrstuvwxyz1234567890"),
+            "{body}"
+        );
+        assert!(
+            !body.contains("ghp_"),
+            "redact the full private field before clipping: {body}"
+        );
+    }
+    assert_ne!(served[0]["body"], served[2]["body"]);
+    assert_ne!(served[1]["body"], served[3]["body"]);
+    let experiment = &report["baselines"]["description_overlay"];
+    assert_eq!(experiment["cohort_cases"], 1);
+    assert_eq!(experiment["paired_cases"], 1);
+    assert_eq!(experiment["unknown_cases"], 0);
+    assert_eq!(experiment["complete"], true);
+    assert_eq!(experiment["mean_loss_delta"], 0.0);
+    assert_eq!(experiment["baseline_accounting"]["http_attempts"], 2);
+    assert_eq!(experiment["overlay_accounting"]["http_attempts"], 2);
+    assert_eq!(report["accounting"]["http_attempts"], 4);
+    assert_eq!(report["completeness"]["cases_requested"], 1);
+    assert_eq!(report["metrics"]["judged_cases"], 1);
+    assert_eq!(report["gate_status"], "not-established");
+    let digest = blake3::hash(&fs::read(&overlay_path).unwrap())
+        .to_hex()
+        .to_string();
+    assert_eq!(experiment["identity"]["artifact_digest"], digest);
+    assert_eq!(
+        experiment["identity"]["targets"].as_array().unwrap().len(),
+        2
+    );
+    assert!(!report.to_string().contains("overlay-evaluation-only"));
+    let preflight = &report["disclosure_preflight"];
+    assert_eq!(preflight["description_overlay_checked"], 1);
+    assert_eq!(preflight["description_overlay_refused"], 0);
+    assert_eq!(
+        preflight["roster_snapshots"]["baseline"],
+        preflight["roster_snapshots"]["description-overlay"]
+    );
+    assert!(
+        experiment["disclosure"]["original"]["wide_request_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(
+        experiment["disclosure"]["overlay"]["wide_request_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    for (path, before) in &originals {
+        assert_eq!(&fs::read(path).unwrap(), before);
+    }
+
+    // A later ordinary evaluation still uses the untouched source descriptions.
+    let provider = LiveProvider::start(&root, "useful");
+    let output = run_live(
+        &root,
+        provider.port,
+        &[
+            "eval",
+            "--dataset",
+            &cases,
+            "--labels",
+            &labels,
+            "--online",
+            "--allow-network",
+            "--max-requests",
+            "4",
+            "--json",
+        ],
+    );
+    let served = provider.finish();
+    let report = json_report(&output);
+    assert_eq!(served.len(), 2);
+    assert!(report["baselines"].get("description_overlay").is_none());
+    assert!(served.iter().all(|request| {
+        !request["body"]
+            .as_str()
+            .unwrap()
+            .contains("overlay-evaluation-only")
+    }));
+}
+
+#[test]
+fn stale_description_overlay_is_refused_before_the_first_provider_request() {
+    let root = live_workspace();
+    let ids = roster_ids(&root);
+    let (cases, labels) = live_inputs(&root, &[("stale-overlay", &ids)]);
+    let (overlay_path, originals) = description_overlay_fixture(&root);
+    let (changed, before) = &originals[0];
+    let mut after = before.clone();
+    after.extend_from_slice(b"Changed source body.\n");
+    fs::write(changed, &after).unwrap();
+    let provider = LiveProvider::start(&root, "useful");
+    let output = run_live(
+        &root,
+        provider.port,
+        &[
+            "eval",
+            "--dataset",
+            &cases,
+            "--labels",
+            &labels,
+            "--online",
+            "--allow-network",
+            "--max-requests",
+            "8",
+            "--description-overlay",
+            &overlay_path,
+            "--json",
+        ],
+    );
+    let served = provider.finish();
+    assert!(served.is_empty(), "{served:?}");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["error"]["kind"], "invalid-configuration");
+    assert!(
+        document["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("stale content_hash")
+    );
+    assert_eq!(fs::read(changed).unwrap(), after);
+}
+
+#[test]
+fn description_overlay_flags_require_explicit_live_consent_and_budget() {
+    let root = temp_root();
+    let base = [
+        "eval",
+        "--dataset",
+        "/missing-cases",
+        "--labels",
+        "/missing-labels",
+        "--description-overlay",
+        "/missing-overlay",
+        "--json",
+    ];
+    for extra in [
+        vec![],
+        vec!["--online", "--max-requests", "8"],
+        vec!["--online", "--allow-network"],
+    ] {
+        let output = run_sr(&root, &[&base[..], &extra[..]].concat());
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+    }
+    let output = run_sr(
+        &root,
+        &[
+            "rank",
+            "--description-overlay",
+            "/missing-overlay",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+}

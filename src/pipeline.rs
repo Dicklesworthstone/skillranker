@@ -213,6 +213,7 @@ struct CaseCapture {
 /// evaluated stages and incurred usage are never dropped.
 #[derive(Default)]
 struct Progress {
+    description_overlays: Option<crate::experiments::DescriptionOverlays>,
     wire_variant: crate::jev::codec::WireVariant,
     admitted: Option<Admitted>,
     evaluated: Evaluated,
@@ -446,12 +447,14 @@ pub(crate) async fn execute_pipeline_with_recording(
 pub struct EvaluationInput {
     bytes: Vec<u8>,
     wire_variant: crate::jev::codec::WireVariant,
+    description_overlays: Option<crate::experiments::DescriptionOverlays>,
 }
 impl From<Vec<u8>> for EvaluationInput {
     fn from(bytes: Vec<u8>) -> Self {
         Self {
             bytes,
             wire_variant: crate::jev::codec::WireVariant::Canonical,
+            description_overlays: None,
         }
     }
 }
@@ -463,7 +466,18 @@ impl EvaluationInput {
         Self {
             bytes,
             wire_variant,
+            description_overlays: None,
         }
+    }
+
+    /// An explicit evaluation-only override, never read from a transcript or
+    /// ordinary ranking configuration. Source files remain immutable.
+    pub fn with_description_overlays(
+        mut self,
+        overlays: crate::experiments::DescriptionOverlays,
+    ) -> Self {
+        self.description_overlays = Some(overlays);
+        self
     }
 }
 
@@ -543,6 +557,10 @@ async fn lexical_baseline(
 /// baseline comparisons, which reuse these answers and make no extra request.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StageEvidence {
+    /// Identifies an evaluation-only description intervention. Missing means
+    /// the unmodified source descriptions were used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description_overlay_digest: Option<String>,
     /// Advisory candidates admitted to the wide stage, in admission order.
     pub admitted: Vec<String>,
     /// Whether Quill ranked the admitted set (roster overflow) rather than
@@ -650,14 +668,39 @@ async fn execute_pipeline_supplied(
     }
     let save_case = args.save_case.clone();
     let effects = args.gate.receipt();
-    let (supplied_context, wire_variant) = supplied_context
-        .map_or((None, crate::jev::codec::WireVariant::Canonical), |input| {
-            (Some(input.bytes), input.wire_variant)
-        });
+    let (supplied_context, wire_variant, description_overlays) = supplied_context.map_or(
+        (None, crate::jev::codec::WireVariant::Canonical, None),
+        |input| {
+            (
+                Some(input.bytes),
+                input.wire_variant,
+                input.description_overlays,
+            )
+        },
+    );
+    if description_overlays.is_some()
+        && (evidence.is_none()
+            || args.source_options.claude_hook
+            || args.save_case.is_some()
+            || (!preview
+                && (!args.gate.policy().flags().no_cache || !args.gate.policy().flags().no_ledger)))
+    {
+        return Err(failure(
+            ErrorKind::InvalidUsage,
+            "Description overlays require isolated evaluation with no cache, ledger, hook, or capture",
+        ));
+    }
+    let overlay_digest = description_overlays
+        .as_ref()
+        .map(|overlays| overlays.digest().to_owned());
     let mut progress = Progress {
         supplied_context,
         wire_variant,
-        stage_evidence: evidence.is_some().then(StageEvidence::default),
+        description_overlays,
+        stage_evidence: evidence.is_some().then(|| StageEvidence {
+            description_overlay_digest: overlay_digest,
+            ..StageEvidence::default()
+        }),
         expected_wide_digest,
         ..Progress::default()
     };
@@ -1824,6 +1867,21 @@ async fn rank_once(
         ));
     }
 
+    // Replace only private description metadata after checking the physical
+    // source snapshot. Source hashes and bindings are deliberately unchanged:
+    // final publication still revalidates the actual immutable skill files.
+    let roster = match progress.description_overlays.as_ref() {
+        Some(overlays) => roster
+            .with_description_overlays(overlays)
+            .map_err(|error| {
+                if let Some(evidence) = progress.stage_evidence.as_mut() {
+                    evidence.preview_refused = true;
+                }
+                failure(error.kind(), error.to_string())
+            })?,
+        None => roster,
+    };
+
     let (warnings, warnings_omitted) =
         roster_warnings(&roster, progress.evaluated.source_warning.as_ref());
     progress.admitted = Some(Admitted {
@@ -2917,6 +2975,12 @@ async fn rank_once(
     };
     let canonical_state = rendered_context.to_json_bytes().unwrap_or_default();
     let active_model = effective.model().as_str();
+    // Even an edit hidden by the stage's disclosure cap gets a separate
+    // fingerprint; no original-description response can represent this arm.
+    let excerpt_strategy = progress.description_overlays.as_ref().map_or_else(
+        || "default".to_owned(),
+        crate::experiments::DescriptionOverlays::fingerprint_strategy,
+    );
     let fingerprint = |stage: RequestStage,
                        candidates: &[CandidateDigest],
                        request: &[u8],
@@ -2936,7 +3000,7 @@ async fn rank_once(
                 prompt_version: version,
                 adapter_version: "v1",
                 privacy_policy_version: "v1",
-                excerpt_strategy: "default",
+                excerpt_strategy: &excerpt_strategy,
                 paired_wide,
             },
         )
