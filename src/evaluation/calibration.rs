@@ -8,7 +8,7 @@ use super::{
 };
 use crate::learning::{
     CALIBRATION_INPUT_SCHEMA_VERSION, CURRENT_PRIOR_POLICY_VERSION, CalibrationArtifact,
-    CalibrationSplit, ManagedRankingPolicy, PriorJudgmentRecord, PriorTrainingCaseBinding,
+    CalibrationSplit, ManagedRankingPolicy, PriorJudgmentRecord, PriorSnapshot, PriorTrainingCaseBinding,
     validate_calibration_artifact,
 };
 use crate::limits::{EVALUATION_CASE_RECORDS, EVALUATION_DATASET_BYTES, EVALUATION_DATASET_DEPTH};
@@ -219,6 +219,7 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
     let mut extracted = BTreeMap::new();
     let mut recorded_events = BTreeSet::new();
     let mut baseline_policy = None;
+    let mut baseline_prior_snapshot = None;
     let mut total = 0;
     let mut line = String::new();
     while read_record(&mut replays, &mut line, &mut total, clock)? != 0 {
@@ -262,9 +263,25 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
             .validate()
             .map_err(|_| invalid("invalid captured calibration baseline"))?;
         if policy.w_prior > 0.0 {
-            return Err(invalid(
-                "recorded replay deltas cannot reconstruct a baseline prior snapshot; supply a schema-3 calibration artifact with the frozen baseline policy and complete prior snapshot",
-            ));
+            let raw = replay.frozen_inputs.as_ref()
+                .and_then(|frozen| frozen.prior_snapshot.as_ref())
+                .ok_or_else(|| invalid(
+                    "recorded replay deltas cannot reconstruct a baseline prior snapshot; capture new cases with the active learned priors or supply a schema-3 calibration artifact with the complete frozen baseline",
+                ))?;
+            // Replay validation has already checked the version, timestamp,
+            // and every scored delta. Compare semantic identities, independent
+            // of cell order or a supported content-hash prefix spelling.
+            let captured = PriorSnapshot::from_serialized(raw.clone())
+                .map_err(|_| invalid("invalid frozen baseline prior snapshot"))?
+                .to_serialized();
+            if baseline_prior_snapshot.as_ref()
+                .is_some_and(|baseline| baseline != &captured)
+            {
+                return Err(invalid(
+                    "calibration replay evidence mixes different frozen baseline prior snapshots",
+                ));
+            }
+            baseline_prior_snapshot = Some(captured);
         }
         if baseline_policy
             .as_ref()
@@ -296,7 +313,7 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
         schema_version: CALIBRATION_INPUT_SCHEMA_VERSION,
         policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
         baseline_policy,
-        baseline_prior_snapshot: None,
+        baseline_prior_snapshot,
         min_split_cases: 3,
         unfinished_cases: 0,
         training_judgments: Vec::new(),

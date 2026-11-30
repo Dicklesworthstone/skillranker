@@ -5,6 +5,7 @@ use crate::jev::{
     codec::{Answer, Question, Request, RequestFormat, Response},
     rerank, wide,
 };
+use crate::learning::{CURRENT_PRIOR_POLICY_VERSION, PriorSnapshot, SerializedPriorSnapshot};
 use crate::privacy::redaction::Redactor;
 use crate::roster::resolution::OptionMap;
 use serde::{Deserialize, Serialize};
@@ -191,6 +192,11 @@ pub struct FrozenReplayInputs {
     pub roster_complete: bool,
     pub visible_roster: Vec<FrozenMember>,
     pub numeric_inputs: Vec<FrozenScoreInput>,
+    /// Complete aggregate evidence used by the captured learned policy. This
+    /// is local opt-in export data, never part of the provider request. Legacy
+    /// captures omit it and remain replayable from their frozen numeric inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_snapshot: Option<SerializedPriorSnapshot>,
     pub stages: Vec<FrozenStage>,
     pub artifact_digest: String,
 }
@@ -207,6 +213,7 @@ impl FrozenReplayInputs {
             roster_complete: false,
             visible_roster: Vec::new(),
             numeric_inputs: Vec::new(),
+            prior_snapshot: None,
             stages: Vec::new(),
             artifact_digest: String::new(),
         }
@@ -270,6 +277,8 @@ impl FrozenReplayInputs {
         {
             return Err(invalid("frozen collection exceeds its bound"));
         }
+        // Bound the added evidence before cloning or digesting the entire case.
+        let prior_snapshot = self.checked_prior_snapshot(case)?;
         let mut unsealed = self.clone();
         unsealed.artifact_digest.clear();
         if self.artifact_digest != artifact_digest(case, &unsealed)? {
@@ -316,6 +325,7 @@ impl FrozenReplayInputs {
             }
         }
         let mut numeric = BTreeSet::new();
+        let validate_prior_values = prior_snapshot.is_some() && self.computation_compatible();
         for input in &self.numeric_inputs {
             if !members.contains(input.skill_id.as_str())
                 || !numeric.insert(input.skill_id.as_str())
@@ -323,6 +333,22 @@ impl FrozenReplayInputs {
                 || !(0.0..=1.0).contains(&input.phase_match)
             {
                 return Err(invalid("invalid frozen numeric input"));
+            }
+            // The captured aggregate must reproduce the number actually used
+            // for this revision, including a zero for an unseen revision.
+            // Foreign computation profiles remain readable, but cannot supply
+            // calibration evidence or an exact replay claim.
+            if validate_prior_values
+                && let Some(priors) = &prior_snapshot
+            {
+                let member = self.visible_roster.iter()
+                    .find(|member| member.skill_id == input.skill_id)
+                    .ok_or_else(|| invalid("prior input lacks frozen membership"))?;
+                if input.prior_delta != crate::learning::current_prior_delta(
+                    priors, &input.skill_id, &member.content_hash,
+                ) {
+                    return Err(invalid("frozen prior delta differs from its captured snapshot"));
+                }
             }
         }
         if !self.stages.is_empty()
@@ -373,6 +399,57 @@ impl FrozenReplayInputs {
             return Err(invalid("rerank lacks received wide response"));
         }
         Ok(())
+    }
+}
+
+impl FrozenReplayInputs {
+    fn checked_prior_snapshot(&self, case: &ReplayCase) -> Result<Option<PriorSnapshot>, ReplayError> {
+        let Some(raw) = &self.prior_snapshot else {
+            return Ok(None);
+        };
+        if case.local_evidence.scoring_profile.w_prior == 0.0 {
+            return Err(invalid("unused prior evidence must not be captured"));
+        }
+        if raw.pooled.len() > 10_000 || raw.by_phase.len() > 10_000 {
+            return Err(invalid("captured prior collection exceeds its bound"));
+        }
+        // Use the same byte cap as an active on-disk snapshot. A counted writer
+        // stops before allocating an unbounded serialized copy.
+        let mut encoded = super::CaseWriter::new(crate::limits::CONFIG_FILE_BYTES.max());
+        serde_json::to_writer(&mut encoded, raw)
+            .map_err(|_| invalid("captured prior snapshot exceeds its byte bound"))?;
+        let encoded = std::str::from_utf8(&encoded.bytes)
+            .map_err(|_| invalid("invalid captured prior encoding"))?;
+        if Redactor::default()
+            .redact_field(encoded)
+            .map_err(|_| invalid("captured prior evidence exceeds redaction bounds"))?
+            .redaction_count() > 0
+        {
+            return Err(invalid("captured prior evidence contains sensitive values"));
+        }
+        let bounded = |value: &str| {
+            !value.trim().is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+        };
+        for cell in &raw.pooled {
+            valid_skill(&cell.skill_id)?;
+            if !bounded(&cell.content_hash) || cell.policy_version != CURRENT_PRIOR_POLICY_VERSION {
+                return Err(invalid("captured prior identity or policy is incompatible"));
+            }
+        }
+        for cell in &raw.by_phase {
+            valid_skill(&cell.skill_id)?;
+            if !bounded(&cell.content_hash) || !bounded(&cell.phase)
+                || cell.policy_version != CURRENT_PRIOR_POLICY_VERSION
+            {
+                return Err(invalid("captured prior identity or policy is incompatible"));
+            }
+        }
+        let snapshot = PriorSnapshot::from_serialized(raw.clone())
+            .map_err(|_| invalid("invalid captured prior snapshot"))?;
+        if snapshot.as_of_unix_ms() >= case.local_evidence.as_of_unix_ms {
+            return Err(invalid("captured priors must predate the ranking observation"));
+        }
+        Ok(Some(snapshot))
     }
 }
 

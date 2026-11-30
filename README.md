@@ -1267,10 +1267,18 @@ cases in each. Missing, duplicate, foreign, synthetic, or incompatible replay
 evidence is refused.
 
 The exported calibration artifact uses schema 3 and freezes the scalar baseline
-policy recorded by every replay. Replays with different baseline settings cannot
-be combined into one calibration. A learned baseline additionally needs its
-complete frozen prior snapshot; replay score deltas alone cannot recover that
-evidence. In that case, supply a schema-3 calibration artifact with
+policy recorded by every replay. When ranking uses active learned priors, new
+`--save-case` captures also freeze the complete aggregate snapshot used before
+inference, including cells outside the current candidate set. Calibration export
+carries that snapshot into `baseline_prior_snapshot`; every case must share the
+same canonical baseline policy and prior evidence. The aggregate is local opt-in
+replay data and is not sent to the model.
+
+Captured priors must predate the ranking observation, use the current prior
+policy, and reproduce each captured candidate revision's score delta. Oversized,
+sensitive, inconsistent, or mixed evidence is refused. Older delta-only captures
+remain replayable but cannot reconstruct a learned calibration baseline. For
+those cases, capture a new cohort or supply a schema-3 artifact with the complete
 `baseline_policy` and `baseline_prior_snapshot` explicitly.
 
 Export preserves every candidate offered to the detailed rerank, including its

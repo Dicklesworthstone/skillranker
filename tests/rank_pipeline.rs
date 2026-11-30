@@ -1641,3 +1641,165 @@ fn successful_rankings_report_missing_ledger_without_initializing_it() {
         assert_eq!(warnings[0]["count"], 1);
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn saved_learned_case_keeps_the_priors_used_before_inference() {
+    use skillranker::learning::{
+        CURRENT_PRIOR_POLICY_VERSION, PooledPriorCell, PriorSnapshot, SerializedPriorSnapshot,
+        current_prior_delta, load_active_prior_snapshot, save_active_prior_snapshot,
+    };
+    use skillranker::replay::ReplayCase;
+    use skillranker::roster::Visibility;
+    use skillranker::roster::discovery::claude_code_plan;
+    use skillranker::roster::resolution::resolve_claude_plan;
+    use std::collections::BTreeMap;
+
+    fn response(req: &Request) -> Result<Response, TransportError> {
+        let wide = req.questions().contains_key("which");
+        let choice_key = if wide { "which" } else { "rerank" };
+        let skillranker::jev::codec::Question::Choice { criteria, .. } =
+            &req.questions()[choice_key]
+        else {
+            panic!("expected ranking choice");
+        };
+        let skill = criteria.keys().find(|id| id.as_str() != "__none__").unwrap();
+        let mut probabilities = serde_json::Map::new();
+        probabilities.insert(skill.clone(), json!(0.9));
+        probabilities.insert("__none__".into(), json!(0.1));
+        let mut answers = serde_json::Map::new();
+        answers.insert(choice_key.into(), json!({
+            "type": "choice", "choice": skill, "probabilities": probabilities, "confidence": 0.9
+        }));
+        if wide {
+            for (key, value) in [
+                ("gate::specialized_method", 0.9),
+                ("gate::material_help", 0.9),
+                ("gate::context_suffices", 0.1),
+            ] {
+                answers.insert(key.into(), json!({"type": "noul", "noul": value}));
+            }
+            let phase: BTreeMap<_, _> = [
+                "planning", "implementing", "debugging", "testing",
+                "reviewing", "releasing", "conversing", "other",
+            ].into_iter().map(|name| (name, if name == "implementing" { 1.0 } else { 0.0 }))
+                .collect();
+            answers.insert("phase".into(), json!({
+                "type": "choice", "choice": "implementing",
+                "probabilities": phase, "confidence": 0.9
+            }));
+        } else {
+            answers.insert(format!("fits::{skill}"), json!({"type": "noul", "noul": 0.9}));
+        }
+        req.decode_response(&serde_json::to_vec(&json!({
+            "model": "jev-test", "answers": answers,
+            "usage": {"input_tokens": 100, "output_tokens": 20}
+        })).unwrap()).map_err(wrap_codec_err)
+    }
+
+    let (_root, workspace) = create_test_env();
+    create_skill(&workspace.join(".claude/skills"), "skill_a", "Refactor pipelines", "A method.");
+    let context = create_context_file(&workspace, "Help me refactor the pipeline");
+    fs::create_dir_all(workspace.join(".sr")).unwrap();
+    fs::write(workspace.join(".sr/config.toml"), "[ranking]\nw_prior = 0.5\n").unwrap();
+    let clock = test_clock();
+    let invocation = ProcessInvocation::from_clock(clock).unwrap();
+    let cx = invocation.request_cx().unwrap();
+    let plan = claude_code_plan(&workspace, None, Visibility::Unverified).unwrap();
+    let roster = resolve_claude_plan(&plan, &BTreeMap::new(), &cx, &clock).unwrap();
+    let skill = &roster.skills()[0];
+    let snapshot = PriorSnapshot::from_serialized(SerializedPriorSnapshot {
+        schema_version: 1,
+        as_of_unix_ms: 1,
+        pooled: vec![
+            PooledPriorCell {
+                skill_id: skill.binding.id.as_str().into(),
+                content_hash: skill.record.source_content.as_str().into(),
+                policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
+                useful: 80,
+                judged: 100,
+            },
+            PooledPriorCell {
+                skill_id: "outside_private_aggregate".into(),
+                content_hash: format!("{:064x}", 1),
+                policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
+                useful: 1,
+                judged: 8,
+            },
+        ],
+        by_phase: Vec::new(),
+    }).unwrap();
+    let expected_delta = current_prior_delta(
+        &snapshot, skill.binding.id.as_str(), skill.record.source_content.as_str(),
+    );
+    assert!(expected_delta > 0.0);
+    let ledger = support::private_store_dir("learned-capture-ledger");
+    save_active_prior_snapshot(&ledger, &snapshot).unwrap();
+    let mut updated = snapshot.to_serialized();
+    updated.as_of_unix_ms = 2;
+    for cell in &mut updated.pooled {
+        cell.useful = 0;
+    }
+    let updated = PriorSnapshot::from_serialized(updated).unwrap();
+    let replacement = updated.clone();
+    let mutable_ledger = ledger.clone();
+    let transport = DynamicMockTransport::new(vec![
+        Box::new(move |request| {
+            save_active_prior_snapshot(&mutable_ledger, &replacement).unwrap();
+            response(request)
+        }),
+        Box::new(response),
+    ]);
+    let mut sources = ConfigSources::default();
+    sources.environment.push(("TYPESAFE_API_KEY".into(), "test-api-key-xyz".into()));
+    let destination = support::private_store_dir("learned-capture-export").join("case.json");
+    let gate = EffectGate::new(EffectFlags {
+        allow_network: true,
+        no_cache: true,
+        save_case: true,
+        ..EffectFlags::default()
+    }, Scope::Rank).unwrap();
+    let args = RankArgs {
+        workspace,
+        user_config_root: None,
+        home: None,
+        cache_dir: Some(support::private_store_dir("learned-capture-cache")),
+        ledger_dir: Some(ledger.clone()),
+        sources,
+        gate,
+        source_options: SourceOptions {
+            context: Some(LocalPath::new(context)),
+            ..Default::default()
+        },
+        require_skills: Vec::new(),
+        shortlist_ids: Vec::new(),
+        roster_file: None,
+        explain: false,
+        why_not: None,
+        cursor: None,
+        output_json: true,
+        output_table: false,
+        dry_run: false,
+        save_case: Some(destination.clone()),
+    };
+    let doc = invocation.runtime().block_on(async {
+        execute_pipeline(&invocation, &cx, args, Some(&transport)).await
+    }).unwrap();
+    assert_eq!(doc.as_value()["decision"], "ranked");
+    let captured = ReplayCase::from_json_bytes(&fs::read(destination).unwrap()).unwrap();
+    let frozen = captured.frozen_inputs.as_ref().unwrap();
+    assert_eq!(captured.local_evidence.scoring_profile.w_prior, 0.5);
+    assert_eq!(frozen.prior_snapshot, Some(snapshot.to_serialized()));
+    assert_eq!(frozen.numeric_inputs[0].prior_delta, expected_delta);
+    assert_eq!(
+        load_active_prior_snapshot(&ledger).unwrap().unwrap().to_serialized(),
+        updated.to_serialized()
+    );
+    let requests = transport.recorded_requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        let encoded = String::from_utf8(request.to_json().unwrap()).unwrap();
+        assert!(!encoded.contains("prior_snapshot"));
+        assert!(!encoded.contains("outside_private_aggregate"));
+    }
+}

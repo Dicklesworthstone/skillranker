@@ -4,6 +4,12 @@
 
 ### Added
 
+- Opt-in replay capture freezes the complete learned-prior aggregate used by a
+  ranking before inference. Calibration export now carries this evidence into
+  schema-3 baselines, validates each scored revision and delta, and rejects mixed
+  snapshots without reconstructing priors from rounded scores or the mutable
+  active store. Legacy captures remain replayable. Prior evidence stays local
+  and is excluded from provider requests.
 - Calibration input schema 3 freezes the active baseline policy and, when used,
   its complete learned-prior snapshot. Successive promotions compare against
   that baseline, keep new training evidence separate, and can retain baseline

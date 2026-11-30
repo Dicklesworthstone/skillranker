@@ -2872,6 +2872,9 @@ async fn rank_once(
         frozen.roster_complete = !roster.is_partial();
         frozen.visible_roster = frozen_members(&roster, &admitted);
         frozen.numeric_inputs = numeric_inputs.values().cloned().collect();
+        frozen.prior_snapshot = active_priors
+            .as_ref()
+            .map(crate::learning::PriorSnapshot::to_serialized);
         capture.frozen_inputs = Some(frozen);
         capture.manifest = Some(ReplayManifest {
             evidence_origin: "recorded".to_string(),
