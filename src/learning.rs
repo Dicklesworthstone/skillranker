@@ -29,7 +29,7 @@ fn strict_json(text: &str) -> Result<Value, LearningError> {
 }
 
 pub const CALIBRATION_SCHEMA: &str = "sr.calibration.v1";
-pub const CALIBRATION_INPUT_SCHEMA_VERSION: u32 = 2;
+pub const CALIBRATION_INPUT_SCHEMA_VERSION: u32 = 3;
 pub const MONITOR_SCHEMA: &str = "sr.monitor.v1";
 pub const BOUND_MONITOR_SCHEMA: &str = "sr.monitor.v2";
 pub const MONITOR_BATCH_SCHEMA_VERSION: u32 = 2;
@@ -667,6 +667,14 @@ pub struct PriorTrainingCaseBinding {
 pub struct CalibrationArtifact {
     pub schema_version: u32,
     pub policy_version: String,
+    /// Schema v3 freezes the policy being replaced instead of implicitly
+    /// comparing every subsequent calibration with the original defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_policy: Option<ManagedRankingPolicy>,
+    /// The baseline's already-fitted evidence is independent of the new
+    /// training judgments used to evaluate candidate policies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_prior_snapshot: Option<SerializedPriorSnapshot>,
     #[serde(default = "default_min_split_cases")]
     pub min_split_cases: usize,
     #[serde(default)]
@@ -729,6 +737,8 @@ pub struct CalibrationReport {
     #[serde(default)]
     pub prior_training_evidence: PriorTrainingEvidence,
     pub baseline_policy: ManagedRankingPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_prior_snapshot: Option<SerializedPriorSnapshot>,
     pub selected_policy: ManagedRankingPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_prior_digest: Option<String>,
@@ -1157,9 +1167,11 @@ pub fn validate_calibration_artifact(artifact: &CalibrationArtifact) -> Result<(
 struct ValidatedCalibration<'a> {
     validation_cases: Vec<&'a CalibrationCaseInput>,
     holdout_cases: Vec<&'a CalibrationCaseInput>,
+    baseline: ManagedRankingPolicy,
+    baseline_priors: PriorSnapshot,
     priors: PriorSnapshot,
     prior_training_evidence: PriorTrainingEvidence,
-    can_fit_priors: bool,
+    can_use_candidate_priors: bool,
 }
 
 fn validate_calibration_inputs(
@@ -1167,7 +1179,7 @@ fn validate_calibration_inputs(
 ) -> Result<ValidatedCalibration<'_>, LearningError> {
     if !matches!(
         artifact.schema_version,
-        1 | CALIBRATION_INPUT_SCHEMA_VERSION
+        1 | 2 | CALIBRATION_INPUT_SCHEMA_VERSION
     ) {
         return Err(LearningError::MalformedInput(format!(
             "unsupported calibration schema_version {}",
@@ -1197,7 +1209,26 @@ fn validate_calibration_inputs(
                 .into(),
         ));
     }
-    let baseline = ManagedRankingPolicy::BASELINE;
+    let baseline = if artifact.schema_version == CALIBRATION_INPUT_SCHEMA_VERSION {
+        artifact.baseline_policy.clone().ok_or_else(|| {
+            LearningError::MalformedInput(
+                "calibration schema_version 3 requires an explicit baseline_policy".into(),
+            )
+        })?
+    } else {
+        if artifact.baseline_policy.is_some() || artifact.baseline_prior_snapshot.is_some() {
+            return Err(LearningError::MalformedInput(
+                "explicit baseline evidence requires calibration schema_version 3".into(),
+            ));
+        }
+        ManagedRankingPolicy::BASELINE
+    };
+    baseline.validate()?;
+    if baseline.shortlist_m != ManagedRankingPolicy::BASELINE.shortlist_m {
+        return Err(LearningError::InsufficientCohort(
+            "the frozen baseline must use shortlist_m=8; other shortlist sizes need separately captured provider evidence".into(),
+        ));
+    }
     validate_prior_compatibility(&baseline, &artifact.policy_version)?;
     let supports_current_priors = artifact.policy_version == CURRENT_PRIOR_POLICY_VERSION;
     for policy in &artifact.candidate_policies {
@@ -1297,10 +1328,57 @@ fn validate_calibration_inputs(
         )));
     }
 
+    let baseline_priors = if baseline.w_prior > 0.0 {
+        let raw = artifact.baseline_prior_snapshot.as_ref().ok_or_else(|| {
+            LearningError::InsufficientCohort(
+                "a baseline with nonzero w_prior requires its frozen baseline_prior_snapshot"
+                    .into(),
+            )
+        })?;
+        if raw.pooled.len() > MAX_CALIBRATION_TRAINING_JUDGMENTS
+            || raw.by_phase.len() > MAX_CALIBRATION_TRAINING_JUDGMENTS
+        {
+            return Err(LearningError::MalformedInput(
+                "baseline prior snapshot exceeds its cell limit".into(),
+            ));
+        }
+        let snapshot = PriorSnapshot::from_serialized(raw.clone())?;
+        if snapshot.as_of_unix_ms() >= min_eval_ts {
+            return Err(LearningError::SplitContamination(
+                "baseline prior snapshot must strictly predate validation/holdout".into(),
+            ));
+        }
+        if raw
+            .pooled
+            .iter()
+            .any(|cell| cell.policy_version != artifact.policy_version)
+            || raw
+                .by_phase
+                .iter()
+                .any(|cell| cell.policy_version != artifact.policy_version)
+        {
+            return Err(LearningError::MalformedInput(
+                "baseline prior evidence must match the calibration policy_version".into(),
+            ));
+        }
+        snapshot
+    } else {
+        if artifact.baseline_prior_snapshot.is_some() {
+            return Err(LearningError::MalformedInput(
+                "baseline_prior_snapshot requires a baseline with nonzero w_prior".into(),
+            ));
+        }
+        PriorSnapshot::from_judgments(&[], 0)?
+    };
+
     let (priors, prior_training_evidence) =
         calibration_training_priors(artifact, training_case_cutoff, min_eval_ts)?;
     let can_fit_priors = supports_current_priors && !priors.is_empty();
-    if !can_fit_priors
+    // Threshold-only recalibration can retain the already-active frozen
+    // learned evidence. Enabling priors from an unlearned baseline still
+    // requires new independent training judgments.
+    let can_use_candidate_priors = can_fit_priors || baseline.w_prior > 0.0;
+    if !can_use_candidate_priors
         && artifact
             .candidate_policies
             .iter()
@@ -1312,12 +1390,20 @@ fn validate_calibration_inputs(
         ));
     }
 
+    let priors = if can_fit_priors || baseline.w_prior == 0.0 {
+        priors
+    } else {
+        baseline_priors.clone()
+    };
+
     Ok(ValidatedCalibration {
         validation_cases,
         holdout_cases,
+        baseline,
+        baseline_priors,
         priors,
         prior_training_evidence,
-        can_fit_priors,
+        can_use_candidate_priors,
     })
 }
 
@@ -1329,16 +1415,16 @@ fn calibrate_validated(
     let ValidatedCalibration {
         validation_cases,
         holdout_cases,
+        baseline,
+        baseline_priors,
         priors,
         prior_training_evidence,
-        can_fit_priors,
+        can_use_candidate_priors,
     } = validated;
-    let baseline = ManagedRankingPolicy::BASELINE;
-    let prior_as_of_unix_ms = priors.as_of_unix_ms;
     let baseline_validation = evaluate_split(
         &validation_cases,
         &baseline,
-        &priors,
+        &baseline_priors,
         &artifact.policy_version,
     );
     if !baseline_validation.estimable {
@@ -1347,7 +1433,14 @@ fn calibrate_validated(
         ));
     }
 
-    let mut candidates = vec![baseline.clone()];
+    // The frozen baseline is evaluated once with its own historical priors.
+    // Evaluating those same scalar settings with newly fitted training priors
+    // is a distinct candidate and can justify a prior-only policy update. With
+    // no new judgments, candidates retain the frozen baseline's prior evidence.
+    let mut candidates = Vec::new();
+    if baseline.w_prior == 0.0 || can_use_candidate_priors {
+        candidates.push(baseline.clone());
+    }
     for cand in &artifact.candidate_policies {
         cand.validate()?;
         if !candidates.contains(cand) {
@@ -1358,17 +1451,14 @@ fn calibrate_validated(
         for gate in [0.25, 0.30, 0.35, 0.45] {
             for fit in [0.25, 0.30, 0.40, 0.50] {
                 for w_prior in [0.0, 0.25, 0.50] {
-                    if w_prior > 0.0 && !can_fit_priors {
+                    if w_prior > 0.0 && !can_use_candidate_priors {
                         continue;
                     }
                     let p = ManagedRankingPolicy {
                         gate_threshold: gate,
                         fit_threshold: fit,
-                        w_fit: 1.0,
                         w_prior,
-                        w_phase: 0.0,
-                        top_k: 5,
-                        shortlist_m: 8,
+                        ..baseline.clone()
                     };
                     if !candidates.contains(&p) {
                         candidates.push(p);
@@ -1380,6 +1470,7 @@ fn calibrate_validated(
 
     let mut selected_policy = baseline.clone();
     let mut selected_validation = baseline_validation.clone();
+    let mut selected_candidate_priors = false;
     let mut non_estimable_candidates = 0_usize;
 
     for cand in &candidates {
@@ -1395,15 +1486,24 @@ fn calibrate_validated(
         if better_loss || (tied_loss && fewer_failures) {
             selected_policy = cand.clone();
             selected_validation = summary;
+            selected_candidate_priors = true;
         }
     }
 
-    let baseline_holdout =
-        evaluate_split(&holdout_cases, &baseline, &priors, &artifact.policy_version);
+    let baseline_holdout = evaluate_split(
+        &holdout_cases,
+        &baseline,
+        &baseline_priors,
+        &artifact.policy_version,
+    );
     let selected_holdout = evaluate_split(
         &holdout_cases,
         &selected_policy,
-        &priors,
+        if selected_candidate_priors {
+            &priors
+        } else {
+            &baseline_priors
+        },
         &artifact.policy_version,
     );
     if !baseline_holdout.estimable || !selected_holdout.estimable {
@@ -1412,7 +1512,19 @@ fn calibrate_validated(
         ));
     }
 
-    let changed_from_baseline = selected_policy != baseline;
+    let baseline_prior_snapshot = (baseline.w_prior > 0.0).then(|| baseline_priors.to_serialized());
+    let prior_snapshot = if selected_candidate_priors || baseline.w_prior == 0.0 {
+        (!priors.is_empty()).then(|| priors.to_serialized())
+    } else {
+        baseline_prior_snapshot.clone()
+    };
+    let prior_as_of_unix_ms = prior_snapshot
+        .as_ref()
+        .map_or(priors.as_of_unix_ms(), |snapshot| snapshot.as_of_unix_ms);
+    let baseline_prior_digest = policy_prior_digest(&baseline, baseline_prior_snapshot.as_ref())?;
+    let selected_prior_digest = policy_prior_digest(&selected_policy, prior_snapshot.as_ref())?;
+    let changed_from_baseline =
+        selected_policy != baseline || selected_prior_digest != baseline_prior_digest;
     let holdout_better = selected_holdout.mean_loss + 1e-12 < baseline_holdout.mean_loss
         || ((selected_holdout.mean_loss - baseline_holdout.mean_loss).abs() <= 1e-12
             && selected_holdout.operational_failures < baseline_holdout.operational_failures);
@@ -1431,14 +1543,6 @@ fn calibrate_validated(
         "pol-{}",
         &blake3::hash(revision_seed.as_bytes()).to_hex()[..16]
     );
-    let prior_snapshot = if priors.is_empty() {
-        None
-    } else {
-        Some(priors.to_serialized())
-    };
-    let baseline_prior_digest = policy_prior_digest(&baseline, prior_snapshot.as_ref())?;
-    let selected_prior_digest = policy_prior_digest(&selected_policy, prior_snapshot.as_ref())?;
-
     Ok(CalibrationReport {
         schema: CALIBRATION_SCHEMA.to_owned(),
         mode: "preview".to_owned(),
@@ -1449,6 +1553,7 @@ fn calibrate_validated(
         prior_as_of_unix_ms,
         prior_training_evidence,
         baseline_policy: baseline,
+        baseline_prior_snapshot,
         selected_policy,
         baseline_prior_digest,
         selected_prior_digest,
@@ -1986,9 +2091,17 @@ pub fn apply_calibrated_policy(
         return Err(LearningError::NotPromotable(report.promotion_reason));
     }
     validate_revision_id(&report.revision_id)?;
+    report.baseline_policy.validate()?;
     report.selected_policy.validate()?;
-    report.baseline_prior_digest =
-        policy_prior_digest(&report.baseline_policy, report.prior_snapshot.as_ref())?;
+    if report.baseline_policy.w_prior > 0.0 && report.baseline_prior_snapshot.is_none() {
+        return Err(LearningError::InsufficientCohort(
+            "applying a learned baseline requires its frozen prior snapshot".into(),
+        ));
+    }
+    report.baseline_prior_digest = policy_prior_digest(
+        &report.baseline_policy,
+        report.baseline_prior_snapshot.as_ref(),
+    )?;
     report.selected_prior_digest =
         policy_prior_digest(&report.selected_policy, report.prior_snapshot.as_ref())?;
     let captured_prior = canonical_prior_snapshot(report.prior_snapshot.as_ref())?;
@@ -2050,6 +2163,13 @@ pub fn apply_calibrated_policy(
             return Err(LearningError::PolicyConflict(
                 "active managed policy differs from the evaluated baseline; this report does not establish improvement over the active policy"
                     .into(),
+            ));
+        }
+        if policy_prior_digest(&current_policy, current_prior_snapshot.as_ref())?
+            != report.baseline_prior_digest
+        {
+            return Err(LearningError::PolicyConflict(
+                "active learned priors differ from the evaluated baseline; reevaluate the frozen active policy and priors before applying".into(),
             ));
         }
         let record = PolicyRevisionRecord {

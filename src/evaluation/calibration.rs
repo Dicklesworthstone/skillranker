@@ -7,8 +7,9 @@ use super::{
     resolve_label_revisions,
 };
 use crate::learning::{
-    CURRENT_PRIOR_POLICY_VERSION, CalibrationArtifact, CalibrationSplit, PriorJudgmentRecord,
-    PriorTrainingCaseBinding, validate_calibration_artifact,
+    CALIBRATION_INPUT_SCHEMA_VERSION, CURRENT_PRIOR_POLICY_VERSION, CalibrationArtifact,
+    CalibrationSplit, ManagedRankingPolicy, PriorJudgmentRecord, PriorTrainingCaseBinding,
+    validate_calibration_artifact,
 };
 use crate::limits::{EVALUATION_CASE_RECORDS, EVALUATION_DATASET_BYTES, EVALUATION_DATASET_DEPTH};
 use crate::replay::ReplayCase;
@@ -105,7 +106,9 @@ fn read_frame<R: BufRead>(
         let near_miss = value
             .get("near_miss")
             .and_then(serde_json::Value::as_bool)
-            .ok_or_else(|| invalid("calibration frame records require an explicit near_miss boolean"))?;
+            .ok_or_else(|| {
+                invalid("calibration frame records require an explicit near_miss boolean")
+            })?;
         let record: EvaluationCaseRecord = serde_json::from_value(value)
             .map_err(|_| invalid("malformed calibration frame record"))?;
         if record.schema_version != crate::output::SCHEMA_VERSION {
@@ -139,7 +142,10 @@ fn read_frame<R: BufRead>(
             ));
         }
         let identity = (record.key.frame_id.clone(), record.key.policy_id.clone());
-        if namespace.as_ref().is_some_and(|expected| expected != &identity) {
+        if namespace
+            .as_ref()
+            .is_some_and(|expected| expected != &identity)
+        {
             return Err(invalid(
                 "calibration evidence must share one frozen frame and baseline policy",
             ));
@@ -176,10 +182,7 @@ fn read_labels<R: BufRead>(
         if label.schema_version != crate::output::SCHEMA_VERSION {
             return Err(EvaluationError::UnsupportedVersion(label.schema_version));
         }
-        if !bounded_id(&label.case_id)
-            || !bounded_id(&label.adjudicator)
-            || label.revision == 0
-        {
+        if !bounded_id(&label.case_id) || !bounded_id(&label.adjudicator) || label.revision == 0 {
             return Err(invalid(
                 "calibration labels require bounded identities and a positive revision",
             ));
@@ -206,9 +209,7 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
         .map(|(record, near_miss)| (record.key.case_id.as_str(), (record, *near_miss)))
         .collect();
     let labels = read_labels(labels, clock)?;
-    if labels.len() != records.len()
-        || labels.keys().any(|id| !records.contains_key(id.as_str()))
-    {
+    if labels.len() != records.len() || labels.keys().any(|id| !records.contains_key(id.as_str())) {
         return Err(EvaluationError::CardinalityViolation(
             "calibration needs a resolved independent label for every case, without foreign labels"
                 .into(),
@@ -217,6 +218,7 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
 
     let mut extracted = BTreeMap::new();
     let mut recorded_events = BTreeSet::new();
+    let mut baseline_policy = None;
     let mut total = 0;
     let mut line = String::new();
     while read_record(&mut replays, &mut line, &mut total, clock)? != 0 {
@@ -240,9 +242,39 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
                 "replay evidence repeats a calibration case".into(),
             ));
         }
-        let label = labels.get(&replay.case_id)
+        let label = labels
+            .get(&replay.case_id)
             .ok_or_else(|| invalid("calibration label disappeared from the validated cohort"))?;
         let case = calibration_case_from_replay(record, label, *near_miss, &replay)?;
+        let profile = &replay.local_evidence.scoring_profile;
+        let policy = ManagedRankingPolicy {
+            gate_threshold: profile.gate_threshold,
+            fit_threshold: profile.fit_threshold,
+            w_fit: profile.w_fit,
+            w_prior: profile.w_prior,
+            w_phase: profile.w_phase,
+            top_k: u32::try_from(profile.top_k)
+                .map_err(|_| invalid("captured top_k exceeds the calibration policy bounds"))?,
+            // The replay converter verifies the offered M=8 shortlist.
+            shortlist_m: ManagedRankingPolicy::BASELINE.shortlist_m,
+        };
+        policy
+            .validate()
+            .map_err(|_| invalid("invalid captured calibration baseline"))?;
+        if policy.w_prior > 0.0 {
+            return Err(invalid(
+                "recorded replay deltas cannot reconstruct a baseline prior snapshot; supply a schema-3 calibration artifact with the frozen baseline policy and complete prior snapshot",
+            ));
+        }
+        if baseline_policy
+            .as_ref()
+            .is_some_and(|baseline| baseline != &policy)
+        {
+            return Err(invalid(
+                "calibration replay evidence mixes different frozen baseline policies",
+            ));
+        }
+        baseline_policy = Some(policy);
         let event_id = replay.historical_decision["event_id"]
             .as_str()
             .filter(|id| bounded_id(id))
@@ -261,8 +293,10 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
     }
 
     let mut artifact = CalibrationArtifact {
-        schema_version: 2,
+        schema_version: CALIBRATION_INPUT_SCHEMA_VERSION,
         policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
+        baseline_policy,
+        baseline_prior_snapshot: None,
         min_split_cases: 3,
         unfinished_cases: 0,
         training_judgments: Vec::new(),
@@ -274,13 +308,19 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
     // the artifact's identity or the fitted prior snapshot.
     for (record, _) in &frame {
         check_clock(clock)?;
-        let (case, event_id) = extracted.remove(&record.key.case_id)
+        let (case, event_id) = extracted
+            .remove(&record.key.case_id)
             .ok_or_else(|| invalid("calibration evidence disappeared from the validated cohort"))?;
-        let label = labels.get(&record.key.case_id)
+        let label = labels
+            .get(&record.key.case_id)
             .ok_or_else(|| invalid("calibration label disappeared from the validated cohort"))?;
         if case.split == CalibrationSplit::Training {
             let start = artifact.training_judgments.len();
-            for candidate in case.candidates.iter().filter(|candidate| candidate.eligible) {
+            for candidate in case
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.eligible)
+            {
                 artifact.training_judgments.push(PriorJudgmentRecord {
                     event_id: event_id.clone(),
                     skill_id: candidate.skill_id.clone(),
@@ -293,11 +333,13 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
                 });
             }
             if artifact.training_judgments.len() > start {
-                artifact.training_case_bindings.push(PriorTrainingCaseBinding {
-                    event_id,
-                    case_id: case.case_id.clone(),
-                    family_id: case.family_id.clone(),
-                });
+                artifact
+                    .training_case_bindings
+                    .push(PriorTrainingCaseBinding {
+                        event_id,
+                        case_id: case.case_id.clone(),
+                        family_id: case.family_id.clone(),
+                    });
             }
         }
         artifact.cases.push(case);
@@ -367,8 +409,12 @@ impl PreparedCalibrationExport {
             cases: self.artifact.cases.len(),
             training_judgments: self.artifact.training_judgments.len(),
             training_sources: self.artifact.training_case_bindings.len(),
-            operational_failures: self.artifact.cases.iter()
-                .filter(|case| case.operationally_unavailable).count(),
+            operational_failures: self
+                .artifact
+                .cases
+                .iter()
+                .filter(|case| case.operationally_unavailable)
+                .count(),
             policy_applied: false,
             holdout_evaluated: false,
         }

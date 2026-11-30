@@ -4,6 +4,13 @@
 
 ### Added
 
+- Calibration input schema 3 freezes the active baseline policy and, when used,
+  its complete learned-prior snapshot. Successive promotions compare against
+  that baseline, keep new training evidence separate, and can retain baseline
+  priors for threshold changes or promote a prior-only improvement. Apply checks
+  both active settings and the exact baseline prior digest. Replay export freezes
+  a unanimous recorded scalar baseline and rejects mixed or unreconstructable
+  learned baselines; schema-1/2 inputs retain their default-baseline semantics.
 - Explicit Pi Rust JSONL v3 input for ranking and observation through
   `--harness pi_agent_rust --transcript FILE --roster FILE`. The reader follows
   selected native ancestry, joins tool calls/results, handles compaction and

@@ -1266,6 +1266,13 @@ training, validation, and holdout splits with positive, no-match, and near-miss
 cases in each. Missing, duplicate, foreign, synthetic, or incompatible replay
 evidence is refused.
 
+The exported calibration artifact uses schema 3 and freezes the scalar baseline
+policy recorded by every replay. Replays with different baseline settings cannot
+be combined into one calibration. A learned baseline additionally needs its
+complete frozen prior snapshot; replay score deltas alone cannot recover that
+evidence. In that case, supply a schema-3 calibration artifact with
+`baseline_policy` and `baseline_prior_snapshot` explicitly.
+
 Export preserves every candidate offered to the detailed rerank, including its
 revision, local eligibility, measured fit, probability, and phase mass. It checks
 that the recorded wide distribution would produce the baseline shortlist of
@@ -1313,7 +1320,7 @@ and phase mass for every recorded candidate. Probability validation includes the
 entire recorded distribution, even candidates excluded from advice, and accepts
 the provider's documented rounding tolerance before normalization. Duplicate skill
 definitions, ambiguous prior cells, and invalid estimates are rejected before any
-policy can be applied. Both supported calibration input schemas compare policies
+policy can be applied. All supported calibration input schemas compare policies
 with the baseline shortlist setting of eight; changing that setting requires new
 compatible provider evidence.
 
@@ -1325,7 +1332,7 @@ policy identity when testing a nonzero prior weight. Historical artifacts with
 other policy identities can still tune thresholds with priors disabled.
 A fixed observation count alone never enables learning.
 
-Calibration input schema 2 binds every training judgment to a declared source
+Calibration input schemas 2 and 3 bind every training judgment to a declared source
 case with `training_case_bindings`:
 
 ```json
@@ -1353,7 +1360,18 @@ establish full-roster review.
 Historical schema-1 artifacts remain usable for threshold calibration. Their
 detached judgments are validated but ignored for prior fitting and persistence,
 with `legacy_unbound_ignored` disclosed in `prior_training_evidence`. Nonzero
-prior weights require schema 2 with valid bound training evidence.
+prior weights require schema 2 or 3 with valid bound training evidence, or schema
+3 with the complete validated prior snapshot of the frozen learned baseline.
+
+Schema 3 requires `baseline_policy`, allowing successive promotions to compare
+against the policy currently in use. When its prior weight is nonzero, also
+include `baseline_prior_snapshot` with evidence that predates every validation
+and holdout case and matches the current prior-policy version. New training
+judgments fit candidate priors separately from the frozen baseline. Without new
+judgments, threshold calibration can retain the validated baseline priors. A
+prior-only improvement can be promoted even when scalar settings stay the same.
+Schemas 1 and 2 retain their original default baseline and do not accept explicit
+baseline fields.
 
 Policy rollback follows the same preview/apply workflow:
 
@@ -1368,7 +1386,8 @@ authorization, hook installation, feedback, and unrelated settings; it does not
 replace the entire configuration with an old file.
 
 A new policy can be applied only while the active managed policy matches the
-baseline evaluated by its report. Improvement over the default does not establish
+baseline evaluated by its report, including the exact prior digest for a learned
+baseline. Improvement over the default does not establish
 improvement over a different active policy. Exact retries and recovery of an
 already recorded revision remain supported.
 

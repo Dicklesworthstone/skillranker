@@ -202,6 +202,8 @@ fn build_eval_artifact() -> CalibrationArtifact {
     CalibrationArtifact {
         schema_version: 2,
         policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
+        baseline_policy: None,
+        baseline_prior_snapshot: None,
         min_split_cases: 3,
         unfinished_cases: 0,
         training_judgments,
