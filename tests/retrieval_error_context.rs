@@ -256,6 +256,32 @@ fn inline_failures_successful_diagnostics_and_plain_success_are_distinct() {
 }
 
 #[test]
+fn legacy_inline_messages_need_both_halves_to_prove_a_completed_call() {
+    use skillranker::context::EventKind;
+
+    for role in ["assistant", "tool"] {
+        let mut inline = message("inline", role, "message", "");
+        inline["tool"] = json!({
+            "call_id": "inline", "name": "Bash", "status": "failed",
+            "arguments": "{}", "result": "error: inline-diagnostic"
+        });
+        let mut input = context(vec![inline]);
+        assert_eq!(
+            selected(&input, &RenderContextOptions::default()),
+            "error: inline-diagnostic"
+        );
+        input.events[0].tool.as_mut().unwrap().arguments = None;
+        assert!(selected(&input, &RenderContextOptions::default()).is_empty());
+        // An explicitly declared invocation may legitimately take no arguments.
+        input.events[0].kind = EventKind::ToolInvocation;
+        assert_eq!(
+            selected(&input, &RenderContextOptions::default()),
+            "error: inline-diagnostic"
+        );
+    }
+}
+
+#[test]
 fn flat_normalized_calls_do_not_require_optional_event_ids() {
     let mut events = pair("paired", "failed", "error: paired-diagnostic");
     let mut inline = pair("inline", "failed", "").remove(0);

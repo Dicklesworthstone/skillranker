@@ -38,7 +38,9 @@
   Complete matched references may contain diagnostic examples without being
   mislabeled as failed loads; actual failed responses remain unsuccessful.
   Diagnostic retrieval also recognizes native dedicated tool invocations while
-  excluding user/system records that claim to be invocations.
+  excluding user/system records that claim to be invocations. Legacy inline
+  message envelopes require both call arguments and a result; an orphan result
+  cannot manufacture an invocation, while explicit zero-argument calls remain valid.
 - Ranking revalidates the content of references suppressed as already loaded,
   including local all-loaded abstentions and provider-backed outcomes. A changed
   reference body or usage declaration cannot leave the old suppression in force;
@@ -47,7 +49,7 @@
   diagnostics, allowing terse follow-up requests to find specialized skills from
   actual failures. Selection follows active history and lifecycle boundaries,
   requires completed unambiguous calls, redacts before excerpting, and honors
-  no-tools/minimal profiles. Thirteen tests cover selection boundaries and both
+  no-tools/minimal profiles. Fourteen tests cover selection boundaries and both
   real pipeline query paths without live provider calls.
 - Sequential monitoring preserves durable cumulative history across CLI runs,
   retries, corrections, and fresh epochs. It refuses rewinds, changed allocations,

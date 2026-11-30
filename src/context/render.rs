@@ -70,13 +70,18 @@ pub fn retrieval_error_context(
         .iter()
         .enumerate()
         .skip(task_start)
-        .filter(|(_, event)| {
-            matches!(
-                (event.kind, event.role),
-                (EventKind::ToolInvocation, Role::Assistant | Role::Tool)
-                    | (EventKind::ToolResult, Role::Tool)
-                    | (EventKind::Message, Role::Assistant | Role::Tool)
-            )
+        .filter(|(_, event)| match (event.kind, event.role) {
+            (EventKind::ToolInvocation, Role::Assistant | Role::Tool)
+            | (EventKind::ToolResult, Role::Tool) => true,
+            (EventKind::Message, Role::Assistant | Role::Tool) => {
+                // Legacy inline calls carry both halves. A result-only
+                // message must not manufacture its own invocation.
+                event
+                    .tool
+                    .as_ref()
+                    .is_some_and(|tool| tool.arguments.is_some() && tool.result.is_some())
+            }
+            _ => false,
         })
         .map(|(index, event)| {
             let mut event = event.clone();
