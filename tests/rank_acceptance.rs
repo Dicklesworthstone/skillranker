@@ -2122,3 +2122,105 @@ fn overflow_publication_revalidates_indexed_skills_outside_the_wide_cutoff() {
         }
     }
 }
+
+fn args_after_reference_load(f: &Fixture, name: &str, result: &str) -> RankArgs {
+    let mut args = f.args(TASK);
+    let event =
+        |id: &str, parent: Option<&str>, role: &str, kind: &str, text: &str, tool: Value| {
+            json!({
+                "event_id": id, "parent_id": parent, "turn_id": "turn-1", "agent_id": null,
+                "branch_id": null, "role": role, "kind": kind,
+                "timestamp_unix_ms": null, "text": text, "tool": tool
+            })
+        };
+    let context = json!({
+        "schema_version": 1, "harness": "claude_code", "producer_id": "reference-fixture",
+        "workspace_root": f.workspace().to_string_lossy(), "session_id": "session-1",
+        "agent_id": null, "branch_id": null, "context_epoch": null,
+        "current_request": {"event_id": "current", "text": TASK,
+            "attachments_omitted": false, "essential_attachment_missing": false},
+        "events": [
+            event("root", None, "user", "message", EARLIER, Value::Null),
+            event("invoke", Some("root"), "assistant", "tool_invocation", "", json!({
+                "call_id": "reference-call", "name": "Skill", "status": "attempted",
+                "arguments": json!({"skill": name}).to_string(), "result": null
+            })),
+            event("result", Some("invoke"), "tool", "tool_result", "", json!({
+                "call_id": "reference-call", "name": "Skill", "status": "succeeded",
+                "arguments": null, "result": result
+            })),
+            event("current", Some("result"), "user", "message", TASK, Value::Null)
+        ],
+        "explicit_skill_references": [], "supplied_loads": []
+    });
+    let file = f.workspace().join("loaded-context.json");
+    std::fs::write(&file, serde_json::to_vec(&context).unwrap()).unwrap();
+    args.source_options.context = Some(LocalPath::new(file));
+    args
+}
+
+#[test]
+fn publication_revalidates_the_content_that_suppressed_a_loaded_reference() {
+    for response in ["low-need", "useful"] {
+        for change in ["unchanged", "body", "usage"] {
+            let f = Fixture::new(CONSENT);
+            f.skill("reference_control", "Reusable reference control.");
+            let file = f.skill_file("reference_control");
+            let original = "---\nname: reference_control\ndescription: Reusable reference control.\nusage: reference\n---\nComplete static reference.\n";
+            std::fs::write(&file, original).unwrap();
+            // The transcript contains the complete matching content, so the
+            // suppression has evidence independent of today's filesystem.
+            let args = args_after_reference_load(&f, "reference_control", original);
+            let replacement = match change {
+                "body" => original.replace("Complete static reference.", "Changed reference."),
+                "usage" => original.replace("usage: reference", "usage: workflow"),
+                _ => original.to_string(),
+            };
+            let provider = Provider::start(
+                &f,
+                &format!("{response}+write-on-wide"),
+                &[file.as_os_str(), replacement.as_ref()],
+            );
+            let outcome = rank_args(&provider, args, 10_000);
+            let served = provider.finish();
+            let wide: Value = serde_json::from_str(served[0]["body"].as_str().unwrap()).unwrap();
+            assert_eq!(served[0]["options"], 3, "two candidates plus none");
+            assert!(
+                !wide["questions"]["which"]["criteria"]
+                    .to_string()
+                    .contains("reference_control"),
+                "the changed reference was suppressed before the provider request"
+            );
+            if change == "unchanged" {
+                let value = outcome.expect("matching content remains safely suppressed");
+                assert_eq!(
+                    value["decision"],
+                    if response == "useful" {
+                        "ranked"
+                    } else {
+                        "abstain"
+                    }
+                );
+            } else {
+                unavailable(outcome, 5, "roster-changed");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_matching_loaded_reference_keeps_local_abstention_without_provider_calls() {
+    let f = Fixture::new(&format!(
+        "{CONSENT}[ranking]\nexclude_skills=[\"alpha\",\"beta\"]\n"
+    ));
+    f.skill("reference_control", "Reusable reference control.");
+    let original = "---\nname: reference_control\ndescription: Reusable reference control.\nusage: reference\n---\nComplete static reference.\n";
+    std::fs::write(f.skill_file("reference_control"), original).unwrap();
+    let args = args_after_reference_load(&f, "reference_control", original);
+    let provider = Provider::start(&f, "useful", &[]);
+    let value = rank_args(&provider, args, 10_000).expect("local loaded-reference abstention");
+    assert_eq!(value["decision"], "abstain", "{value}");
+    assert_eq!(value["reason"], "already-loaded", "{value}");
+    assert_eq!(usage(&value), (0, 0, 0, 0));
+    assert!(provider.finish().is_empty());
+}

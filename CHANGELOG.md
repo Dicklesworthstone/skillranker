@@ -31,6 +31,10 @@
 
 ### Fixed
 
+- Ranking revalidates the content of references suppressed as already loaded,
+  including local all-loaded abstentions and provider-backed outcomes. A changed
+  reference body or usage declaration cannot leave the old suppression in force;
+  unchanged loaded references still avoid redundant recommendations.
 - Overflow retrieval and evaluation's lexical baseline now include recent tool
   diagnostics, allowing terse follow-up requests to find specialized skills from
   actual failures. Selection follows active history and lifecycle boundaries,

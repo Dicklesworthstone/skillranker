@@ -2189,6 +2189,15 @@ async fn rank_once(
     } else {
         admit(&unsnoozed, &excluded_refs, loaded_state)
     };
+    // Suppression depends on the current bytes of a reusable reference just
+    // as selection depends on a candidate's bytes. Keep these dependencies
+    // even when every candidate is already loaded or no retrieval is needed.
+    let suppressed_content: BTreeSet<SkillId> = admission
+        .removed
+        .iter()
+        .filter(|(_, reason)| *reason == crate::eligibility::Exclusion::AlreadyLoaded)
+        .map(|(id, _)| id.clone())
+        .collect();
     if let Some(verdict) = admission.verdict {
         match verdict {
             Verdict::Abstain(reason) => {
@@ -2240,7 +2249,7 @@ async fn rank_once(
                     })?;
                 }
                 let dependencies =
-                    roster::capture_dependencies(&roster, std::iter::empty(), clock)?;
+                    roster::capture_dependencies(&roster, &suppressed_content, clock)?;
                 validate_advisory_publication(
                     &roster_source,
                     &dependencies,
@@ -2471,7 +2480,7 @@ async fn rank_once(
     }
 
     // 8. Capture roster dependencies for final revalidation
-    let mut content_scope = BTreeSet::new();
+    let mut content_scope = suppressed_content;
     // Quill's cutoff depends on the indexed inventory, not just its winners.
     // Conservatively retain every visible binding when retrieval ran: a skill
     // omitted from the wide set may become relevant while Jev is evaluating it.
