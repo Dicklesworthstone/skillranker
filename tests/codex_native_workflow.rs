@@ -411,7 +411,7 @@ fn exact_mcp_receipt_upgrades_one_attempted_observation_without_fabricating_gene
     assert_eq!(attempted[0].2, "attempted");
     assert!(attempted[0].1.starts_with("native:"));
     assert!(attempted[0].1.contains("codex"));
-    assert!(attempted[0].1.contains("rollout-jsonl-3"));
+    assert!(attempted[0].1.contains("rollout-jsonl-4"));
     assert!(!fixture.preview(&[])["provider_request"].is_null());
 
     // Matching output bytes alone, another tool's receipt, changed arguments,
@@ -713,6 +713,79 @@ fn paginated_base(fixture: &Fixture) -> Vec<Value> {
     rows
 }
 
+#[test]
+fn completed_codex_turns_preserve_continuation_context_and_explicit_requirements() {
+    for paginated in [false, true] {
+        let fixture = Fixture::new();
+        let mut rows = if paginated {
+            paginated_base(&fixture)
+        } else {
+            fixture.base()
+        };
+        rows.push(record(
+            "event_msg",
+            json!({
+                "type":"task_complete", "turn_id":"turn-1", "root_turn_id":"turn-1"
+            }),
+        ));
+        rows.push(record(
+            "event_msg",
+            json!({
+                "type":"turn_started", "turn_id":"turn-2", "root_turn_id":"turn-2"
+            }),
+        ));
+        rows.push(if paginated {
+            paginated_user("turn-2", "user-2", "continue")
+        } else {
+            user("continue")
+        });
+        fixture.write(&rows);
+        for profile in ["minimal", "standard"] {
+            let preview = fixture.preview(&["--context-profile", profile]);
+            let request = provider_request(&preview);
+            assert_eq!(request["state"]["latest_user_request"], "continue");
+            assert_eq!(request["state"]["task_anchor"], PROMPT);
+            assert_eq!(preview["effects"]["network"]["state"], "blocked");
+        }
+
+        let directive = format!("/use-skill {SKILL_TOOL}");
+        rows[2] = if paginated {
+            paginated_user("turn-1", "user-1", &directive)
+        } else {
+            user(&directive)
+        };
+        fixture.write(&rows);
+        let explicit = fixture.rank(&["--offline", "--no-persist"]);
+        assert_eq!(explicit["decision"], "explicit", "{explicit}");
+        assert_eq!(explicit["skills"][0]["invocation_name"], SKILL_TOOL);
+        assert_eq!(explicit["usage"]["http_attempts"], 0);
+        assert_eq!(fixture.counts(), (0, 0, 0));
+    }
+}
+
+#[test]
+fn a_native_turn_start_cannot_invent_a_missing_continuation_objective() {
+    let fixture = Fixture::new();
+    let mut rows = fixture.base();
+    rows[2] = user("continue");
+    fixture.write(&rows);
+    let output = fixture.run(&[
+        "rank",
+        "--transcript",
+        "rollout.jsonl",
+        "--harness",
+        "codex",
+        "--roster",
+        "codex-roster.json",
+        "--dry-run",
+        "--json",
+    ]);
+    let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(7), "{error}");
+    assert_eq!(error["error"]["kind"], "insufficient-context");
+    assert_eq!(fixture.counts(), (0, 0, 0));
+}
+
 fn selected_skill(fixture: &Fixture) -> Value {
     json!({
         "type": "skill",
@@ -939,7 +1012,7 @@ fn paginated_cli_preserves_canonical_request_assistant_evidence_and_native_capab
 
     let capability = fixture.ok(&["capabilities", "--json"]);
     let input = &capability["native_transcript_inputs"]["codex"];
-    assert_eq!(input["source_contract"], "rollout-jsonl-3");
+    assert_eq!(input["source_contract"], "rollout-jsonl-4");
     assert_eq!(input["structured_skill_selections"]["implemented"], true);
     assert_eq!(
         input["structured_skill_selections"]["generic_mentions"],

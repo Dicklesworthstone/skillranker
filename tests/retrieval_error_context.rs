@@ -193,7 +193,13 @@ fn parent_linked_history_excludes_a_sibling_even_with_the_same_scope() {
 
 #[test]
 fn lifecycle_boundaries_and_recent_window_exclude_stale_failures() {
-    for boundary in ["task_boundary", "compaction", "resume", "session_end"] {
+    for boundary in [
+        "turn_boundary",
+        "task_boundary",
+        "compaction",
+        "resume",
+        "session_end",
+    ] {
         let mut events = pair("old", "failed", "error: stale-diagnostic");
         events.push(message("boundary", "system", boundary, ""));
         events.extend(pair("new", "failed", "error: current-diagnostic"));

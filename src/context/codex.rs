@@ -34,8 +34,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
 pub const HARNESS_ID: &str = "codex";
-pub const CONTRACT_VERSION: &str = "rollout-jsonl-3";
-pub const PARSER_VERSION: u32 = 3;
+pub const CONTRACT_VERSION: &str = "rollout-jsonl-4";
+pub const PARSER_VERSION: u32 = 4;
 
 pub(crate) fn ledger_session_id(workspace: &Path, session: &str) -> String {
     let identity = serde_json::json!([
@@ -597,7 +597,10 @@ fn parse_window(
                 &branch,
                 &Some(owner),
                 Role::System,
-                EventKind::TaskBoundary,
+                // Upstream TurnStarted uses the legacy task_started wire
+                // name. It opens an execution turn, not a new user objective:
+                // an ordinary "continue" still needs the prior instruction.
+                EventKind::TurnBoundary,
                 PrivateText::default(),
                 None,
             );

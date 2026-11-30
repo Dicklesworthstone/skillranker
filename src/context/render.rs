@@ -71,7 +71,8 @@ pub(crate) fn retrieval_error_context_with_branch(
         .rposition(|event| {
             matches!(
                 event.kind,
-                EventKind::TaskBoundary
+                EventKind::TurnBoundary
+                    | EventKind::TaskBoundary
                     | EventKind::Compaction
                     | EventKind::Resume
                     | EventKind::SessionEnd

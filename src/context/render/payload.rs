@@ -599,7 +599,8 @@ pub fn render_context_and_receipt(
                         text: Some(redacted_str),
                     });
                 }
-                EventKind::TaskBoundary
+                EventKind::TurnBoundary
+                | EventKind::TaskBoundary
                 | EventKind::Compaction
                 | EventKind::Resume
                 | EventKind::SessionEnd => {

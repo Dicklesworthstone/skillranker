@@ -148,7 +148,7 @@ pub fn registry() -> Value {
                 "implemented": cfg!(unix),
                 "format": "rollout-jsonl",
                 "history_modes": ["legacy", "paginated"],
-                "source_contract": "rollout-jsonl-3",
+                "source_contract": "rollout-jsonl-4",
                 "commands": ["rank", "observe"],
                 "requires": ["explicit-transcript", "exact-workspace", "explicit-roster", "configured-roster-roots", "complete-self-contained-root-history"],
                 "visibility": "supplied-file-backed-roster",

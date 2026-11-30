@@ -94,6 +94,10 @@ pub enum EventKind {
     Message,
     ToolInvocation,
     ToolResult,
+    /// A new execution turn, without discarding the active user objective.
+    /// This still separates native load-attribution and diagnostic windows.
+    TurnBoundary,
+    /// An independent user workflow; prior task anchors no longer apply.
     TaskBoundary,
     Compaction,
     Resume,

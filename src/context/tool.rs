@@ -207,14 +207,20 @@ pub fn native_invocation_windows(
         let boundary = user
             || matches!(
                 event.kind,
-                EventKind::TaskBoundary
+                EventKind::TurnBoundary
+                    | EventKind::TaskBoundary
                     | EventKind::Compaction
                     | EventKind::Resume
                     | EventKind::SessionEnd
             );
         if boundary {
             intervals.last_mut().expect("initial interval").1 = time;
-            if user || event.kind == EventKind::TaskBoundary {
+            if user
+                || matches!(
+                    event.kind,
+                    EventKind::TurnBoundary | EventKind::TaskBoundary
+                )
+            {
                 session_ended = false;
             } else if event.kind == EventKind::SessionEnd {
                 session_ended = true;

@@ -54,6 +54,7 @@ is a local snapshot contract, not cross-pass conflict recovery in the ledger.
 ### 3. Context Compaction, Resumed Epochs, and Task Boundaries
 - `EventKind::Compaction` marks an epoch boundary. Every compaction advances the context epoch (`epoch-0`, `epoch-1`, ...).
 - `EventKind::TaskBoundary` records task boundaries within a branch.
+- `EventKind::TurnBoundary` records an execution-turn boundary without starting an independent user workflow or advancing the context epoch. It retains continuation anchors while separating native load-attribution windows.
 - After compaction, prior content availability becomes *unknown* unless an adapter explicitly proves that the content survived.
 
 ### 4. Loaded-State Filtering: Reusable Reference vs Workflow

@@ -858,6 +858,44 @@ fn native_lifecycle(kind: &str, owner: &str) -> Value {
     event
 }
 
+#[test]
+fn ordinary_legacy_turn_lifecycle_preserves_the_continuation_objective() {
+    use skillranker::context::{
+        RenderContextOptions, render_context_and_receipt, resolve_task_anchor,
+    };
+    use skillranker::privacy::{ContextProfile, redaction::Redactor};
+
+    for start in ["task_started", "turn_started"] {
+        let mut records = base();
+        records.push(message("assistant", "The parser failure is reproducible."));
+        records.push(native_lifecycle("task_complete", "native-turn-1"));
+        records.push(native_lifecycle(start, "native-turn-2"));
+        records.push(user("continue"));
+        let snapshot = parse(&records);
+        let resolved = resolve_task_anchor(&snapshot.context, None, &Redactor::default());
+        let anchor = resolved
+            .anchor()
+            .expect("a new execution turn retains its task");
+        assert_eq!(anchor.text, "Diagnose the failing Rust tests.");
+        assert!(anchor.is_terse);
+
+        for profile in [ContextProfile::Standard, ContextProfile::Minimal] {
+            let options = RenderContextOptions {
+                context_profile: profile,
+                ..Default::default()
+            };
+            let (payload, receipt) =
+                render_context_and_receipt(&snapshot.context, &options).unwrap();
+            assert_eq!(payload.latest_user_request, "continue");
+            assert_eq!(
+                payload.task_anchor.as_deref(),
+                Some("Diagnose the failing Rust tests.")
+            );
+            receipt.verify_against_payload(&payload).unwrap();
+        }
+    }
+}
+
 fn timed_mcp_call(records: &mut Vec<Value>, id: &str, start: i64) {
     records.push(at(call(id, "mcp__skills__load", json!({})), start));
     records.push(at(
@@ -871,7 +909,7 @@ fn timed_mcp_call(records: &mut Vec<Value>, id: &str, start: i64) {
 }
 
 #[test]
-fn legacy_native_task_boundaries_clip_attribution_without_replacing_the_user() {
+fn legacy_native_turn_boundaries_clip_attribution_without_replacing_the_user() {
     for start_alias in ["task_started", "turn_started"] {
         let mut records = base();
         let original = parse(&records);
@@ -883,7 +921,7 @@ fn legacy_native_task_boundaries_clip_attribution_without_replacing_the_user() {
         );
         assert_ne!(original.cursor.last_event_id, started.cursor.last_event_id);
         let boundary = started.context.events.last().unwrap();
-        assert_eq!(boundary.kind, EventKind::TaskBoundary);
+        assert_eq!(boundary.kind, EventKind::TurnBoundary);
         assert_eq!(boundary.event_id, started.cursor.last_event_id);
         assert_eq!(boundary.turn_id.as_ref().unwrap().as_str(), "native-turn-2");
         assert_eq!(
@@ -1223,7 +1261,7 @@ fn paginated_canonical_user_assistant_plan_and_command_form_a_complete_context()
     // A combined completed snapshot cannot prove an adoption interval.
     assert!(tool[0].timestamp_unix_ms.is_none());
     assert!(snapshot.attribution_complete);
-    assert_eq!(snapshot.cursor.parser_version, 3);
+    assert_eq!(snapshot.cursor.parser_version, 4);
     assert_eq!(
         snapshot.context.events.last().unwrap().event_id,
         snapshot.cursor.last_event_id
@@ -1606,7 +1644,7 @@ fn paginated_skill_selections_keep_exact_private_paths_and_canonical_user_owners
     ]);
     let snapshot = parse(&records);
     assert!(snapshot.attribution_complete);
-    assert_eq!(snapshot.cursor.parser_version, 3);
+    assert_eq!(snapshot.cursor.parser_version, 4);
     assert_eq!(snapshot.skill_selections.len(), 1);
     let selected = &snapshot.skill_selections[0];
     assert_eq!(selected.name.as_str(), "test-review");

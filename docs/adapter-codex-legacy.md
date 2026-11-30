@@ -3,7 +3,7 @@
 `--harness codex --transcript ROLLOUT.jsonl` selects an explicit, self-contained
 Codex legacy or paginated root rollout. Ranking and observation require an
 explicit file-backed roster and the independently selected workspace. This is
-the manual input contract `rollout-jsonl-3` on Unix platforms.
+the manual input contract `rollout-jsonl-4` on Unix platforms.
 
 ## Configure and supply the roster
 
@@ -123,9 +123,25 @@ to ranking identity even when their logical item belongs to an older turn.
 
 Ordinary appends preserve existing event IDs. Native session storage includes
 workspace, adapter, contract version, and source session. Earlier-version rows remain
-historical; the version-3 reader uses its own observation and session namespace.
+historical; the version-4 reader uses its own observation and session namespace.
 Ranking additionally binds the current user, selected leaf, derived branch, and
 context epoch. Codex identities cannot collide with Claude or normalized imports.
+
+### Execution turns and continued tasks
+
+Codex's `TurnStarted` event uses the legacy wire name `task_started`, with
+`turn_started` as an alias. Both mark an execution turn. The legacy reader
+normalizes them as `turn_boundary`, which preserves the preceding user objective
+for a follow-up such as "continue" after a completed turn. Standard and minimal
+provider context retain that objective as the essential task anchor, and active
+explicit skill requirements still resolve locally.
+
+Execution boundaries continue to divide native load-attribution and recent-error
+windows. A later turn cannot credit a previous emission or borrow its completion
+clock. An independent workflow boundary remains `task_boundary` and stops task
+anchor recovery. A turn start without an earlier substantive user instruction
+does not invent one. Paginated histories retain their existing canonical
+turn/item ownership and continuation behavior.
 
 ### Legacy rollback
 

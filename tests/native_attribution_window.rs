@@ -143,6 +143,7 @@ fn a_regressing_boundary_clock_cannot_reopen_the_previous_window() {
 fn confirmation_cannot_cross_a_user_task_or_resume_boundary() {
     for boundary in [
         user("boundary", Some(300)),
+        event("boundary", Role::System, EventKind::TurnBoundary, Some(300)),
         event("boundary", Role::System, EventKind::TaskBoundary, Some(300)),
         event("boundary", Role::System, EventKind::Resume, Some(300)),
     ] {
@@ -154,6 +155,22 @@ fn confirmation_cannot_cross_a_user_task_or_resume_boundary() {
         ];
         assert!(!windows(&events).contains_key(&id("call")));
     }
+}
+
+#[test]
+fn an_operational_turn_reopens_attribution_without_crediting_an_older_call() {
+    let events = [
+        user("u1", Some(100)),
+        invocation("old", Some(200)),
+        event("ended", Role::System, EventKind::SessionEnd, Some(250)),
+        event("turn", Role::System, EventKind::TurnBoundary, Some(300)),
+        result("old-result", "old", Some(350)),
+        invocation("new", Some(400)),
+        result("new-result", "new", Some(500)),
+    ];
+    let actual = windows(&events);
+    assert!(!actual.contains_key(&id("old")));
+    assert_eq!(actual.get(&id("new")), Some(&window(300, 400, Some(500))));
 }
 
 #[test]

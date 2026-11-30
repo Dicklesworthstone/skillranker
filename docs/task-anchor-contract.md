@@ -30,6 +30,7 @@ This boundary guarantees that:
   - The resolver searches backwards through session events for the most recent substantive user message (`Role::User`, `EventKind::Message`).
   - Intermediate non-message events (tool calls, tool results, assistant responses, compaction markers) are skipped.
   - The search stops if a `TaskBoundary` event is encountered, as a task boundary delineates independent user workflows.
+  - An operational `TurnBoundary` only starts another execution turn. It preserves the user objective for continuations while still separating native load-attribution windows.
   - If a substantive user message is found, it is retained as the task anchor with `AnchorProvenance::HistoricalEvent { event_id }`.
 
 ### Invariant 3: Essential Missing Context Semantics (`missing-task-context`)
