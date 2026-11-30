@@ -95,3 +95,105 @@ Use deterministic lab seeds and bounded timeouts when reproducing intermittent t
     assert!(fallback.excerpt.starts_with("Purpose: Diagnose and repair"));
     assert!(invocation.shutdown());
 }
+
+#[test]
+fn fences_and_indented_examples_do_not_create_skill_passages() {
+    let raw = "Purpose: keep the opening constraint.\n\n## Actual section\nUseful text.\n~~~~markdown\n## Example heading\n~~~\n## Still inside the four-tilde fence\n~~~~\n\t## Tab-indented code\n    ## Four-space code\n\u{a0}## Nonbreaking-space data\n\n## Next section\nReal next section.\n";
+    let (lead, passages, _) = split_heading_passages(raw, 32);
+    assert!(lead.contains("opening constraint"));
+    assert_eq!(passages.len(), 2);
+    assert_eq!(passages[0].heading, "Actual section");
+    assert_eq!(passages[1].heading, "Next section");
+    assert!(passages[0].body.contains("Example heading"));
+    assert!(passages[0].body.contains("Still inside"));
+    assert!(passages[0].body.contains("Tab-indented"));
+    assert!(passages[0].body.contains("Four-space"));
+    assert!(passages[0].body.contains("Nonbreaking-space"));
+}
+
+#[test]
+fn bounded_passage_split_keeps_the_final_sections_without_extra_records() {
+    let raw = "Purpose.\n# One\nFirst.\n## Two\nSecond.\n### Three\nThird.\n";
+    let (_, passages, _) = split_heading_passages(raw, 1);
+    assert_eq!(passages.len(), 1);
+    assert!(passages[0].body.contains("Third."));
+    let (lead, passages, _) = split_heading_passages(raw, 0);
+    assert!(passages.is_empty());
+    assert!(lead.contains("Third."));
+
+    let long = (0..40)
+        .map(|i| format!("## Section {i}\nBody {i}\n"))
+        .collect::<String>();
+    let (_, passages, _) = split_heading_passages(&long, usize::MAX);
+    assert_eq!(
+        passages.len(),
+        skillranker::experiments::MAX_PASSAGES_PER_SKILL
+    );
+    assert!(passages.last().unwrap().body.contains("Body 39"));
+}
+
+#[test]
+fn passage_resources_and_cancellation_are_operational_failures() {
+    use skillranker::experiments::{ExperimentError, select_skill_passage_excerpt_with_budget};
+    use skillranker::roster::retrieval::RetrievalBudget;
+
+    let invocation = ProcessInvocation::enter().unwrap();
+    let cx = invocation.request_cx().unwrap();
+    let raw = "Purpose.\n## Fixes\nDiagnose sanitizer failures without deleting data.";
+    let input = || QueryInput {
+        latest_request: "sanitizer",
+        active_task: "",
+        recent_errors: "",
+    };
+    let too_small = invocation
+        .runtime()
+        .block_on(select_skill_passage_excerpt_with_budget(
+            &cx,
+            &invocation.clock(),
+            "skill",
+            "digest",
+            raw,
+            input(),
+            RetrievalBudget {
+                document_bytes: 1,
+                ..RetrievalBudget::default()
+            },
+        ))
+        .unwrap_err();
+    assert!(matches!(too_small, ExperimentError::EngineFailure(_)));
+    assert_eq!(
+        too_small.kind(),
+        skillranker::output::ErrorKind::RetrievalFailure
+    );
+
+    let invalid = invocation
+        .runtime()
+        .block_on(select_skill_passage_excerpt_with_budget(
+            &cx,
+            &invocation.clock(),
+            "skill",
+            "digest",
+            raw,
+            input(),
+            RetrievalBudget {
+                query_fuel: 0,
+                ..RetrievalBudget::default()
+            },
+        ))
+        .unwrap_err();
+    assert!(matches!(invalid, ExperimentError::InvalidInput(_)));
+
+    invocation.cancel_user(&cx);
+    let cancelled = invocation
+        .runtime()
+        .block_on(select_skill_passage_excerpt(
+            &cx,
+            "skill",
+            "digest",
+            "No headings, but still cancellable.",
+            input(),
+        ))
+        .unwrap_err();
+    assert_eq!(cancelled, ExperimentError::Cancelled);
+    assert!(invocation.shutdown());
+}

@@ -128,6 +128,7 @@ fn describe(
     skill: &AdvisorySkill<'_>,
     description_cap: usize,
     body_cap: usize,
+    excerpt: Option<&BodyExcerpt>,
 ) -> Result<Described, WideError> {
     let redactor = Redactor::default();
     let name = redactor
@@ -136,8 +137,10 @@ fn describe(
     let description = redactor
         .redact_field_excerpt(skill.record.description_full.as_str(), description_cap)
         .map_err(|_| WideError::Redaction)?;
-    let (body, body_redactions) =
-        redacted_head(&redactor, skill.record.body_window.as_str(), body_cap)?;
+    let body_text = excerpt.map_or(skill.record.body_window.as_str(), |value| {
+        value.text.as_str()
+    });
+    let (body, body_redactions) = redacted_head(&redactor, body_text, body_cap)?;
     let redactions = name.redaction_count() + description.redaction_count() + body_redactions;
     // JSON quoting keeps untrusted text as data inside a plain string.
     let mut data = json!({"name": name.as_str(), "description": description.as_str()});
@@ -204,6 +207,28 @@ pub fn build_with_variant<'a>(
     model: &str,
     variant: WireVariant,
 ) -> Result<RerankRequest<'a>, WideError> {
+    build_with_excerpts(roster, shortlist, state, model, variant, &BTreeMap::new())
+}
+
+/// A local passage selected from the exact already authorized skill version.
+/// This is not deserializable input and cannot introduce a candidate or load path.
+#[derive(Clone, Debug)]
+pub struct BodyExcerpt {
+    pub source_content: ContentHash,
+    pub text: crate::context::PrivateText,
+}
+
+/// Evaluation-only excerpt intervention. Missing entries retain the normal
+/// opening excerpt, including every no-match fallback. Overrides must bind to
+/// an actual shortlist member and its immutable source digest.
+pub fn build_with_excerpts<'a>(
+    roster: &'a ResolvedRoster,
+    shortlist: &[SkillId],
+    state: &RenderedContextPayload,
+    model: &str,
+    variant: WireVariant,
+    excerpts: &BTreeMap<SkillId, BodyExcerpt>,
+) -> Result<RerankRequest<'a>, WideError> {
     if shortlist.is_empty() {
         return Err(WideError::NoCandidates);
     }
@@ -218,6 +243,18 @@ pub fn build_with_variant<'a>(
         ResolutionError::Limit => WideError::TooManyCandidates,
         _ => WideError::IneligibleCandidate,
     })?;
+    for (id, excerpt) in excerpts {
+        let skill = options
+            .entries()
+            .values()
+            .find(|skill| skill.binding.id == *id)
+            .ok_or(WideError::IneligibleCandidate)?;
+        if excerpt.source_content != skill.record.source_content
+            || excerpt.text.as_str().chars().count() > BODY_EXCERPT_MAX_SCALARS
+        {
+            return Err(WideError::IneligibleCandidate);
+        }
+    }
     // Older context goes first; excerpts shrink only once it is all gone.
     let mut trimmed = state.clone();
     let mut dropped = 0;
@@ -225,7 +262,14 @@ pub fn build_with_variant<'a>(
         let described = options
             .entries()
             .values()
-            .map(|skill| describe(skill, description_cap, body_cap))
+            .map(|skill| {
+                describe(
+                    skill,
+                    description_cap,
+                    body_cap,
+                    excerpts.get(&skill.binding.id),
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let redactions = described.iter().map(|d| d.redactions).sum();
         loop {

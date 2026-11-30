@@ -55,6 +55,9 @@ pub struct ParsedSkillMetadata {
     pub body_excerpt: PrivateText,
     /// The body's first 700 + 1024 scalars: redact this, then cut the excerpt.
     pub body_window: PrivateText,
+    /// Complete bounded body from the same authorized bytes as the source hash.
+    /// Kept local for evaluation-only passage selection; never serialized wholesale.
+    pub body_full: PrivateText,
     /// Whether the model may automatically invoke this skill (`true` unless disabled).
     pub agent_invocable: bool,
     /// Whether the user can manually invoke this skill (default `true`).
@@ -224,6 +227,7 @@ pub fn parse_skill_metadata(content_bytes: &[u8]) -> Result<ParsedSkillMetadata,
         description_short,
         body_excerpt,
         body_window,
+        body_full: PrivateText::new(body),
         agent_invocable,
         user_invocable,
         usage_kind: fields.usage_kind,

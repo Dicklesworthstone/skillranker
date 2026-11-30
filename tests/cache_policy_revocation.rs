@@ -80,6 +80,7 @@ fn mock_skill_record(name: &str) -> SkillRecord {
         description_short: PrivateText::new(format!("Short {name}")),
         body_excerpt: PrivateText::new(format!("Body excerpt for {name}")),
         body_window: PrivateText::default(),
+        body_full: PrivateText::default(),
         tags: Vec::new(),
         phases: Vec::new(),
         parse_warnings: Vec::new(),

@@ -765,3 +765,179 @@ fn genuine_wire_variants_preserve_fit_bindings_eligibility_and_exact_scores() {
         }
     }
 }
+
+#[test]
+fn evaluated_body_excerpts_are_source_bound_and_keep_the_shortlist_immutable() {
+    use skillranker::context::PrivateText;
+    use skillranker::identity::ContentHash;
+    use skillranker::jev::codec::WireVariant;
+    use skillranker::jev::rerank::{BodyExcerpt, build_with_excerpts};
+
+    let root = tree();
+    let roster = roster_with(&root, &simple(2));
+    let ids = ids(&roster);
+    let state = plain_state();
+    let original = build(&roster, &ids, &state, "jev-latest").unwrap();
+    let unchanged = build_with_excerpts(
+        &roster,
+        &ids,
+        &state,
+        "jev-latest",
+        WireVariant::Canonical,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(original.bytes(), unchanged.bytes());
+
+    let source = roster
+        .advisory()
+        .find(|skill| skill.binding.id == ids[0])
+        .unwrap();
+    let mut excerpts = BTreeMap::from([(
+        ids[0].clone(),
+        BodyExcerpt {
+            source_content: source.record.source_content.clone(),
+            text: PrivateText::new("Relevant authorized passage."),
+        },
+    )]);
+    let varied = build_with_excerpts(
+        &roster,
+        &ids,
+        &state,
+        "jev-latest",
+        WireVariant::Canonical,
+        &excerpts,
+    )
+    .unwrap();
+    assert_eq!(original.shortlist_id(), varied.shortlist_id());
+    assert!(String::from_utf8_lossy(varied.bytes()).contains("Relevant authorized passage."));
+    assert!(!String::from_utf8_lossy(original.bytes()).contains("Relevant authorized passage."));
+    assert_eq!(
+        fs::read_to_string(root.join("skill000.md")).unwrap(),
+        "---\nname: skill000\ndescription: Describes capability 0.\n---\nBody of skill 0.\n"
+    );
+
+    excerpts.get_mut(&ids[0]).unwrap().source_content = ContentHash::from_bytes(b"other revision");
+    assert!(matches!(
+        build_with_excerpts(
+            &roster,
+            &ids,
+            &state,
+            "jev-latest",
+            WireVariant::Canonical,
+            &excerpts,
+        ),
+        Err(WideError::IneligibleCandidate)
+    ));
+    excerpts.get_mut(&ids[0]).unwrap().source_content = source.record.source_content.clone();
+    excerpts.get_mut(&ids[0]).unwrap().text = PrivateText::new("x".repeat(701));
+    assert!(matches!(
+        build_with_excerpts(
+            &roster,
+            &ids,
+            &state,
+            "jev-latest",
+            WireVariant::Canonical,
+            &excerpts,
+        ),
+        Err(WideError::IneligibleCandidate)
+    ));
+    excerpts.get_mut(&ids[0]).unwrap().text = PrivateText::new("bounded");
+    assert!(matches!(
+        build_with_excerpts(
+            &roster,
+            &ids[1..],
+            &state,
+            "jev-latest",
+            WireVariant::Canonical,
+            &excerpts,
+        ),
+        Err(WideError::IneligibleCandidate)
+    ));
+}
+
+#[test]
+fn relevant_passages_beyond_the_opening_window_reach_rerank_without_reading_more_files() {
+    use skillranker::context::PrivateText;
+    use skillranker::experiments::select_skill_passage_excerpt_with_budget;
+    use skillranker::jev::codec::WireVariant;
+    use skillranker::jev::rerank::{BodyExcerpt, build_with_excerpts};
+    use skillranker::roster::retrieval::{QueryInput, RetrievalBudget};
+
+    let root = tree();
+    let raw = format!(
+        "Purpose: diagnose build failures. Never remove user data.\n\n## Overview\n{}\n\n## Sanitizer repair\nAddressSanitizer heap-use-after-free repair: isolate the racing ownership transfer.\nSecret: sk-ant-api03-secretcanaryvalue1234567890abcdef\n",
+        "General background for builds and testing. ".repeat(100),
+    );
+    let roster = roster_with(&root, &[("Repair build failures".into(), raw.clone())]);
+    let skill = roster.advisory().next().unwrap();
+    assert!(
+        !skill
+            .record
+            .body_window
+            .as_str()
+            .contains("heap-use-after-free")
+    );
+    assert!(
+        skill
+            .record
+            .body_full
+            .as_str()
+            .contains("heap-use-after-free")
+    );
+    let before = fs::read(root.join("skill000.md")).unwrap();
+    let invocation = ProcessInvocation::enter().unwrap();
+    let cx = invocation.request_cx().unwrap();
+    let selected = invocation
+        .runtime()
+        .block_on(select_skill_passage_excerpt_with_budget(
+            &cx,
+            &invocation.clock(),
+            skill.binding.id.as_str(),
+            skill.record.source_content.as_str(),
+            skill.record.body_full.as_str(),
+            QueryInput {
+                latest_request: "AddressSanitizer heap-use-after-free",
+                active_task: "",
+                recent_errors: "",
+            },
+            RetrievalBudget::default(),
+        ))
+        .unwrap();
+    assert_eq!(
+        selected.selected_heading.as_deref(),
+        Some("Sanitizer repair")
+    );
+    assert!(selected.excerpt.contains("Never remove user data"));
+    assert!(selected.excerpt_scalars <= 700);
+    assert!(!selected.excerpt.contains("secretcanaryvalue"));
+    let excerpts = BTreeMap::from([(
+        skill.binding.id.clone(),
+        BodyExcerpt {
+            source_content: skill.record.source_content.clone(),
+            text: PrivateText::new(selected.excerpt),
+        },
+    )]);
+    let ordinary = build(
+        &roster,
+        &[skill.binding.id.clone()],
+        &plain_state(),
+        "jev-latest",
+    )
+    .unwrap();
+    let changed = build_with_excerpts(
+        &roster,
+        &[skill.binding.id.clone()],
+        &plain_state(),
+        "jev-latest",
+        WireVariant::Canonical,
+        &excerpts,
+    )
+    .unwrap();
+    assert!(!String::from_utf8_lossy(ordinary.bytes()).contains("heap-use-after-free"));
+    assert!(String::from_utf8_lossy(changed.bytes()).contains("heap-use-after-free"));
+    assert!(!String::from_utf8_lossy(changed.bytes()).contains("secretcanaryvalue"));
+    assert_eq!(ordinary.shortlist_id(), changed.shortlist_id());
+    assert_eq!(fs::read(root.join("skill000.md")).unwrap(), before);
+    assert!(invocation.shutdown());
+}

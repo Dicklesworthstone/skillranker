@@ -119,6 +119,7 @@ impl SkillEntry {
             description_short: metadata.description_short,
             body_excerpt: metadata.body_excerpt,
             body_window: metadata.body_window,
+            body_full: metadata.body_full,
             tags: metadata.tags,
             phases: metadata.phases,
             parse_warnings: metadata.parse_warnings,

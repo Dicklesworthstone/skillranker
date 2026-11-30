@@ -48,6 +48,7 @@ pub const TUI_SCHEMA: &str = "sr.tui.v1";
 pub const EXPERIMENTS_GATE_SCHEMA: &str = "sr.p9_dispositions.v1";
 
 pub const MAX_PASSAGES_PER_SKILL: usize = 32;
+pub const PASSAGE_SELECTION_VERSION: &str = "quill-heading-passages-v2";
 pub const MIN_WATCH_INTERVAL_MS: u64 = 5_000;
 pub const RRF_K: f64 = 60.0;
 
@@ -69,7 +70,7 @@ impl ExperimentError {
         match self {
             Self::InvalidInput(_) | Self::NonTty(_) => ErrorKind::InvalidUsage,
             Self::StaleDigest { .. } => ErrorKind::InvalidConfiguration,
-            Self::EngineFailure(_) => ErrorKind::EmptyRoster,
+            Self::EngineFailure(_) => ErrorKind::RetrievalFailure,
             Self::Cancelled => ErrorKind::Timeout,
         }
     }
@@ -135,32 +136,50 @@ pub fn split_heading_passages(
     max_passages: usize,
 ) -> (String, Vec<SkillPassage>, usize) {
     let redaction = redact_text(raw_body);
-    let clean = redaction.redacted;
-    let secrets_redacted = redaction.total_redactions;
+    let (lead, passages) = split_redacted_passages(&redaction.redacted, max_passages);
+    (lead, passages, redaction.total_redactions)
+}
 
+/// Fenced examples cannot manufacture headings. Once the passage bound is
+/// reached, preserve the rest in the last passage instead of dropping it.
+fn split_redacted_passages(clean: &str, max_passages: usize) -> (String, Vec<SkillPassage>) {
     let mut lead_lines = Vec::new();
     let mut passages = Vec::new();
     let mut current_heading: Option<String> = None;
     let mut current_lines: Vec<&str> = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
 
     for line in clean.lines() {
-        let trimmed = line.trim_start();
-        if (trimmed.starts_with("# ") || trimmed.starts_with("## ") || trimmed.starts_with("### "))
-            && passages.len() < max_passages
-        {
-            if let Some(heading) = current_heading.take() {
-                let body = current_lines.join("\n").trim().to_owned();
-                if !body.is_empty() {
-                    let scalar_count = heading.chars().count() + 2 + body.chars().count();
-                    passages.push(SkillPassage {
-                        passage_index: passages.len(),
-                        heading,
-                        body,
-                        scalar_count,
-                    });
+        // Markdown allows up to three ASCII spaces here. Tabs and other
+        // whitespace begin code/data, not heading or fence syntax.
+        let trimmed = line.trim_start_matches(' ');
+        let indentation = line.len() - trimmed.len();
+        let was_fenced = fence.is_some();
+        if indentation <= 3 {
+            if let Some((marker, length)) = fence {
+                let run = trimmed.chars().take_while(|c| *c == marker).count();
+                if run >= length && trimmed[run..].trim().is_empty() {
+                    fence = None;
                 }
-                current_lines.clear();
+            } else if let Some(marker @ ('`' | '~')) = trimmed.chars().next() {
+                let run = trimmed.chars().take_while(|c| *c == marker).count();
+                if run >= 3 && (marker != '`' || !trimmed[run..].contains('`')) {
+                    fence = Some((marker, run));
+                }
             }
+        }
+        let heading = !was_fenced
+            && fence.is_none()
+            && indentation <= 3
+            && (trimmed.starts_with("# ")
+                || trimmed.starts_with("## ")
+                || trimmed.starts_with("### "));
+        let occupied = passages.len() + usize::from(current_heading.is_some());
+        if heading && occupied < max_passages.min(MAX_PASSAGES_PER_SKILL) {
+            if let Some(heading) = current_heading.take() {
+                push_passage(&mut passages, heading, &current_lines);
+            }
+            current_lines.clear();
             let heading_text = trimmed.trim_start_matches('#').trim().to_owned();
             current_heading = Some(if heading_text.is_empty() {
                 "Section".to_owned()
@@ -174,23 +193,57 @@ pub fn split_heading_passages(
         }
     }
 
-    if let Some(heading) = current_heading.take()
-        && passages.len() < max_passages
-    {
-        let body = current_lines.join("\n").trim().to_owned();
-        if !body.is_empty() {
-            let scalar_count = heading.chars().count() + 2 + body.chars().count();
-            passages.push(SkillPassage {
-                passage_index: passages.len(),
-                heading,
-                body,
-                scalar_count,
-            });
-        }
+    if let Some(heading) = current_heading {
+        push_passage(&mut passages, heading, &current_lines);
     }
-
     let lead = lead_lines.join("\n").trim().to_owned();
-    (lead, passages, secrets_redacted)
+    (lead, passages)
+}
+
+fn push_passage(passages: &mut Vec<SkillPassage>, heading: String, lines: &[&str]) {
+    let body = lines.join("\n").trim().to_owned();
+    if !body.is_empty() {
+        let scalar_count = heading.chars().count() + 2 + body.chars().count();
+        passages.push(SkillPassage {
+            passage_index: passages.len(),
+            heading,
+            body,
+            scalar_count,
+        });
+    }
+}
+
+fn passage_checkpoint(
+    cx: &Cx,
+    clock: Option<&crate::runtime::EntryClock>,
+) -> Result<(), ExperimentError> {
+    cx.checkpoint().map_err(|_| ExperimentError::Cancelled)?;
+    if let Some(clock) = clock {
+        clock
+            .admit_new_work()
+            .map_err(|_| ExperimentError::Cancelled)?;
+    }
+    Ok(())
+}
+
+fn passage_engine_error(error: frankensearch_quill::QuillIndexError) -> ExperimentError {
+    use frankensearch_quill::QuillIndexError;
+    match error {
+        QuillIndexError::Cancelled { .. } => ExperimentError::Cancelled,
+        QuillIndexError::QueryFuelExhausted { .. } => {
+            ExperimentError::EngineFailure("query fuel exhausted".into())
+        }
+        _ => ExperimentError::EngineFailure("bounded passage query failed".into()),
+    }
+}
+
+fn redacted_prefix(text: &str, cap: usize) -> String {
+    let end = text
+        .char_indices()
+        .nth(cap)
+        .map_or(text.len(), |(at, _)| at);
+    let end = crate::privacy::redaction::redacted_head_end(text, end, end);
+    text[..end].to_owned()
 }
 
 /// Select the best heading-delimited passage within a chosen skill using Quill
@@ -206,12 +259,75 @@ pub async fn select_skill_passage_excerpt(
     raw_body: &str,
     query_input: QueryInput<'_>,
 ) -> Result<PassageSelectionResult, ExperimentError> {
-    let max_budget = RERANK_BODY_EXCERPT_SCALARS.max();
-    let redaction_full = redact_text(raw_body);
-    let default_opening = truncate_scalars(redaction_full.redacted.trim(), max_budget);
+    select_passage(
+        cx,
+        None,
+        skill_id,
+        content_hash,
+        raw_body,
+        query_input,
+        RetrievalBudget::default(),
+    )
+    .await
+}
 
-    let (lead, passages, secrets_redacted) =
-        split_heading_passages(raw_body, MAX_PASSAGES_PER_SKILL);
+/// Production evaluation boundary. The caller divides aggregate query fuel
+/// over the actual shortlist; every selected skill shares the invocation clock.
+pub async fn select_skill_passage_excerpt_with_budget(
+    cx: &Cx,
+    clock: &crate::runtime::EntryClock,
+    skill_id: &str,
+    content_hash: &str,
+    raw_body: &str,
+    query_input: QueryInput<'_>,
+    budget: RetrievalBudget,
+) -> Result<PassageSelectionResult, ExperimentError> {
+    select_passage(
+        cx,
+        Some(clock),
+        skill_id,
+        content_hash,
+        raw_body,
+        query_input,
+        budget,
+    )
+    .await
+}
+
+async fn select_passage(
+    cx: &Cx,
+    clock: Option<&crate::runtime::EntryClock>,
+    skill_id: &str,
+    content_hash: &str,
+    raw_body: &str,
+    query_input: QueryInput<'_>,
+    budget: RetrievalBudget,
+) -> Result<PassageSelectionResult, ExperimentError> {
+    passage_checkpoint(cx, clock)?;
+    let cap = RetrievalBudget::default();
+    if raw_body.len() > crate::roster::frontmatter::MAX_SKILL_FILE_BYTES
+        || budget.query_fuel == 0
+        || budget.query_fuel > cap.query_fuel
+        || budget.scribe_bytes == 0
+        || budget.scribe_bytes > cap.scribe_bytes
+        || budget.delta_bytes == 0
+        || budget.delta_bytes > cap.delta_bytes
+        || budget.document_bytes == 0
+        || budget.document_bytes > cap.document_bytes
+    {
+        return Err(ExperimentError::InvalidInput(
+            "passage input or budget exceeds its bounds".into(),
+        ));
+    }
+    let max_budget = RERANK_BODY_EXCERPT_SCALARS.max();
+    let redaction_full = Redactor::default()
+        .redact_field(raw_body)
+        .map_err(|_| ExperimentError::EngineFailure("full body redaction failed".into()))?;
+    passage_checkpoint(cx, clock)?;
+    let default_opening = redacted_prefix(redaction_full.as_str().trim(), max_budget);
+
+    let (lead, passages) = split_redacted_passages(redaction_full.as_str(), MAX_PASSAGES_PER_SKILL);
+    let secrets_redacted = redaction_full.redaction_count();
     if passages.is_empty() {
         let excerpt_scalars = default_opening.chars().count();
         return Ok(PassageSelectionResult {
@@ -229,8 +345,11 @@ pub async fn select_skill_passage_excerpt(
         });
     }
 
-    let compiled = compile_query(cx, query_input)
-        .map_err(|e| ExperimentError::EngineFailure(e.to_string()))?;
+    let compiled = compile_query(cx, query_input).map_err(|error| match error {
+        crate::roster::retrieval::QueryCompileError::Cancelled => ExperimentError::Cancelled,
+        _ => ExperimentError::EngineFailure("passage query compilation failed".into()),
+    })?;
+    passage_checkpoint(cx, clock)?;
     let Some(literal_query) = compiled.query else {
         let excerpt_scalars = default_opening.chars().count();
         return Ok(PassageSelectionResult {
@@ -248,7 +367,6 @@ pub async fn select_skill_passage_excerpt(
         });
     };
 
-    let budget = RetrievalBudget::default();
     let config = QuillConfig {
         scribe_shard_budget_bytes: budget.scribe_bytes,
         delta_budget_bytes: budget.delta_bytes,
@@ -259,26 +377,44 @@ pub async fn select_skill_passage_excerpt(
         max_visibility_lag_ms: u64::MAX,
         ..QuillConfig::default()
     };
-    let index = QuillIndex::in_memory(config)
-        .map_err(|_| ExperimentError::EngineFailure("index init".into()))?;
+    let index = QuillIndex::in_memory(config).map_err(passage_engine_error)?;
 
     let mut docs = Vec::with_capacity(passages.len());
+    let mut document_bytes = 0usize;
     for p in &passages {
+        passage_checkpoint(cx, clock)?;
         let doc_id = format!("p-{:04}", p.passage_index);
+        document_bytes =
+            document_bytes.saturating_add(doc_id.len() + p.body.len() + p.heading.len());
+        if document_bytes > budget.document_bytes {
+            return Err(ExperimentError::EngineFailure(
+                "passage document budget exhausted".into(),
+            ));
+        }
         docs.push(IndexableDocument::new(doc_id, p.body.clone()).with_title(p.heading.clone()));
     }
     index
         .index_documents(cx, &docs)
         .await
-        .map_err(|_| ExperimentError::EngineFailure("index passages".into()))?;
-    index
-        .commit(cx)
-        .await
-        .map_err(|_| ExperimentError::EngineFailure("commit passages".into()))?;
+        .map_err(passage_engine_error)?;
+    passage_checkpoint(cx, clock)?;
+    index.commit(cx).await.map_err(passage_engine_error)?;
+    passage_checkpoint(cx, clock)?;
 
     let page = index
         .search_paginated(cx, literal_query.as_str(), passages.len(), 0, false)
-        .map_err(|_| ExperimentError::EngineFailure("search passages".into()))?;
+        .map_err(passage_engine_error)?;
+    passage_checkpoint(cx, clock)?;
+    if !page.diagnostics.is_empty()
+        || page.total_count.is_some()
+        || page.doc_count != passages.len() as u64
+        || page.hits.len() > passages.len()
+        || page.hits.iter().any(|hit| !hit.score.is_finite())
+    {
+        return Err(ExperimentError::EngineFailure(
+            "invalid passage search result".into(),
+        ));
+    }
 
     let Some(top_hit) = page.hits.first() else {
         let excerpt_scalars = default_opening.chars().count();
@@ -308,13 +444,17 @@ pub async fn select_skill_passage_excerpt(
 
     // Preserve a bounded lead/purpose prefix (up to 180 scalars) plus the selected heading passage
     // inside the same 700-scalar budget.
-    let composed = if lead.is_empty() {
+    let prefix = if lead.is_empty() && idx > 0 {
+        redacted_prefix(redaction_full.as_str().trim(), 180)
+    } else {
+        redacted_prefix(&lead, 180)
+    };
+    let composed = if prefix.is_empty() {
         format!("## {}\n{}", chosen.heading, chosen.body)
     } else {
-        let bounded_lead = truncate_scalars(&lead, 180);
-        format!("{bounded_lead}\n\n## {}\n{}", chosen.heading, chosen.body)
+        format!("{prefix}\n\n## {}\n{}", chosen.heading, chosen.body)
     };
-    let excerpt = truncate_scalars(&composed, max_budget);
+    let excerpt = redacted_prefix(&composed, max_budget);
     let excerpt_scalars = excerpt.chars().count();
 
     Ok(PassageSelectionResult {
