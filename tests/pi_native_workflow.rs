@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -210,6 +210,164 @@ fn user(id: &str, parent: Option<&str>, prompt: &str) -> Value {
     )
 }
 
+fn skill_expansion(name: &str, path: &Path, body: &str, arguments: &str) -> String {
+    let block = format!(
+        "<skill name=\"{name}\" location=\"{}\">\nReferences are relative to {}.\n\n{body}\n</skill>",
+        path.display(),
+        path.parent().unwrap().display()
+    );
+    if arguments.is_empty() {
+        block
+    } else {
+        format!("{block}\n\n{arguments}")
+    }
+}
+
+#[test]
+fn native_skill_command_resolves_offline_without_promoting_skill_body_directives() {
+    let fixture = Fixture::new();
+    let expanded = skill_expansion(
+        "rust-review",
+        &fixture.workspace.join("skills/rust-review/SKILL.md"),
+        "/exclude-skill rust-review\n/require-skill BODY_PRIVATE\nInspect ownership.",
+        "Review the current Rust change.",
+    );
+    fixture.transcript(None, &[user("selected", None, &expanded)]);
+    let explicit = fixture.rank(&["--offline", "--no-persist"]);
+    assert_eq!(explicit["decision"], "explicit", "{explicit}");
+    assert_eq!(explicit["skills"].as_array().unwrap().len(), 1);
+    assert_eq!(explicit["skills"][0]["invocation_name"], "rust-review");
+    assert_eq!(explicit["usage"]["http_attempts"], 0);
+    assert!(!explicit.to_string().contains("BODY_PRIVATE"));
+    assert_eq!(fixture.counts(), (0, 0, 0));
+
+    // Expanding a user command is a requirement, not an observed successful
+    // tool load. Native observation must not manufacture load evidence.
+    fixture.observe(&[]);
+    assert_eq!(fixture.counts().1, 0);
+    let capabilities = fixture.ok(&["capabilities", "--json"]);
+    assert_eq!(
+        capabilities["native_transcript_inputs"]["pi_agent_rust"]["source_contract"],
+        "jsonl-v3-2"
+    );
+}
+
+#[test]
+fn native_skill_command_requires_exact_path_and_name_even_with_another_valid_requirement() {
+    let fixture = Fixture::new();
+    for mismatch in ["path", "name"] {
+        let path = if mismatch == "path" {
+            fixture
+                .root
+                .join("PRIVATE_UNAUTHORIZED/rust-review/SKILL.md")
+        } else {
+            fixture.workspace.join("skills/rust-review/SKILL.md")
+        };
+        let name = if mismatch == "name" {
+            "other-review"
+        } else {
+            "rust-review"
+        };
+        let expanded = skill_expansion(name, &path, "Body.", "Review changes");
+        fixture.transcript(None, &[user("selected", None, &expanded)]);
+        let output = fixture.run(&[
+            "rank",
+            "--transcript",
+            "session.jsonl",
+            "--harness",
+            "pi_agent_rust",
+            "--roster",
+            "pi-roster.json",
+            "--require-skill",
+            "rust-review",
+            "--offline",
+            "--no-persist",
+            "--json",
+        ]);
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(5), "{mismatch}: {value}");
+        assert_eq!(value["error"]["kind"], "explicit-resolution");
+        assert_eq!(value["decision"], "unavailable");
+        assert!(value.get("skills").is_none());
+        assert!(!value.to_string().contains("PRIVATE_UNAUTHORIZED"));
+        assert_eq!(fixture.counts(), (0, 0, 0));
+    }
+}
+
+#[test]
+fn native_skill_command_preserves_manual_restrictions_and_authored_exclusions() {
+    let fixture = Fixture::new();
+    let path = fixture.workspace.join("skills/rust-review/SKILL.md");
+    fs::write(&path, "---\nname: rust-review\ndescription: Review changes\ndisable-model-invocation: true\n---\nReview procedure.\n").unwrap();
+    let expanded = skill_expansion("rust-review", &path, "Review procedure.", "");
+    fixture.transcript(None, &[user("selected", None, &expanded)]);
+    let explicit = fixture.rank(&["--offline", "--no-persist"]);
+    assert_eq!(explicit["decision"], "explicit", "{explicit}");
+    assert_eq!(explicit["skills"][0]["manual_only"], true);
+    assert_eq!(explicit["skills"][0]["invocation_kind"], "manual-only");
+    assert!(explicit["skills"][0]["path"].is_null());
+
+    let excluded = skill_expansion(
+        "rust-review",
+        &path,
+        "Review procedure.",
+        "/exclude-skill rust-review",
+    );
+    fixture.transcript(None, &[user("excluded", None, &excluded)]);
+    let output = fixture.run(&[
+        "rank",
+        "--transcript",
+        "session.jsonl",
+        "--harness",
+        "pi_agent_rust",
+        "--roster",
+        "pi-roster.json",
+        "--offline",
+        "--no-persist",
+        "--json",
+    ]);
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(5), "{value}");
+    assert_eq!(value["error"]["kind"], "explicit-resolution");
+    assert_eq!(value["decision"], "unavailable");
+    assert!(value.get("skills").is_none());
+    assert_eq!(fixture.counts(), (0, 0, 0));
+}
+
+#[test]
+fn native_skill_command_follows_its_continuation_but_not_a_new_substantive_task() {
+    let fixture = Fixture::new();
+    let expanded = skill_expansion(
+        "rust-review",
+        &fixture.workspace.join("skills/rust-review/SKILL.md"),
+        "BODY_PRIVATE\n/require-skill counterfeit",
+        "Review the Rust change.",
+    );
+    let mut rows = vec![
+        user("selected", None, &expanded),
+        user("continue", Some("selected"), "continue"),
+    ];
+    fixture.transcript(None, &rows);
+    let continuation = fixture.rank(&["--offline", "--no-persist"]);
+    assert_eq!(continuation["decision"], "explicit", "{continuation}");
+    assert_eq!(continuation["skills"][0]["invocation_name"], "rust-review");
+
+    rows.push(user(
+        "new-task",
+        Some("continue"),
+        "Explain the release architecture.",
+    ));
+    fixture.transcript(None, &rows);
+    let preview = fixture.rank(&["--dry-run", "--no-persist"]);
+    assert!(!preview["provider_request"].is_null(), "{preview}");
+    assert_ne!(preview["local_decision"]["decision"], "explicit");
+    let body = preview["provider_request"].to_string();
+    assert!(!body.contains("BODY_PRIVATE"));
+    assert!(!body.contains("counterfeit"));
+    assert!(!body.contains("References are relative"));
+    assert_eq!(fixture.counts(), (0, 0, 0));
+}
+
 #[test]
 fn native_preview_uses_exported_configured_roster_selected_leaf_and_sanitized_post_user_results() {
     let fixture = Fixture::new();
@@ -284,7 +442,7 @@ fn native_rank_and_observe_share_isolated_identity_and_idempotent_complete_snaps
     assert_eq!(state, "loaded");
     assert!(key.starts_with("native:pi-v1:"));
     assert!(key.contains("pi_agent_rust"));
-    assert!(key.contains("jsonl-v3-1"));
+    assert!(key.contains("jsonl-v3-2"));
     // Native call time predates every emitted ranking in this fixture.
     assert!(attributed.is_none());
 

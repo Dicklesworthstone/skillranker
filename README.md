@@ -836,6 +836,16 @@ the supplied manifest's authorized skill files. The
 [Pi Rust input guide](docs/adapter-pi-rust-v3.md) shows how to prepare the manifest
 from a local roster snapshot without calculating internal IDs.
 
+Native `/skill:name` requests resolve locally from Pi's persisted expansion,
+including with `--offline`. The selected name and exact file must match the
+authorized roster; exclusions, manual-only restrictions, and unresolved-target
+errors use the same explicit-resolution rules as other skill requests. The
+expanded skill body is treated as library content, so directive-like text inside
+it cannot become a user requirement. Only the selected-name label and your
+trailing arguments enter user context; wrapper paths remain local. A selection
+applies to that request or its proven continuation and does not itself count as
+an observed skill load.
+
 The reader follows the active leaf's actual parent chain, handles compaction and
 durable rewind, and associates tool results with their calls. Thinking, media,
 and previous non-user SkillRanker advice are omitted. A complete bounded snapshot

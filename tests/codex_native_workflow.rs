@@ -854,7 +854,7 @@ fn native_skill_picker_does_not_fall_back_to_a_matching_name_or_another_file() {
         assert_eq!(output.status.code(), Some(5), "{variant}: {value}");
         assert_eq!(value["decision"], "unavailable");
         assert_eq!(value["error"]["kind"], "explicit-resolution");
-        assert_eq!(value["skills"], json!([]));
+        assert!(value.get("skills").is_none());
         assert!(!value.to_string().contains("PRIVATE_UNAUTHORIZED"));
         assert_eq!(fixture.counts(), (0, 0, 0));
     }
@@ -896,8 +896,9 @@ fn native_skill_picker_respects_manual_only_and_explicit_exclusions() {
     ]);
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(output.status.code(), Some(5), "{value}");
+    assert_eq!(value["decision"], "unavailable");
     assert_eq!(value["error"]["kind"], "explicit-resolution");
-    assert_eq!(value["skills"], json!([]));
+    assert!(value.get("skills").is_none());
     assert_eq!(fixture.counts(), (0, 0, 0));
 }
 

@@ -16,6 +16,7 @@ use crate::context::{
 use crate::identity::{BranchId, ContextEpoch, EventId, HarnessId, SessionId, ToolCallId};
 use crate::limits::ONE_TRANSCRIPT_RECORD_BYTES;
 use crate::output::ErrorKind;
+use crate::roster::{InvocationName, LocalPath};
 use crate::runtime::{ProcessInvocation, RuntimeError};
 use asupersync::Cx;
 use nix::fcntl::{OFlag, open};
@@ -28,8 +29,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
 pub const HARNESS_ID: &str = "pi_agent_rust";
-pub const CONTRACT_VERSION: &str = "jsonl-v3-1";
-pub const PARSER_VERSION: u32 = 1;
+pub const CONTRACT_VERSION: &str = "jsonl-v3-2";
+pub const PARSER_VERSION: u32 = 2;
 
 /// Persisted native IDs must not collide with another harness using the same
 /// opaque session name. Rank and observe share this framing; source event IDs
@@ -47,8 +48,19 @@ pub(crate) fn ledger_session_id(workspace: &Path, session: &str) -> String {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PiSkillSelection {
+    pub event_id: EventId,
+    pub name: PrivateText,
+    /// An inert local target, resolved only against an authorized roster.
+    pub path: LocalPath,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PiSnapshot {
     pub context: NormalizedContext,
+    /// Explicit native expansions on retained user events. These are user
+    /// requirements, never successful-load or rendered-version evidence.
+    pub skill_selections: Vec<PiSkillSelection>,
     pub cursor: JsonlCursor,
     pub incomplete_tail: bool,
     pub truncated_history: bool,
@@ -395,6 +407,7 @@ fn parse_window(
         None
     };
     let mut events = Vec::new();
+    let mut skill_selections = Vec::new();
     let mut attachments = BTreeMap::new();
     let mut checkpoints = BTreeMap::new();
     let mut last_compaction = None;
@@ -463,8 +476,19 @@ fn parse_window(
         for event in &mut expanded.events {
             event.branch_id.clone_from(&branch);
         }
+        if retained {
+            skill_selections.extend(expanded.skill_selection);
+        }
         events.extend(expanded.events);
     }
+    // Rewinds erase earlier user bodies in place. A sidecar must not retain
+    // hidden selection authority after its originating user event is retired.
+    let retained_users: BTreeSet<_> = events
+        .iter()
+        .filter(|event| event.role == Role::User && event.kind == EventKind::Message)
+        .filter_map(|event| event.event_id.clone())
+        .collect();
+    skill_selections.retain(|selection| retained_users.contains(&selection.event_id));
     let current = events
         .iter()
         .rev()
@@ -523,6 +547,7 @@ fn parse_window(
         .map_err(|_| PiError::InvalidGraph)?;
     Ok(PiSnapshot {
         context,
+        skill_selections,
         cursor: JsonlCursor {
             kind,
             identity: FileIdentity::new(0, 0),
@@ -620,6 +645,7 @@ fn erase_body(event: &mut NormalizedEvent) {
 
 struct ExpandedEntry {
     events: Vec<NormalizedEvent>,
+    skill_selection: Option<PiSkillSelection>,
     attachments_omitted: bool,
     essential_attachment_missing: bool,
 }
@@ -640,6 +666,7 @@ fn normalize_entry(entry: &Entry) -> Result<ExpandedEntry, PiError> {
     let mut omitted = false;
     let mut essential = false;
     let mut calls = Vec::new();
+    let mut skill_selection = None;
     match field(&entry.record, "type")? {
         "message" => {
             let message = entry.record.get("message").ok_or(PiError::InvalidField)?;
@@ -655,6 +682,17 @@ fn normalize_entry(entry: &Entry) -> Result<ExpandedEntry, PiError> {
                     };
                     let content = message.get("content").ok_or(PiError::InvalidField)?;
                     let (text, has_media, tool_calls) = content_blocks(content, event.role)?;
+                    let text = if event.role == Role::User {
+                        match project_skill_expansion(&text, &entry.id)? {
+                            Some((projected, selection)) => {
+                                skill_selection = Some(selection);
+                                projected
+                            }
+                            None => text,
+                        }
+                    } else {
+                        text
+                    };
                     omitted = has_media;
                     event.text = clean_text(event.role, &text);
                     essential = has_media && event.text.as_str().trim().is_empty();
@@ -771,9 +809,84 @@ fn normalize_entry(entry: &Entry) -> Result<ExpandedEntry, PiError> {
     }
     Ok(ExpandedEntry {
         events,
+        skill_selection,
         attachments_omitted: omitted,
         essential_attachment_missing: essential,
     })
+}
+
+/// Pi's pinned `/skill:name` expansion wraps a file body in the persisted user
+/// message. Its body is resource content, not additional user directives. Keep
+/// only the selected name and the user's trailing arguments in authoritative
+/// prose; its exact target stays local and is never opened here.
+fn project_skill_expansion(
+    text: &str,
+    event_id: &EventId,
+) -> Result<Option<(String, PiSkillSelection)>, PiError> {
+    const PREFIX: &str = "<skill name=\"";
+    if !text.starts_with(PREFIX) {
+        return Ok(None);
+    }
+    let (header, content) = text.split_once('\n').ok_or(PiError::InvalidField)?;
+    let fields = header
+        .strip_prefix(PREFIX)
+        .and_then(|header| header.strip_suffix("\">"))
+        .ok_or(PiError::InvalidField)?;
+    let (name, path) = fields
+        .split_once("\" location=\"")
+        .ok_or(PiError::InvalidField)?;
+    if name.len() > crate::identity::MAX_ID_BYTES || path.len() > crate::privacy::MAX_ROOT_BYTES {
+        return Err(PiError::LimitExceeded);
+    }
+    InvocationName::new(name).map_err(|_| PiError::InvalidField)?;
+    if name.contains('"')
+        || !path.starts_with('/')
+        || !path.ends_with("/SKILL.md")
+        || path.chars().any(|ch| ch.is_control() || ch == '"')
+        || path
+            .split('/')
+            .skip(1)
+            .any(|component| component.is_empty() || matches!(component, "." | ".."))
+    {
+        return Err(PiError::InvalidField);
+    }
+    let parent = Path::new(path)
+        .parent()
+        .and_then(Path::to_str)
+        .ok_or(PiError::InvalidField)?;
+    let prefix = format!("References are relative to {parent}.\n\n");
+    let body = content.strip_prefix(&prefix).ok_or(PiError::InvalidField)?;
+    // The upstream wrapper does not escape its file body or arguments. More
+    // than one close marker cannot establish which text was authored after the
+    // expansion. Reject it instead of promoting embedded body text to authority.
+    if body.match_indices("</skill>").count() != 1 {
+        return Err(PiError::InvalidField);
+    }
+    let (_, trailing) = body.split_once("\n</skill>").ok_or(PiError::InvalidField)?;
+    let arguments = if trailing.is_empty() {
+        ""
+    } else {
+        trailing
+            .strip_prefix("\n\n")
+            .filter(|arguments| !arguments.is_empty())
+            .ok_or(PiError::InvalidField)?
+    };
+    let mut projected = format!(
+        "Selected skill: {}",
+        serde_json::to_string(name).expect("string encoding")
+    );
+    if !arguments.is_empty() {
+        projected.push_str("\n\n");
+        projected.push_str(arguments);
+    }
+    Ok(Some((
+        projected,
+        PiSkillSelection {
+            event_id: event_id.clone(),
+            name: PrivateText::new(name),
+            path: LocalPath::new(Path::new(path).to_owned()),
+        },
+    )))
 }
 
 fn content_blocks(content: &Value, role: Role) -> Result<(String, bool, Vec<ToolEvent>), PiError> {

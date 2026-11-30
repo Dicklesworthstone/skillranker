@@ -83,6 +83,8 @@ through the GitHub connector on 2026-11-30 UTC:
 | [Pi Rust repository](https://github.com/Dicklesworthstone/pi_agent_rust/tree/d5aa51f923a48037f294cd2071fb665c7515fb5e) | `d5aa51f923a48037f294cd2071fb665c7515fb5e` | Source revision inspected |
 | [src/session.rs](https://github.com/Dicklesworthstone/pi_agent_rust/blob/d5aa51f923a48037f294cd2071fb665c7515fb5e/src/session.rs) | Git blob `7a74cd51140d0ddf7a40559629dc317aa5ed79da` | `SESSION_VERSION`, `SessionHeader`, `SessionEntry`, `SessionMessage`, `EntryBase`, `CompactionEntry`, `BranchSummaryEntry`; loader and active-path semantics |
 | [src/model.rs](https://github.com/Dicklesworthstone/pi_agent_rust/blob/d5aa51f923a48037f294cd2071fb665c7515fb5e/src/model.rs) | Git blob `ee59ac157e01722cb60ff8634e4f8b3c93b042b8` | `UserContent`, `ContentBlock`, `ToolCall`, assistant and tool-result messages |
+| [src/resources.rs](https://github.com/Dicklesworthstone/pi_agent_rust/blob/d5aa51f923a48037f294cd2071fb665c7515fb5e/src/resources.rs) | Git blob `ddc07fbb65091e4cf6d8f5c9ecd608f51b748ecf` | `ResourceLoader::expand_input` and the exact `/skill:name` expansion framing |
+| [src/main.rs](https://github.com/Dicklesworthstone/pi_agent_rust/blob/d5aa51f923a48037f294cd2071fb665c7515fb5e/src/main.rs) and [src/interactive/agent.rs](https://github.com/Dicklesworthstone/pi_agent_rust/blob/d5aa51f923a48037f294cd2071fb665c7515fb5e/src/interactive/agent.rs) | Same pinned revision | Expanded text becomes the submitted user content; the authored keyword source remains separate |
 
 The load behavior was checked in `open_jsonl_blocking_with_entry_limit`,
 `finalize_normalized_loaded_entries`, `resolve_loaded_leaf_id`, and
@@ -136,9 +138,13 @@ that the native tool ran twice or that lifetime observation totals are unique
 native executions.
 
 This is adapter-derived provenance under native adapter `pi_agent_rust`, version
-`jsonl-v3-1`; it is not a Pi-authored branch label. Session identity and workspace
+`jsonl-v3-2`; it is not a Pi-authored branch label. Session identity and workspace
 remain independent parts of the durable identity. An arbitrary `--branch` value
 cannot repair missing source proof.
+
+Earlier contract-version rows remain historical. The version-2 parser uses its
+own native observation and session namespace so earlier interpretations of
+expanded user text cannot be reused as current selection or loaded-state proof.
 
 `PiSnapshot.attribution_complete` is false for a byte/record window or incomplete
 final line. Such snapshots carry no derived branch ID. Callers must refuse native
@@ -208,6 +214,40 @@ cache identity, and retained ranking identity. Compaction summaries are system
 context in the provider projection while their original local events retain
 epoch-boundary semantics.
 
+### Explicit native skill commands
+
+Pi expands `/skill:name args` into a leading `<skill name="..." location="...">`
+wrapper containing the skill body, followed by the user's arguments. SkillRanker
+recognizes that exact bounded expansion on a native user message. Its normalized
+user text contains a quoted selection label and the trailing user arguments;
+the imported skill body and private wrapper paths are omitted. Consequently,
+`/require-skill` or `/exclude-skill` lines inside the skill body do not acquire
+user authority, while the same directives in trailing user arguments retain
+their normal meaning.
+
+The selected invocation name and exact absolute `SKILL.md` path stay in a local
+sidecar tied to the native user event. Parsing never opens or canonicalizes the
+selected path. Ranking matches both values against the independently authorized
+supplied roster and uses the existing local explicit-resolution path, including
+offline mode. It never substitutes another same-named file. Missing or mismatched
+selections withhold the whole explicit result, even when another CLI requirement
+resolves. Manual-only restrictions, user exclusions, and final roster/content
+revalidation still apply.
+
+A selection applies to its current request or proven terse-continuation anchor.
+A new substantive task does not inherit it. Sibling branches, compaction, and
+rewinds cannot retain selection authority from retired user events. The wrapper
+is a user requirement, not independent successful-load or rendered-version
+evidence; `observe` does not record a load merely because an expansion appeared.
+
+Only a leading, completely framed expansion is recognized. Quoted or fenced
+examples and non-user messages do not select a skill. The native wrapper does
+not escape skill bodies or arguments, so embedded or multiple `</skill>` markers
+are ambiguous and refused. Malformed headers, mismatched reference directories,
+relative or traversing paths, and oversized names or paths are also refused.
+The decoder does not search arbitrary surrounding text or attachment content
+for embedded selection wrappers.
+
 ## Bounds and file consistency
 
 Ranking reads the header plus at most a 2 MiB native transcript window;
@@ -241,4 +281,7 @@ header-only branch switches, safe-file opening, and exact source selection.
 conversion, selected-branch previews, post-user tool privacy, native/Claude
 storage isolation, same-leaf retries, later-leaf rank identity, repeated
 observation, exact-content reference reuse, compaction epochs, fail-closed
-inputs, and normalized Pi compatibility.
+inputs, and normalized Pi compatibility. Native skill-command cases cover exact
+private selections, inert skill-body directives, retained user arguments,
+offline and manual-only resolution, conflicting exclusions, wrong names/paths,
+continuations, new tasks, and the absence of invented load observations.

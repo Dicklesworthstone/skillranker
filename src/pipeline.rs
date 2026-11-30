@@ -114,6 +114,35 @@ fn visibility_label(visibility: &Visibility) -> &'static str {
 /// directories, never the process PATH or anything the workspace supplies.
 const TRUSTED_TOOL_ROOTS: [&str; 3] = ["/usr/local/bin", "/usr/bin", "/bin"];
 
+/// A native user selection names one inert local target. Adapters retain the
+/// source event so only the current request or its continuation anchor can
+/// require it; the authorized roster supplies all loading authority.
+struct NativeSkillRequirement {
+    event_id: crate::identity::EventId,
+    name: PrivateText,
+    path: crate::roster::LocalPath,
+}
+
+impl From<crate::context::codex::CodexSkillSelection> for NativeSkillRequirement {
+    fn from(selection: crate::context::codex::CodexSkillSelection) -> Self {
+        Self {
+            event_id: selection.event_id,
+            name: selection.name,
+            path: selection.path,
+        }
+    }
+}
+
+impl From<crate::context::pi::PiSkillSelection> for NativeSkillRequirement {
+    fn from(selection: crate::context::pi::PiSkillSelection) -> Self {
+        Self {
+            event_id: selection.event_id,
+            name: selection.name,
+            path: selection.path,
+        }
+    }
+}
+
 /// Parameters for running the ranking pipeline.
 #[derive(Clone, Debug)]
 pub struct RankArgs {
@@ -1518,7 +1547,7 @@ async fn rank_once(
     let mut transcript_windowed = false;
     let mut transcript_gaps = false;
     let mut native_selected_leaf = None;
-    let mut native_skill_selections = Vec::new();
+    let mut native_skill_selections: Vec<NativeSkillRequirement> = Vec::new();
     let mut native_resolved_branch: Option<crate::context::ActiveBranch> = None;
     let mut normalized_context = match source_selection.target() {
         SourceTarget::NormalizedFile(path) => {
@@ -1605,6 +1634,11 @@ async fn rank_once(
             }
             transcript_gaps = snapshot.missing_tool_counterpart;
             native_selected_leaf = snapshot.cursor.last_event_id;
+            native_skill_selections = snapshot
+                .skill_selections
+                .into_iter()
+                .map(Into::into)
+                .collect();
             snapshot.context
         }
         SourceTarget::CodexTranscript(path) => {
@@ -1637,7 +1671,11 @@ async fn rank_once(
             }
             transcript_gaps = snapshot.missing_tool_counterpart;
             native_selected_leaf = snapshot.cursor.last_event_id;
-            native_skill_selections = snapshot.skill_selections;
+            native_skill_selections = snapshot
+                .skill_selections
+                .into_iter()
+                .map(Into::into)
+                .collect();
             snapshot.context
         }
         SourceTarget::ClaudeTranscript(path) => {
@@ -2001,7 +2039,7 @@ async fn rank_once(
             ));
         }
     };
-    // Native picker selections bind a specific file, not just a name. Keep
+    // Native skill selections bind a specific file, not just a name. Keep
     // them private until the supplied roster is loaded; only the actual
     // current request and its proven continuation anchor carry this authority.
     let selected_skill_requirements: Vec<_> = native_skill_selections
@@ -3891,9 +3929,8 @@ async fn rank_once(
     if let Some(evidence) = progress.stage_evidence.as_mut() {
         for passage in &mut evidence.passages {
             passage.rerank_body_cap = Some(rerank_builder.trimming().body_cap);
-            passage.selected_passage_included =
-                passage.rerank_body_cap.is_some_and(|cap| cap > 0)
-                    && passage.selection_mode == "quill-heading-passage";
+            passage.selected_passage_included = passage.rerank_body_cap.is_some_and(|cap| cap > 0)
+                && passage.selection_mode == "quill-heading-passage";
         }
     }
 
