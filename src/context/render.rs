@@ -73,7 +73,7 @@ pub fn retrieval_error_context(
         .filter(|(_, event)| {
             matches!(
                 (event.kind, event.role),
-                (EventKind::ToolInvocation, Role::Assistant)
+                (EventKind::ToolInvocation, Role::Assistant | Role::Tool)
                     | (EventKind::ToolResult, Role::Tool)
                     | (EventKind::Message, Role::Assistant | Role::Tool)
             )

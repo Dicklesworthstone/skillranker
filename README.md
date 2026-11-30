@@ -997,8 +997,15 @@ shortlist invalidates the in-flight result.
 
 The reusable-reference check needs evidence of the version and rendered content
 actually present. A source file's current hash cannot establish what a past read
-consumed. Changed arguments, dynamic content, forked execution, or compaction can
+consumed. For named loads resolved against today's roster, a successful “Loaded”
+acknowledgment records adoption with an unknown version. Only a complete
+historical result matching the current source bytes, with any known rendered
+hash agreeing, establishes that version. Partial or older content remains
+eligible; independently attested adapter evidence retains its own provenance.
+Changed arguments, dynamic content, forked execution, or compaction can
 invalidate reuse evidence; content presence never renews turn-scoped permissions.
+Before publishing, ranking rechecks the content that caused suppression as well
+as its candidate content, including when every eligible reference was loaded.
 
 Every remaining candidate must individually beat the none option's raw rerank
 probability. Ties are excluded. If no candidates survive, `sr` abstains; local

@@ -2224,3 +2224,48 @@ fn a_matching_loaded_reference_keeps_local_abstention_without_provider_calls() {
     assert_eq!(usage(&value), (0, 0, 0, 0));
     assert!(provider.finish().is_empty());
 }
+
+#[test]
+fn an_unversioned_or_different_historical_load_keeps_the_current_reference_eligible() {
+    for historical in [
+        "Loaded successfully",
+        "Complete static reference.",
+        "---\nname: reference_control\ndescription: Reusable reference control.\nusage: reference\n---\nPrevious static reference.\n",
+    ] {
+        let f = Fixture::new(CONSENT);
+        f.skill("reference_control", "Reusable reference control.");
+        std::fs::write(
+            f.skill_file("reference_control"),
+            "---\nname: reference_control\ndescription: Reusable reference control.\nusage: reference\n---\nComplete static reference.\n",
+        )
+        .unwrap();
+        let args = args_after_reference_load(&f, "reference_control", historical);
+        let provider = Provider::start(&f, "low-need", &[]);
+        let value = rank_args(&provider, args, 10_000).expect("reference remains eligible");
+        let served = provider.finish();
+        assert_eq!(stages(&served), ["wide"]);
+        assert_eq!(value["roster"]["wide_candidates"], 3, "{value}");
+        let wide: Value = serde_json::from_str(served[0]["body"].as_str().unwrap()).unwrap();
+        assert!(
+            wide["questions"]["which"]["criteria"]
+                .to_string()
+                .contains("reference_control")
+        );
+    }
+}
+
+#[test]
+fn a_complete_matched_reference_with_diagnostic_examples_is_still_reusable() {
+    let f = Fixture::new(&format!(
+        "{CONSENT}[ranking]\nexclude_skills=[\"alpha\",\"beta\"]\n"
+    ));
+    f.skill("reference_control", "Reusable reference control.");
+    let source = "---\nname: reference_control\ndescription: Reusable reference control.\nusage: reference\n---\nExample output: error: missing symbol\n";
+    std::fs::write(f.skill_file("reference_control"), source).unwrap();
+    let args = args_after_reference_load(&f, "reference_control", source);
+    let provider = Provider::start(&f, "useful", &[]);
+    let value = rank_args(&provider, args, 10_000).expect("matched reference remains present");
+    assert_eq!(value["reason"], "already-loaded", "{value}");
+    assert_eq!(usage(&value), (0, 0, 0, 0));
+    assert!(provider.finish().is_empty());
+}

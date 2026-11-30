@@ -383,11 +383,26 @@ pub trait SkillEvidenceResolver {
     /// Resolve a tool name and optional arguments JSON to a known skill match.
     fn resolve_tool(&self, tool_name: &str, arguments_json: Option<&str>) -> Option<SkillMatch>;
 
+    /// Resolve historical load evidence against the complete, unexcerpted result.
+    /// The default preserves versions independently attested by an adapter.
+    /// A resolver built from today's inventory must override this method: its
+    /// current hashes cannot establish which bytes an earlier call consumed.
+    fn resolve_tool_result(
+        &self,
+        tool_name: &str,
+        arguments_json: Option<&str>,
+        _result: Option<&str>,
+    ) -> Option<SkillMatch> {
+        self.resolve_tool(tool_name, arguments_json)
+    }
+
     /// Resolve a file read path to a known skill match.
     fn resolve_file_read(&self, path: &str) -> Option<SkillMatch>;
 }
 
 /// Simple in-memory skill evidence resolver.
+/// Registered tool hashes represent independently attested historical evidence,
+/// not merely the current content of a skill with the same name.
 #[derive(Clone, Debug, Default)]
 pub struct SimpleSkillResolver {
     pub tool_skills: BTreeMap<String, SkillMatch>,
@@ -422,6 +437,18 @@ impl SkillEvidenceResolver for SimpleSkillResolver {
         matched.rendered_content = None;
         Some(matched)
     }
+}
+
+fn result_matches_known_content(result: Option<&str>, matched: &SkillMatch) -> bool {
+    let Some(result) = result else {
+        return false;
+    };
+    if matched.source_content.is_none() && matched.rendered_content.is_none() {
+        return false;
+    }
+    let observed = ContentHash::from_bytes(result.as_bytes());
+    matched.source_content.as_ref() == Some(&observed)
+        || matched.rendered_content.as_ref() == Some(&observed)
 }
 
 /// Select by the same qualified identity used for call association. A bare
@@ -505,7 +532,11 @@ pub fn extract_load_observations(
         }
 
         let args_str = call.raw_arguments.as_ref().map(|a| a.as_str());
-        let skill_match = resolver.resolve_tool(call.tool_name.as_str(), args_str);
+        let skill_match = resolver.resolve_tool_result(
+            call.tool_name.as_str(),
+            args_str,
+            call.raw_result.as_ref().map(PrivateText::as_str),
+        );
 
         let Some(matched) = skill_match else {
             continue; // Not a recognized skill tool
@@ -514,7 +545,14 @@ pub fn extract_load_observations(
         // Determine load state
         let state = match call.status {
             ToolStatus::Succeeded => {
-                if !call.error_lines.is_empty() {
+                // A complete matched reference can contain diagnostic examples.
+                // Those are content, not a failed loader response.
+                if !call.error_lines.is_empty()
+                    && !result_matches_known_content(
+                        call.raw_result.as_ref().map(PrivateText::as_str),
+                        &matched,
+                    )
+                {
                     LoadState::Attempted
                 } else {
                     LoadState::ObservedLoaded
@@ -583,14 +621,24 @@ pub fn extract_loaded_skill_records(
         }
 
         let args_str = call.raw_arguments.as_ref().map(|a| a.as_str());
-        let skill_match = resolver.resolve_tool(call.tool_name.as_str(), args_str);
+        let skill_match = resolver.resolve_tool_result(
+            call.tool_name.as_str(),
+            args_str,
+            call.raw_result.as_ref().map(PrivateText::as_str),
+        );
 
         let Some(matched) = skill_match else {
             continue;
         };
 
         // Only successful loads without errors count as proven loaded records
-        if call.status != ToolStatus::Succeeded || !call.error_lines.is_empty() {
+        if call.status != ToolStatus::Succeeded
+            || (!call.error_lines.is_empty()
+                && !result_matches_known_content(
+                    call.raw_result.as_ref().map(PrivateText::as_str),
+                    &matched,
+                ))
+        {
             continue;
         }
 

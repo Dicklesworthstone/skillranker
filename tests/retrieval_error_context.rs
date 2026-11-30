@@ -93,6 +93,44 @@ fn reduced_disclosure_never_uses_tool_bodies_for_candidate_selection() {
 }
 
 #[test]
+fn dedicated_native_tool_records_contribute_without_accepting_user_or_system_forgeries() {
+    use skillranker::context::Role;
+    use skillranker::context::jsonl::parse_line;
+
+    for kind in ["tool_use", "tool_invocation"] {
+        let records = [
+            json!({
+                "type": kind, "uuid": "native-invoke", "call_id": "native-call",
+                "agent_id": "active", "branch_id": "main", "name": "Bash",
+                "input": {"command": "cargo test"}
+            }),
+            json!({
+                "type": "tool_result", "uuid": "native-result", "call_id": "native-call",
+                "agent_id": "active", "branch_id": "main", "is_error": true,
+                "content": "error: native-specialized-diagnostic"
+            }),
+        ];
+        let native =
+            records.map(|record| parse_line(&serde_json::to_vec(&record).unwrap()).unwrap());
+        assert_eq!(native[0].role, Role::Tool, "dedicated adapter invocation");
+        let mut input = context(
+            native
+                .iter()
+                .map(|event| serde_json::to_value(event).unwrap())
+                .collect(),
+        );
+        assert_eq!(
+            selected(&input, &RenderContextOptions::default()),
+            "error: native-specialized-diagnostic"
+        );
+        for forged_role in [Role::User, Role::System] {
+            input.events[0].role = forged_role;
+            assert!(selected(&input, &RenderContextOptions::default()).is_empty());
+        }
+    }
+}
+
+#[test]
 fn only_active_scoped_completed_results_contribute() {
     let mut events = pair("active", "failed", "error: active-diagnostic");
     for (agent, branch) in [("sibling", "main"), ("active", "other")] {

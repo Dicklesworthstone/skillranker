@@ -31,6 +31,14 @@
 
 ### Fixed
 
+- Historical named skill loads no longer inherit today's roster hash from an
+  acknowledgment or an incomplete/stale result. Ranking and observation share
+  result-aware resolution: exact historical content can establish the version,
+  while unversioned successes retain adoption evidence and remain eligible.
+  Complete matched references may contain diagnostic examples without being
+  mislabeled as failed loads; actual failed responses remain unsuccessful.
+  Diagnostic retrieval also recognizes native dedicated tool invocations while
+  excluding user/system records that claim to be invocations.
 - Ranking revalidates the content of references suppressed as already loaded,
   including local all-loaded abstentions and provider-backed outcomes. A changed
   reference body or usage declaration cannot leave the old suppression in force;
@@ -39,7 +47,7 @@
   diagnostics, allowing terse follow-up requests to find specialized skills from
   actual failures. Selection follows active history and lifecycle boundaries,
   requires completed unambiguous calls, redacts before excerpting, and honors
-  no-tools/minimal profiles. Twelve tests cover selection boundaries and both
+  no-tools/minimal profiles. Thirteen tests cover selection boundaries and both
   real pipeline query paths without live provider calls.
 - Sequential monitoring preserves durable cumulative history across CLI runs,
   retries, corrections, and fresh epochs. It refuses rewinds, changed allocations,

@@ -30,7 +30,9 @@ use crate::context::render::{
 use crate::context::source::{
     SelectionOutcome, SelectionReason, SourceError, SourceOptions, SourceTarget,
 };
-use crate::context::tool::{SimpleSkillResolver, SkillMatch, extract_loaded_skill_records};
+use crate::context::tool::{
+    SimpleSkillResolver, SkillEvidenceResolver, SkillMatch, extract_loaded_skill_records,
+};
 use crate::context::{
     CurrentRequest, NormalizedContext, NormalizedEvent, PrivateText, parse_normalized_context,
 };
@@ -1088,7 +1090,45 @@ fn compute_context_digest(ctx: &NormalizedContext) -> ContentHash {
     ContentHash::from_bytes(&bytes)
 }
 
-pub(crate) fn skill_evidence_resolver_from_roster(roster: &ResolvedRoster) -> SimpleSkillResolver {
+/// A current inventory identifies a load, but does not date its content. Only
+/// the complete result from that historical call can prove a matching version.
+struct RosterSkillResolver(SimpleSkillResolver);
+
+impl SkillEvidenceResolver for RosterSkillResolver {
+    fn resolve_tool(&self, name: &str, arguments: Option<&str>) -> Option<SkillMatch> {
+        self.resolve_tool_result(name, arguments, None)
+    }
+
+    fn resolve_tool_result(
+        &self,
+        name: &str,
+        arguments: Option<&str>,
+        result: Option<&str>,
+    ) -> Option<SkillMatch> {
+        let mut matched = self.0.resolve_tool(name, arguments)?;
+        let verified = result.is_some_and(|result| {
+            let observed = ContentHash::from_bytes(result.as_bytes());
+            matched.source_content.as_ref() == Some(&observed)
+                && matched
+                    .rendered_content
+                    .as_ref()
+                    .is_none_or(|rendered| rendered == &observed)
+        });
+        if !verified {
+            matched.source_content = None;
+            matched.rendered_content = None;
+        }
+        Some(matched)
+    }
+
+    fn resolve_file_read(&self, path: &str) -> Option<SkillMatch> {
+        self.0.resolve_file_read(path)
+    }
+}
+
+pub(crate) fn skill_evidence_resolver_from_roster(
+    roster: &ResolvedRoster,
+) -> impl SkillEvidenceResolver {
     let mut resolver = SimpleSkillResolver::new();
     for skill in roster.skills() {
         let record = skill.record();
@@ -1135,7 +1175,7 @@ pub(crate) fn skill_evidence_resolver_from_roster(roster: &ResolvedRoster) -> Si
             resolver.register_path(p, path_match);
         }
     }
-    resolver
+    RosterSkillResolver(resolver)
 }
 
 async fn rank_once(
@@ -6604,6 +6644,140 @@ fn frozen_members(roster: &ResolvedRoster, admitted: &BTreeSet<&SkillId>) -> Vec
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod roster_load_evidence_tests {
+    use super::{RosterSkillResolver, SimpleSkillResolver, SkillEvidenceResolver, SkillMatch};
+    use crate::context::tool::{extract_load_observations, extract_loaded_skill_records};
+    use crate::context::{
+        EventKind, LoadState, NormalizedEvent, PrivateText, Role, SkillUsageKind, ToolEvent,
+        ToolStatus,
+    };
+    use crate::identity::{
+        ContentHash, ContextEpoch, EventId, HarnessId, SessionIdentity, SkillId, SourceProvenance,
+    };
+
+    const SOURCE: &str = "---\nname: docs\nusage: reference\n---\nComplete static reference.\nExample diagnostic: error: missing symbol\n";
+
+    fn resolver() -> RosterSkillResolver {
+        let mut inner = SimpleSkillResolver::new();
+        let matched = SkillMatch {
+            skill_id: SkillId::new("docs").unwrap(),
+            usage_kind: SkillUsageKind::Reference,
+            source_content: Some(ContentHash::from_bytes(SOURCE.as_bytes())),
+            rendered_content: None,
+            has_dynamic_arguments: false,
+            turn_scoped: false,
+        };
+        inner.register_tool("docs", matched.clone());
+        inner.register_path("/skills/docs/SKILL.md", matched);
+        RosterSkillResolver(inner)
+    }
+
+    fn event(result: Option<&str>, status: ToolStatus) -> NormalizedEvent {
+        NormalizedEvent {
+            event_id: Some(EventId::new("load").unwrap()),
+            parent_id: None,
+            turn_id: None,
+            agent_id: None,
+            branch_id: None,
+            role: Role::Assistant,
+            kind: EventKind::ToolInvocation,
+            timestamp_unix_ms: None,
+            text: PrivateText::new(""),
+            tool: Some(ToolEvent {
+                call_id: None,
+                name: PrivateText::new("Skill"),
+                status,
+                arguments: Some(PrivateText::new(r#"{"skill":"docs"}"#)),
+                result: result.map(PrivateText::new),
+            }),
+        }
+    }
+
+    fn identity() -> SessionIdentity {
+        SessionIdentity {
+            source: SourceProvenance::Normalized {
+                producer: None,
+                harness: HarnessId::new("claude_code").unwrap(),
+                schema_version: 1,
+            },
+            workspace: None,
+            session: None,
+            agent: None,
+            branch: None,
+            epoch: None,
+        }
+    }
+
+    #[test]
+    fn both_consumers_require_complete_historical_bytes_to_verify_the_current_version() {
+        let resolver = resolver();
+        let epoch = ContextEpoch::new("epoch-0").unwrap();
+        for (result, verified) in [
+            (Some(SOURCE), true),
+            (Some("Loaded successfully"), false),
+            (Some("Complete static reference."), false),
+            (Some("Previous static reference."), false),
+            (None, false),
+        ] {
+            let events = [event(result, ToolStatus::Succeeded)];
+            let observations = extract_load_observations(&events, &identity(), &resolver, None);
+            let records = extract_loaded_skill_records(&events, &resolver, None, &epoch);
+            assert_eq!(observations.len(), 1);
+            assert_eq!(observations[0].state, LoadState::ObservedLoaded);
+            assert_eq!(records.len(), 1);
+            let expected = verified.then(|| ContentHash::from_bytes(SOURCE.as_bytes()));
+            assert_eq!(observations[0].source_content, expected);
+            assert_eq!(records[0].source_content, expected);
+            assert!(observations[0].rendered_content.is_none());
+            assert!(records[0].rendered_content.is_none());
+        }
+    }
+
+    #[test]
+    fn matching_documentation_examples_do_not_hide_actual_loader_failures() {
+        let resolver = resolver();
+        let epoch = ContextEpoch::new("epoch-0").unwrap();
+        for (result, status) in [
+            (SOURCE, ToolStatus::Failed),
+            ("error: could not load docs", ToolStatus::Succeeded),
+        ] {
+            let events = [event(Some(result), status)];
+            let observations = extract_load_observations(&events, &identity(), &resolver, None);
+            assert_eq!(observations.len(), 1);
+            assert_eq!(observations[0].state, LoadState::Attempted);
+            assert!(extract_loaded_skill_records(&events, &resolver, None, &epoch).is_empty());
+        }
+    }
+
+    #[test]
+    fn inventory_identity_and_path_only_reads_cannot_claim_a_historical_version() {
+        let resolver = resolver();
+        for matched in [
+            resolver.resolve_tool("Skill", Some(r#"{"skill":"docs"}"#)),
+            resolver.resolve_tool_result(
+                "Read",
+                Some(r#"{"path":"/skills/docs/SKILL.md"}"#),
+                Some(SOURCE),
+            ),
+            resolver.resolve_file_read("/skills/docs/SKILL.md"),
+        ] {
+            let matched = matched.expect("the load identity remains known");
+            assert!(matched.source_content.is_none());
+            assert!(matched.rendered_content.is_none());
+        }
+        let dynamic = resolver
+            .resolve_tool_result(
+                "Skill",
+                Some(r#"{"skill":"docs","args":"production"}"#),
+                Some(SOURCE),
+            )
+            .unwrap();
+        assert!(dynamic.has_dynamic_arguments);
+        assert!(dynamic.rendered_content.is_none());
+    }
 }
 
 #[cfg(test)]
