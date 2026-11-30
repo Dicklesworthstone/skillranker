@@ -36,6 +36,30 @@ provider selection; names, paths, foreign IDs, and excluded aliases cannot gain
 authority through a response. `__none__` is separate. An empty map is allowed.
 These records are local data; outgoing text still requires privacy redaction.
 
+## Loaded-reference and observation identity
+
+Name-based tool evidence uses the same `exact_name` resolution as invocation.
+Only the resolved binding supplies its ID and content version; display labels,
+shadowed definitions, ambiguous aliases, unverified names, and forbidden names
+cannot manufacture a load. A manual-only binding can identify a historical
+successful invocation without becoming eligible for automatic advice. Registered
+exact file paths identify their already-authorized physical records independently
+of callable-name resolution; a generic path read does not prove a content version.
+
+Observations retain the invoked binding's identity. For reference suppression,
+ranking maps that identity to the current advisory binding of the same physical
+file. This handles a reference loaded through another alias, including when its
+canonical binding is shadowed or manual-only. Equal content in independent files
+does not establish alias identity. Mapping preserves the event, active branch,
+epoch, historical content hashes, dynamic arguments, and turn scope; all existing
+presence checks still apply. No observation is copied or reassigned by this
+ranking-only mapping.
+
+`tests/roster_load_evidence.rs` exercises these rules through real offline ranking,
+authorized discovery, and `sr observe` SQLite persistence, including idempotent
+delivery. The pipeline unit tests also cover both precedence orders, unverified
+names, and a manual-only canonical alias.
+
 ## Claude directory adapter
 
 `resolve_claude_plan` reads only direct project/personal `<directory>/SKILL.md`

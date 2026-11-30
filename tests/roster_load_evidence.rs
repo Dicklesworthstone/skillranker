@@ -1,0 +1,403 @@
+#![cfg(unix)]
+//! Real CLI discovery, loaded-reference admission and SQLite observation must
+//! agree about callable names, precedence and physical-file aliases.
+
+mod support;
+
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use skillranker::storage::LEDGER_FILE;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const TASK: &str = "Diagnose and repair the failing Rust tests";
+
+fn reference(display: &str, body: &str) -> String {
+    format!(
+        "---\nname: {display}\ndescription: Diagnose and repair failing Rust tests\nusage: reference\n---\n{body}\n"
+    )
+}
+
+struct Fixture {
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = support::private_store_dir("roster-load-evidence");
+        for directory in ["workspace/.sr", "home", "config", "cache", "data", "state"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        Self { root }
+    }
+
+    fn skill(&self, base: &str, name: &str, bytes: &str) -> PathBuf {
+        let path = self.root.join(base).join(name).join("SKILL.md");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn run(&self, args: &[&str]) -> (Output, Value) {
+        let output = Command::new(env!("CARGO_BIN_EXE_sr"))
+            .env_clear()
+            .env("HOME", self.root.join("home"))
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_STATE_HOME", self.root.join("state"))
+            .current_dir(self.root.join("workspace"))
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        let value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "invalid JSON: {error}; stdout: {}; stderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        (output, value)
+    }
+
+    fn ok(&self, args: &[&str]) -> Value {
+        let (output, value) = self.run(args);
+        assert!(output.status.success(), "{value}; {output:?}");
+        value
+    }
+
+    fn records(&self) -> Vec<Value> {
+        self.ok(&["roster"])["records"].as_array().unwrap().clone()
+    }
+
+    fn context(&self, session: &str, tool: &str, arguments: Value, result: &str) {
+        let event =
+            |id: &str, parent: Option<&str>, role: &str, kind: &str, text: &str, tool: Value| {
+                json!({"event_id":id,"parent_id":parent,"branch_id":"main",
+                "role":role,"kind":kind,"text":text,"tool":tool})
+            };
+        let events = [
+            event("request", None, "user", "message", TASK, Value::Null),
+            event(
+                "invoke",
+                Some("request"),
+                "assistant",
+                "tool_invocation",
+                "",
+                json!({"call_id":"load-call","name":tool,"status":"attempted",
+                    "arguments":arguments.to_string(),"result":null}),
+            ),
+            event(
+                "load",
+                Some("invoke"),
+                "tool",
+                "tool_result",
+                "",
+                json!({"call_id":"load-call","name":tool,"status":"succeeded",
+                    "arguments":null,"result":result}),
+            ),
+            event("next", Some("load"), "user", "message", TASK, Value::Null),
+        ];
+        fs::write(
+            self.root.join("workspace/context.json"),
+            serde_json::to_vec(&json!({
+                "schema_version":1,"harness":"claude_code",
+                "producer_id":"roster-load-evidence","workspace_root":self.root.join("workspace"),
+                "session_id":session,"branch_id":"main","context_epoch":"epoch-0",
+                "current_request":{"event_id":"next","text":TASK,
+                    "attachments_omitted":false,"essential_attachment_missing":false},
+                "events":events,"explicit_skill_references":[],"supplied_loads":[]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn rank(&self) -> (Output, Value) {
+        self.run(&[
+            "rank",
+            "--context",
+            "context.json",
+            "--offline",
+            "--no-persist",
+            "--timeout-ms",
+            "10000",
+        ])
+    }
+
+    fn assert_loaded(&self) {
+        let (output, value) = self.rank();
+        assert!(output.status.success(), "{value}; {output:?}");
+        assert_eq!(value["decision"], "abstain", "{value}");
+        assert_eq!(value["reason"], "already-loaded", "{value}");
+        assert_eq!(value["usage"]["http_attempts"], 0);
+    }
+
+    fn assert_eligible(&self, count: usize) {
+        let (output, value) = self.rank();
+        assert_eq!(output.status.code(), Some(11), "{value}");
+        assert_eq!(value["error"]["kind"], "cache-miss", "{value}");
+        assert_eq!(value["roster"]["eligible"], count, "{value}");
+        assert_eq!(value["usage"]["http_attempts"], 0);
+    }
+
+    fn init_ledger(&self) {
+        self.ok(&[
+            "ledger",
+            "init",
+            "--dir",
+            self.root.join("ledger").to_str().unwrap(),
+        ]);
+    }
+
+    fn observe(&self) -> Value {
+        self.ok(&[
+            "observe",
+            "--context",
+            "context.json",
+            "--dir",
+            self.root.join("ledger").to_str().unwrap(),
+        ])
+    }
+
+    fn observed(&self) -> Vec<(String, String)> {
+        let connection = Connection::open(self.root.join("ledger").join(LEDGER_FILE)).unwrap();
+        let mut query = connection
+            .prepare("SELECT skill_id, evidence_state FROM observations ORDER BY skill_id")
+            .unwrap();
+        query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+}
+
+#[test]
+fn personal_name_winner_controls_reference_suppression_and_observation_identity() {
+    let f = Fixture::new();
+    let personal = reference("Review", "Personal Rust testing reference.");
+    f.skill(
+        "workspace/.claude/skills",
+        "review",
+        &reference("Review", "Project reference."),
+    );
+    f.skill("home/.claude/skills", "review", &personal);
+    let records = f.records();
+    let winner = records
+        .iter()
+        .find(|record| record["source"] == "claude_code.user")
+        .unwrap();
+    f.context("shadowing", "Skill", json!({"skill":"review"}), &personal);
+    f.assert_loaded();
+    f.init_ledger();
+    for _ in 0..2 {
+        assert_eq!(f.observe()["observations_recorded"], 1);
+    }
+    assert_eq!(
+        f.observed(),
+        vec![(winner["skill_id"].as_str().unwrap().into(), "loaded".into())]
+    );
+}
+
+#[test]
+fn display_labels_never_become_callable_or_replace_another_invocation() {
+    let f = Fixture::new();
+    let first = reference("second", "First reference.");
+    let second = reference("first", "Second reference.");
+    let display_only = reference("Pretty Reference", "Third reference.");
+    for (name, bytes) in [
+        ("first", &first),
+        ("second", &second),
+        ("third", &display_only),
+    ] {
+        f.skill("workspace/.claude/skills", name, bytes);
+    }
+    f.init_ledger();
+    f.context(
+        "display-only",
+        "Skill",
+        json!({"skill":"Pretty Reference"}),
+        &display_only,
+    );
+    f.assert_eligible(3);
+    assert_eq!(f.observe()["observations_recorded"], 0);
+    let records = f.records();
+    let mut expected = Vec::new();
+    for (name, bytes) in [("first", &first), ("second", &second)] {
+        f.context(name, "Skill", json!({"skill":name}), bytes);
+        f.assert_eligible(2);
+        assert_eq!(f.observe()["observations_recorded"], 1);
+        let id = records
+            .iter()
+            .find(|record| record["invocation_name"] == name)
+            .unwrap()["skill_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        expected.push((id, "loaded".into()));
+    }
+    expected.sort();
+    assert_eq!(f.observed(), expected);
+}
+
+#[test]
+fn ambiguous_name_aliases_cannot_claim_loads_but_exact_authorized_reads_keep_identity() {
+    let f = Fixture::new();
+    let bytes = reference("Shared", "First Rust reference.");
+    let first = f.skill("workspace/one", "distinct", &bytes);
+    let alias = f.root.join("workspace/one/shared/SKILL.md");
+    fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    fs::hard_link(&first, &alias).unwrap();
+    let second = f.skill(
+        "workspace/two",
+        "shared",
+        &reference("Shared", "Different reference."),
+    );
+    fs::write(
+        f.root.join("workspace/.sr/config.toml"),
+        "[roster]\nroots=['one','two']\n",
+    )
+    .unwrap();
+    f.init_ledger();
+    f.context("ambiguous", "Skill", json!({"skill":"shared"}), &bytes);
+    f.assert_eligible(1);
+    assert_eq!(f.observe()["observations_recorded"], 0);
+    assert!(f.observed().is_empty());
+
+    // A path identifies the opened file even when its callable name is
+    // ambiguous. Generic historical file reads still have unknown versions.
+    f.context(
+        "exact-read",
+        "Read",
+        json!({"file_path":second}),
+        "Read successfully",
+    );
+    f.assert_eligible(1);
+    assert_eq!(f.observe()["observations_recorded"], 1);
+    let expected = f
+        .records()
+        .into_iter()
+        .find(|record| record["aliases"] == 0)
+        .unwrap();
+    assert_eq!(
+        f.observed(),
+        vec![(
+            expected["skill_id"].as_str().unwrap().into(),
+            "loaded".into()
+        )]
+    );
+}
+
+#[test]
+fn one_physical_reference_suppresses_all_aliases_without_rewriting_observation_identity() {
+    let f = Fixture::new();
+    let bytes = reference("Reference", "Shared Rust reference.");
+    let first = f.skill("workspace/.claude/skills", "first", &bytes);
+    let second = f.root.join("workspace/.claude/skills/second/SKILL.md");
+    fs::create_dir_all(second.parent().unwrap()).unwrap();
+    fs::hard_link(&first, &second).unwrap();
+    let records = f.records();
+    assert_eq!(records.len(), 2);
+    f.init_ledger();
+    for record in &records {
+        let name = record["invocation_name"].as_str().unwrap();
+        f.context(name, "Skill", json!({"skill":name}), &bytes);
+        f.assert_loaded();
+        assert_eq!(f.observe()["observations_recorded"], 1);
+    }
+    let expected = records
+        .iter()
+        .map(|record| (record["skill_id"].as_str().unwrap().into(), "loaded".into()))
+        .collect::<Vec<_>>();
+    assert_eq!(f.observed(), expected);
+
+    // Alias normalization changes only identity, never version proof or
+    // invocation-specific argument evidence.
+    let name = records[1]["invocation_name"].as_str().unwrap();
+    f.context(
+        "old-version",
+        "Skill",
+        json!({"skill":name}),
+        "Old reference.",
+    );
+    f.assert_eligible(1);
+    f.context(
+        "dynamic",
+        "Skill",
+        json!({"skill":name,"args":"production"}),
+        &bytes,
+    );
+    f.assert_eligible(1);
+}
+
+#[test]
+fn a_shadowed_canonical_binding_does_not_hide_presence_through_its_available_alias() {
+    let f = Fixture::new();
+    let bytes = reference("Reference", "Shared Rust reference.");
+    let first = f.skill("workspace/.claude/skills", "first", &bytes);
+    let second = f.root.join("workspace/.claude/skills/second/SKILL.md");
+    fs::create_dir_all(second.parent().unwrap()).unwrap();
+    fs::hard_link(&first, &second).unwrap();
+    // Discovery chooses its canonical physical-file binding in skill-ID
+    // order. Shadow that binding without changing the second alias's file.
+    let records = f.records();
+    let canonical = records[0]["invocation_name"].as_str().unwrap();
+    let available = records[1]["invocation_name"].as_str().unwrap();
+    f.skill("home/.claude/skills", canonical,
+        "---\nname: Workflow\ndescription: Diagnose failing Rust tests\nusage: workflow\n---\nRun the Rust tests.\n");
+    f.context(
+        "shadowed-canonical",
+        "Skill",
+        json!({"skill":available}),
+        &bytes,
+    );
+    // The personal workflow remains repeatable; the shared project reference
+    // is already present even though its canonical binding was shadowed.
+    f.assert_eligible(1);
+    f.init_ledger();
+    assert_eq!(f.observe()["observations_recorded"], 1);
+    assert_eq!(
+        f.observed(),
+        vec![(
+            records[1]["skill_id"].as_str().unwrap().into(),
+            "loaded".into()
+        )]
+    );
+}
+
+#[test]
+fn equal_contents_in_distinct_files_do_not_prove_both_references_loaded() {
+    let f = Fixture::new();
+    let bytes = reference("Reference", "Identical Rust reference.");
+    f.skill("workspace/.claude/skills", "first", &bytes);
+    f.skill("workspace/.claude/skills", "second", &bytes);
+    for name in ["first", "second"] {
+        f.context(name, "Skill", json!({"skill":name}), &bytes);
+        f.assert_eligible(1);
+    }
+}
+
+#[test]
+fn forbidden_callable_names_do_not_gain_authority_from_success_shaped_tool_events() {
+    let f = Fixture::new();
+    f.skill(
+        "workspace/.claude/skills",
+        "valid",
+        &reference("Valid", "Rust testing reference."),
+    );
+    let forbidden = "---\nname: Forbidden\ndescription: Rust tests\nusage: reference\ndisable-model-invocation: true\nuser-invocable: false\n---\nRestricted reference.\n";
+    f.skill("workspace/.claude/skills", "forbidden", forbidden);
+    f.context(
+        "forbidden",
+        "Skill",
+        json!({"skill":"forbidden"}),
+        forbidden,
+    );
+    f.assert_eligible(1);
+    f.init_ledger();
+    assert_eq!(f.observe()["observations_recorded"], 0);
+    assert!(f.observed().is_empty());
+}

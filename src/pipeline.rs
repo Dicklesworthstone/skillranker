@@ -21,7 +21,7 @@ use crate::cli::ConfigFiles;
 use crate::config::{
     ConfigSources, PolicyBoundary, PolicyReceipt, PublicationKind, ResolvedConfig, Revalidation,
 };
-use crate::context::branch::{SkillUsageKind, resolve_active_branch};
+use crate::context::branch::{LoadedSkillRecord, SkillUsageKind, resolve_active_branch};
 use crate::context::jsonl::{CursorKind, snapshot_jsonl};
 use crate::context::render::RenderContextOptions;
 use crate::context::source::{
@@ -64,7 +64,9 @@ use crate::roster::explicit::{
     ExplicitResolutionRequest, ExplicitResolutionResult, ResolvedExplicitSkill,
     resolve_with_unresolved_count,
 };
-use crate::roster::resolution::{AdvisorySkill, ExactResolution, ResolvedOption, ResolvedRoster};
+use crate::roster::resolution::{
+    AdvisorySkill, Binding, ExactResolution, ResolvedOption, ResolvedRoster, ResolvedSkill,
+};
 use crate::roster::retrieval::{
     QueryInput, RetrievalBudget, RetrievalError, RetrievalMethod, retrieve,
 };
@@ -1326,6 +1328,7 @@ pub(crate) fn skill_evidence_resolver_from_roster(
 ) -> impl SkillEvidenceResolver {
     let mut resolver = SimpleSkillResolver::new();
     let mut native_pi_file_versions = BTreeMap::new();
+    let mut resolved_names = BTreeMap::new();
     for skill in roster.skills() {
         let record = skill.record();
         let usage_kind = match record.usage_kind {
@@ -1341,10 +1344,19 @@ pub(crate) fn skill_evidence_resolver_from_roster(
             has_dynamic_arguments: false,
             turn_scoped: false,
         };
-        resolver.register_tool(record.invocation_name.as_str(), match_info.clone());
-        resolver.register_tool(record.display_name.as_str(), match_info.clone());
-
         for binding in skill.bindings() {
+            // Invocation evidence has the same name authority as a live load.
+            // A display label is not callable, and iteration order must never
+            // substitute a shadowed or ambiguous file for the resolved winner.
+            let resolved_id = resolved_names
+                .entry(binding.invocation.as_str())
+                .or_insert_with(|| match roster.exact_name(binding.invocation.as_str()) {
+                    ExactResolution::Resolved { id, .. } => Some(id),
+                    _ => None,
+                });
+            if *resolved_id != Some(&binding.id) {
+                continue;
+            }
             resolver.register_tool(
                 binding.invocation.as_str(),
                 SkillMatch {
@@ -1352,10 +1364,6 @@ pub(crate) fn skill_evidence_resolver_from_roster(
                     ..match_info.clone()
                 },
             );
-        }
-
-        for alias in &record.aliases {
-            resolver.register_tool(alias.invocation.as_str(), match_info.clone());
         }
 
         let path_str = match &record.target {
@@ -1383,6 +1391,38 @@ pub(crate) fn skill_evidence_resolver_from_roster(
     RosterSkillResolver {
         resolver,
         native_pi_file_versions,
+    }
+}
+
+fn preferred_advisory_binding(skill: &ResolvedSkill) -> Option<&Binding> {
+    let mut verified = skill
+        .bindings()
+        .iter()
+        .filter(|binding| matches!(binding.visibility, Visibility::Verified { .. }));
+    verified
+        .clone()
+        .find(|binding| binding.restrictions.agent_invocable)
+        .or_else(|| verified.next())
+}
+
+/// Presence belongs to a physical reference, even when its observed invocation
+/// and its current advisory binding are different aliases. Normalize only the
+/// ranking view; observations retain the binding that was actually invoked.
+/// Roster groups come from opened file identity, never matching text or names.
+fn resolve_loaded_reference_aliases(roster: &ResolvedRoster, records: &mut [LoadedSkillRecord]) {
+    let mut advisory_ids = BTreeMap::new();
+    for skill in roster.skills() {
+        let Some(preferred) = preferred_advisory_binding(skill) else {
+            continue;
+        };
+        for binding in skill.bindings() {
+            advisory_ids.insert(&binding.id, &preferred.id);
+        }
+    }
+    for record in records {
+        if let Some(id) = advisory_ids.get(&record.skill_id) {
+            record.skill_id = (**id).clone();
+        }
     }
 }
 
@@ -2483,12 +2523,13 @@ async fn rank_once(
     let current_epoch = active_branch
         .map(|b| &b.current_epoch)
         .unwrap_or(&default_epoch);
-    let loaded_records = extract_loaded_skill_records(
+    let mut loaded_records = extract_loaded_skill_records(
         &normalized_context.events,
         &evidence_resolver,
         active_branch,
         current_epoch,
     );
+    resolve_loaded_reference_aliases(&roster, &mut loaded_records);
     let loaded_state = LoadedState {
         branch: active_branch,
         records: &loaded_records,
@@ -2564,15 +2605,7 @@ async fn rank_once(
     // restriction only when every alias carries it.
     let mut initial_advisory: Vec<AdvisorySkill> = Vec::new();
     for skill in roster.skills() {
-        let mut verified = skill
-            .bindings()
-            .iter()
-            .filter(|binding| matches!(binding.visibility, Visibility::Verified { .. }));
-        let chosen = verified
-            .clone()
-            .find(|binding| binding.restrictions.agent_invocable)
-            .or_else(|| verified.next());
-        if let Some(binding) = chosen {
+        if let Some(binding) = preferred_advisory_binding(skill) {
             initial_advisory.push(AdvisorySkill {
                 record: skill.record(),
                 binding,
@@ -7277,15 +7310,25 @@ fn frozen_members(roster: &ResolvedRoster, admitted: &BTreeSet<&SkillId>) -> Vec
 
 #[cfg(test)]
 mod roster_load_evidence_tests {
-    use super::{RosterSkillResolver, SimpleSkillResolver, SkillEvidenceResolver, SkillMatch};
+    use super::{
+        RosterSkillResolver, SimpleSkillResolver, SkillEvidenceResolver, SkillMatch,
+        preferred_advisory_binding, resolve_loaded_reference_aliases,
+        skill_evidence_resolver_from_roster,
+    };
+    use crate::authorized_read::{AuthorizedRoot, AuthorizedRoots};
     use crate::context::tool::{extract_load_observations, extract_loaded_skill_records};
     use crate::context::{
         EventKind, LoadState, NormalizedEvent, PrivateText, Role, SkillUsageKind, ToolEvent,
         ToolStatus,
     };
     use crate::identity::{
-        ContentHash, ContextEpoch, EventId, HarnessId, SessionIdentity, SkillId, SourceProvenance,
+        ContentHash, ContextEpoch, EventId, HarnessId, LogicalSkillKey, SessionIdentity, SkillId,
+        SourceId, SourceProvenance,
     };
+    use crate::roster::resolution::{BindingSpec, ExactResolution, ResolvedRoster, SkillEntry};
+    use crate::roster::{InvocationName, InvocationRestrictions, Visibility};
+    use crate::runtime::ProcessInvocation;
+    use std::path::{Path, PathBuf};
 
     const SOURCE: &str = "---\nname: docs\nusage: reference\n---\nComplete static reference.\nExample diagnostic: error: missing symbol\n";
 
@@ -7341,6 +7384,145 @@ mod roster_load_evidence_tests {
             branch: None,
             epoch: None,
         }
+    }
+
+    fn files() -> PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "sr-resolved-load-evidence-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        std::fs::write(root.join("first.md"), SOURCE).unwrap();
+        std::fs::write(root.join("second.md"), SOURCE).unwrap();
+        root
+    }
+
+    fn binding(file: &str, name: &str, priority: i32) -> BindingSpec {
+        BindingSpec {
+            source: SourceId::new("load-evidence-test").unwrap(),
+            logical_key: LogicalSkillKey::new(file).unwrap(),
+            invocation: InvocationName::new(name).unwrap(),
+            priority: Some(priority),
+            visibility: Visibility::Verified {
+                contract_version: "load-evidence-test-v1".into(),
+            },
+            restrictions: InvocationRestrictions {
+                agent_invocable: true,
+                user_invocable: true,
+            },
+        }
+    }
+
+    fn roster(root: &Path, specs: Vec<BindingSpec>, inv: &ProcessInvocation) -> ResolvedRoster {
+        let roots = AuthorizedRoots::single(AuthorizedRoot::open_absolute(root).unwrap());
+        let entries = specs
+            .into_iter()
+            .map(|spec| {
+                let read = roots
+                    .read_bounded(
+                        0,
+                        Path::new(spec.logical_key.as_str()),
+                        crate::limits::SKILL_FILE_BYTES,
+                    )
+                    .unwrap();
+                SkillEntry::from_read(spec, read).unwrap()
+            })
+            .collect();
+        ResolvedRoster::resolve(entries, false, &inv.request_cx().unwrap(), &inv.clock()).unwrap()
+    }
+
+    #[test]
+    fn callable_evidence_obeys_precedence_regardless_of_roster_iteration_order() {
+        let root = files();
+        let inv = ProcessInvocation::enter().unwrap();
+        for (first, second) in [(2, 1), (1, 2), (1, 1)] {
+            let roster = roster(
+                &root,
+                vec![
+                    binding("first.md", "docs", first),
+                    binding("second.md", "docs", second),
+                ],
+                &inv,
+            );
+            let resolver = skill_evidence_resolver_from_roster(&roster, false);
+            let matched =
+                resolver.resolve_tool_result("Skill", Some(r#"{"skill":"docs"}"#), Some(SOURCE));
+            if let ExactResolution::Resolved { id, .. } = roster.exact_name("docs") {
+                let matched = matched.unwrap();
+                assert_eq!(&matched.skill_id, id);
+                assert_eq!(
+                    matched.source_content,
+                    Some(ContentHash::from_bytes(SOURCE.as_bytes()))
+                );
+            } else {
+                assert!(matched.is_none(), "a tied name is not observable by name");
+            }
+        }
+        let mut unverified = binding("first.md", "docs", 1);
+        unverified.visibility = Visibility::Unverified;
+        let roster = roster(&root, vec![unverified], &inv);
+        let resolver = skill_evidence_resolver_from_roster(&roster, false);
+        assert!(
+            resolver
+                .resolve_tool("Skill", Some(r#"{"skill":"docs"}"#))
+                .is_none()
+        );
+        assert!(
+            resolver
+                .resolve_file_read(root.join("first.md").to_str().unwrap())
+                .is_some()
+        );
+        assert!(inv.shutdown());
+    }
+
+    #[test]
+    fn a_manual_canonical_alias_preserves_observation_identity_and_reference_proof() {
+        let root = files();
+        std::fs::hard_link(root.join("first.md"), root.join("alias.md")).unwrap();
+        let mut specs = vec![
+            binding("first.md", "first", 1),
+            binding("alias.md", "alias", 1),
+        ];
+        specs.sort_by_key(|spec| SkillId::from_source(&spec.source, &spec.logical_key));
+        specs[0].restrictions.agent_invocable = false;
+        let inv = ProcessInvocation::enter().unwrap();
+        let roster = roster(&root, specs, &inv);
+        let skill = &roster.skills()[0];
+        let observed = &skill.bindings()[0];
+        let preferred = preferred_advisory_binding(skill).unwrap();
+        assert_ne!(observed.id, preferred.id);
+        let resolver = skill_evidence_resolver_from_roster(&roster, false);
+        let mut event = event(Some(SOURCE), ToolStatus::Succeeded);
+        event.tool.as_mut().unwrap().arguments = Some(PrivateText::new(
+            serde_json::json!({"skill":observed.invocation.as_str()}).to_string(),
+        ));
+        let events = [event];
+        let observations = extract_load_observations(&events, &identity(), &resolver, None);
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].skill_id, observed.id);
+        let mut records = extract_loaded_skill_records(
+            &events,
+            &resolver,
+            None,
+            &ContextEpoch::new("epoch-0").unwrap(),
+        );
+        let mut expected = records[0].clone();
+        expected.skill_id = preferred.id.clone();
+        resolve_loaded_reference_aliases(&roster, &mut records);
+        assert_eq!(records, vec![expected]);
+        assert!(inv.shutdown());
     }
 
     #[test]
