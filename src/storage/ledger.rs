@@ -1161,6 +1161,28 @@ pub struct SnapshotMember {
     pub source: String,
     pub eligible: bool,
     pub exclusion_reason: Option<String>,
+    /// Other locally resolved bindings of this same physical skill. Judgments
+    /// use `skill_id`, while lookup retains each alias's actual restrictions.
+    /// Older snapshots without aliases retain their original single-ID meaning.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<SnapshotAlias>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotAlias {
+    pub skill_id: String,
+    pub invocation_name: String,
+    pub source: String,
+    pub eligible: bool,
+    pub exclusion_reason: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct SnapshotReference<'a> {
+    member: &'a SnapshotMember,
+    eligible: bool,
+    exclusion_reason: Option<&'a str>,
 }
 
 fn bounded_metadata(value: &str, max: usize) -> bool {
@@ -1191,7 +1213,7 @@ fn validated_snapshot(snapshot: &NewRosterSnapshot) -> Result<String, StoreError
     let mut members: Vec<SnapshotMember> =
         serde_json::from_value(value).map_err(|_| StoreError::InvalidRecord)?;
     let mut ids = BTreeSet::new();
-    for member in &members {
+    for member in &mut members {
         if !bounded_metadata(&member.skill_id, 256)
             || member
                 .invocation_name
@@ -1210,10 +1232,31 @@ fn validated_snapshot(snapshot: &NewRosterSnapshot) -> Result<String, StoreError
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
             })
-            || !ids.insert(&member.skill_id)
+            || !ids.insert(member.skill_id.clone())
+            || ids.len() > MAX_SNAPSHOT_MEMBERS
         {
             return Err(StoreError::InvalidRecord);
         }
+        for alias in &member.aliases {
+            if !bounded_metadata(&alias.skill_id, 256)
+                || !bounded_metadata(&alias.invocation_name, 1024)
+                || !bounded_metadata(&alias.source, 256)
+                || (alias.eligible && member.content_hash.is_none())
+                || alias.exclusion_reason.as_ref().is_some_and(|reason| {
+                    !bounded_metadata(reason, 256)
+                        || !reason
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+                })
+                || !ids.insert(alias.skill_id.clone())
+                || ids.len() > MAX_SNAPSHOT_MEMBERS
+            {
+                return Err(StoreError::InvalidRecord);
+            }
+        }
+        member
+            .aliases
+            .sort_unstable_by(|a, b| a.skill_id.cmp(&b.skill_id));
     }
     let count = members.len() as u64;
     let eligible = members.iter().filter(|member| member.eligible).count() as u64;
@@ -5766,25 +5809,54 @@ impl LedgerStore {
     /// guessed, because invocation names are not unique across sources and the harness may
     /// keep same-name skills distinct. Attaching a label to the wrong skill is worse than
     /// asking the assessor for the stable id.
-    fn match_reference_in_members(
-        members: &[SnapshotMember],
+    fn match_reference_in_members<'a>(
+        members: &'a [SnapshotMember],
         supplied: &str,
-    ) -> Result<Option<String>, FeedbackError> {
-        if members.iter().any(|member| member.skill_id == supplied) {
-            return Ok(Some(supplied.to_string()));
+    ) -> Result<Option<SnapshotReference<'a>>, FeedbackError> {
+        let references = || {
+            members.iter().flat_map(|member| {
+                std::iter::once((
+                    member.skill_id.as_str(),
+                    member.invocation_name.as_deref(),
+                    SnapshotReference {
+                        member,
+                        eligible: member.eligible,
+                        exclusion_reason: member.exclusion_reason.as_deref(),
+                    },
+                ))
+                .chain(member.aliases.iter().map(move |alias| {
+                    (
+                        alias.skill_id.as_str(),
+                        Some(alias.invocation_name.as_str()),
+                        SnapshotReference {
+                            member,
+                            eligible: alias.eligible,
+                            exclusion_reason: alias.exclusion_reason.as_deref(),
+                        },
+                    )
+                }))
+            })
+        };
+        if let Some((_, _, reference)) = references().find(|(id, _, _)| *id == supplied) {
+            return Ok(Some(reference));
         }
-        let mut matched = members
-            .iter()
-            .filter(|member| member.invocation_name.as_deref() == Some(supplied))
-            .map(|member| member.skill_id.clone());
-        let Some(first) = matched.next() else {
+        let mut matched = references()
+            .filter(|(_, name, _)| *name == Some(supplied))
+            .map(|(_, _, reference)| reference);
+        let Some(mut first) = matched.next() else {
             return Ok(None);
         };
-        if matched.next().is_some() {
-            return Err(FeedbackError::InvalidSkillId(format!(
-                "'{supplied}' matches more than one skill in this event's roster snapshot; \
-                 supply the stable skill id"
-            )));
+        for alias in matched {
+            if first.member.skill_id != alias.member.skill_id {
+                return Err(FeedbackError::InvalidSkillId(format!(
+                    "'{supplied}' matches more than one skill in this event's roster snapshot; \
+                     supply the stable skill id"
+                )));
+            }
+            // Several roots reaching the same invocation cannot weaken a
+            // retained restriction, including in supplied historical records.
+            first.eligible &= alias.eligible;
+            first.exclusion_reason = first.exclusion_reason.or(alias.exclusion_reason);
         }
         Ok(Some(first))
     }
@@ -5799,11 +5871,10 @@ impl LedgerStore {
     /// observations for the same skill, so every per-skill figure would split in two. So the
     /// reference is resolved here, once, before anything is written.
     ///
-    /// Order matters. A value that already names a candidate of this event is taken as the
-    /// stable id and needs no snapshot, which keeps feedback working for events whose roster
-    /// membership was only partially observed. Otherwise the event's retained snapshot is
-    /// consulted, because it is the only record of what the invocation names meant at the
-    /// time; today's roster cannot establish what a past name referred to.
+    /// The event's retained snapshot resolves aliases to its single physical-skill
+    /// identity. An exact candidate id still works without a usable snapshot, preserving
+    /// feedback on legacy or partially observed events. Names need complete retained
+    /// membership; today's roster cannot establish what a past name referred to.
     ///
     /// The supplied name is not lost by resolving it: `SnapshotMember` retains `skill_id`
     /// alongside `invocation_name`, so the mapping stays recoverable from the same snapshot
@@ -5821,33 +5892,49 @@ impl LedgerStore {
                 |row| row.get(0),
             )
             .map_err(|e| FeedbackError::Store(StoreError::from(e)))?;
-        if is_candidate > 0 {
-            return Ok(supplied.to_string());
-        }
-
         let Some(snapshot_id) = snapshot_id else {
+            if is_candidate > 0 {
+                return Ok(supplied.to_string());
+            }
             return Err(FeedbackError::InvalidSkillId(format!(
                 "'{supplied}' is not a candidate of this event and it has no roster snapshot to \
                  resolve a name against; supply the stable skill id"
             )));
         };
-        let snapshot = read_snapshot(tx, snapshot_id)
-            .map_err(FeedbackError::Store)?
-            .ok_or(FeedbackError::MissingSnapshot)?;
-        let members = Self::parse_snapshot_members(&snapshot).map_err(FeedbackError::Store)?;
+        let snapshot = match read_snapshot(tx, snapshot_id).map_err(FeedbackError::Store)? {
+            Some(snapshot) => snapshot,
+            None if is_candidate > 0 => return Ok(supplied.to_owned()),
+            None => return Err(FeedbackError::MissingSnapshot),
+        };
+        let members = match Self::parse_snapshot_members(&snapshot) {
+            Ok(members) => members,
+            Err(StoreError::InvalidRecord) if is_candidate > 0 => return Ok(supplied.to_owned()),
+            Err(error) => return Err(FeedbackError::Store(error)),
+        };
         // A retained stable id proves membership even in a partial snapshot.
         // A name needs complete membership: an omitted skill may share it.
         if snapshot.membership_coverage != MembershipCoverage::Complete
-            && !members.iter().any(|member| member.skill_id == supplied)
+            && is_candidate == 0
+            && !members.iter().any(|member| {
+                member.skill_id == supplied
+                    || member
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.skill_id == supplied)
+            })
         {
             return Err(FeedbackError::MissingSnapshot);
         }
-        Self::match_reference_in_members(&members, supplied)?.ok_or_else(|| {
-            FeedbackError::InvalidSkillId(format!(
-                "'{supplied}' matches no skill id or invocation name in this event's roster \
-                 snapshot"
-            ))
-        })
+        if let Some(reference) = Self::match_reference_in_members(&members, supplied)? {
+            return Ok(reference.member.skill_id.clone());
+        }
+        if is_candidate > 0 {
+            return Ok(supplied.to_string());
+        }
+        Err(FeedbackError::InvalidSkillId(format!(
+            "'{supplied}' matches no skill id or invocation name in this event's roster \
+             snapshot"
+        )))
     }
 
     pub fn parse_snapshot_members(
@@ -5971,11 +6058,16 @@ impl LedgerStore {
         // alternative must write neither: AGENTS.md requires that a failed alternate lookup
         // cannot leave an unintended standalone negative label. Resolving up front is what
         // makes that automatic rather than a thing to remember.
-        let original_skill_id = Self::match_reference_in_members(&members, &req.original_skill_id)?
-            .unwrap_or_else(|| req.original_skill_id.clone());
-        let alternative_skill_id =
-            Self::match_reference_in_members(&members, &req.alternative_skill_id)?
-                .unwrap_or_else(|| req.alternative_skill_id.clone());
+        let original = Self::match_reference_in_members(&members, &req.original_skill_id)?;
+        let alternative = Self::match_reference_in_members(&members, &req.alternative_skill_id)?;
+        let original_skill_id = original.map_or_else(
+            || req.original_skill_id.clone(),
+            |reference| reference.member.skill_id.clone(),
+        );
+        let alternative_skill_id = alternative.map_or_else(
+            || req.alternative_skill_id.clone(),
+            |reference| reference.member.skill_id.clone(),
+        );
         if original_skill_id == alternative_skill_id {
             // Two different spellings of one skill, for instance its id and its invocation
             // name, are still one skill and cannot be a correction.
@@ -6001,14 +6093,12 @@ impl LedgerStore {
             ));
         }
 
-        let alt_member = members.iter().find(|m| m.skill_id == alternative_skill_id);
-
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
 
-        match alt_member {
+        match alternative {
             None => {
                 // Alternative is historically absent: record prospective proposal, ZERO judgments committed!
                 let proposal_id = format!("prop-{}", generate_random_hex(12));
@@ -6054,8 +6144,8 @@ impl LedgerStore {
                 // Alternative was present: must be eligible!
                 if !alt.eligible || alt.exclusion_reason.is_some() {
                     return Err(FeedbackError::IneligibleAlternative {
-                        skill_id: alt.skill_id.clone(),
-                        reason: alt.exclusion_reason.clone(),
+                        skill_id: alt.member.skill_id.clone(),
+                        reason: alt.exclusion_reason.map(str::to_owned),
                     });
                 }
 

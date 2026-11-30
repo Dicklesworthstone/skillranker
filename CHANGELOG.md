@@ -54,6 +54,15 @@
 
 ### Fixed
 
+- Corrective feedback now uses event-specific exclusions, snoozes, and proven
+  reusable loads from the full historical roster. Snapshot identities include
+  eligibility, and aliases preserve their individual invocation restrictions
+  while resolving to one physical skill for judgments. Same-file aliases cannot
+  form a correction pair. Legacy snapshots remain readable.
+- Explicit alias requests retain their real source revision in output and replay
+  capture. Manual-only requests carry their restriction through JSON, table, and
+  hook output, omit autonomous load paths, and report malformed output as a typed
+  failure instead of panicking.
 - Explicit prompt directives ignore Markdown blockquotes, indented code, variable
   length code fences and spans, escaped quotations, and unfinished examples.
   Removing quoted text cannot synthesize a new target. References by both name

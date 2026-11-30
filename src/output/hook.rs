@@ -127,16 +127,23 @@ pub fn render_claude_hook_advice(
             }
 
             let mut names = Vec::new();
+            let mut manual_names = Vec::new();
             for s in skills {
                 let raw_name = s["invocation_name"]
                     .as_str()
                     .or_else(|| s["name"].as_str())
                     .unwrap_or("");
                 let clean_name = validate_clean_name(raw_name)?;
-                names.push(clean_name);
+                if s["manual_only"].as_bool() == Some(true) {
+                    manual_names.push(clean_name);
+                } else {
+                    names.push(clean_name);
+                }
             }
 
-            let text = if names.len() == 1 {
+            let mut text = if names.is_empty() {
+                String::new()
+            } else if names.len() == 1 {
                 format!(
                     "User requested skill: {}. Follow explicit skill requests and applicable instructions.",
                     names[0]
@@ -147,6 +154,16 @@ pub fn render_claude_hook_advice(
                     names.join(", ")
                 )
             };
+            if !manual_names.is_empty() {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&format!(
+                    "User requested manual-only {}: {}. These require user invocation; do not invoke them autonomously or read their files to bypass that restriction.",
+                    if manual_names.len() == 1 { "skill" } else { "skills" },
+                    manual_names.join(", "),
+                ));
+            }
 
             // Bounds check
             HOOK_ADDITIONAL_CONTEXT_SCALARS

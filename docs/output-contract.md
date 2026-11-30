@@ -56,6 +56,14 @@ or establish confirmed delivery; stdout and a database commit remain non-atomic.
 
 Each skill separates `skill_id`, display `name`, validated `invocation_name`,
 nullable local `path`, and a 64-character lowercase hexadecimal `content_hash`.
+Explicit results additionally carry `invocation_kind: "agent" | "manual-only"`
+and a matching boolean `manual_only`. A manual-only reference has a null
+`path`: it identifies a user-requested skill without offering an autonomous
+file-load target. Table output marks it as requiring user invocation, and hook
+output preserves that restriction, including in mixed explicit lists. If either
+field is present, validation requires both to agree; ranked suggestions cannot
+be manual-only. Older v1 documents without these additive fields remain readable.
+
 `sr rank` also labels each skill's `visibility` as `verified` or `unverified`.
 Claude's documented precedence is provisional, so its results are
 `unverified`, and the decision carries an `unverified-visibility` warning.

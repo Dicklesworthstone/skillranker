@@ -864,7 +864,9 @@ Invocation restrictions are part of eligibility. Claude skills with
 `disable-model-invocation: true` or an effective user-only restriction are excluded
 from automatic advice; `user-invocable: false` alone does not exclude agent use.
 A user-requested manual-only skill resolves as a `manual_only` reference, without
-instructing the agent to bypass that restriction by reading its file.
+instructing the agent to bypass that restriction by reading its file. Its JSON
+entry includes `invocation_kind: "manual-only"`, `manual_only: true`, and a null
+load path. Table and hook output identify it as requiring user invocation.
 
 | Resource | Default bound |
 |---|---:|
@@ -1234,8 +1236,12 @@ sr feedback EVENT_ID --skill ORIGINAL_ID --instead BETTER_ID
 The two distinct candidates resolve against historical membership, versions, and
 advisory eligibility. The ledger retains bounded, deduplicated membership
 snapshots of the full roster, including skills outside the shortlist, without
-their bodies or descriptions. An alternative that was manual-only or excluded
-was not a missed advisory candidate. The correction records the original as
+their bodies or descriptions. An alternative that was manual-only, excluded,
+snoozed, or already loaded with proven reusable content was not a missed advisory
+candidate. Eligibility is frozen for each event, so later preference changes do
+not rewrite earlier choices. Historical aliases retain their own restrictions
+and resolve to one physical skill for feedback; two aliases of the same skill
+cannot form a correction pair. The correction records the original as
 unsuitable and the alternative as useful in one atomic transaction, with
 assessor provenance and expected label revisions. A failed alternate lookup
 cannot leave an unintended standalone negative label. `--instead` and

@@ -2049,6 +2049,7 @@ async fn rank_once(
                 &gate,
                 args.ledger_dir.as_deref(),
                 &roster,
+                None,
                 &normalized_context,
                 &record_identity,
                 crate::storage::DecisionKind::Explicit,
@@ -2066,7 +2067,7 @@ async fn rank_once(
                 &roster,
                 clock.now().as_millis(),
                 &progress.evaluated,
-            );
+            )?;
             if let Some(trace_val) =
                 generate_explicit_trace(&args, &roster, &trace_query_scope, &skills)?
             {
@@ -2084,34 +2085,16 @@ async fn rank_once(
                     capture_prose(normalized_context.current_request.text.as_str())?;
                 let mut candidate_options = Vec::with_capacity(skills.len());
                 for s in &skills {
-                    let sk = roster.skills().iter().find(|sk| sk.record().id == s.id);
-                    let (content_hash, source, usage_kind, desc, visibility) = if let Some(sk) = sk
-                    {
-                        let rec = sk.record();
-                        (
-                            rec.source_content.as_str().to_string(),
-                            rec.source.as_str().to_string(),
-                            rec.usage_kind.as_str().to_string(),
-                            Some(capture_prose(rec.description_full.as_str())?),
-                            Some(visibility_label(&rec.visibility).to_owned()),
-                        )
-                    } else {
-                        (
-                            "0".repeat(64),
-                            "workspace".to_string(),
-                            "workflow".to_string(),
-                            None,
-                            None,
-                        )
-                    };
+                    let skill = resolved_explicit_binding(&roster, &s.id)?;
+                    let record = skill.record;
                     candidate_options.push(CapturedCandidate {
                         skill_id: s.id.as_str().to_string(),
                         invocation_name: s.invocation.as_str().to_string(),
-                        visibility,
-                        content_hash,
-                        source,
-                        usage_kind,
-                        description: desc,
+                        visibility: Some(visibility_label(&skill.binding.visibility).to_owned()),
+                        content_hash: record.source_content.as_str().to_string(),
+                        source: skill.binding.source.as_str().to_string(),
+                        usage_kind: record.usage_kind.as_str().to_string(),
+                        description: Some(capture_prose(record.description_full.as_str())?),
                         excerpt: None,
                     });
                 }
@@ -2366,6 +2349,14 @@ async fn rank_once(
         .filter(|(_, reason)| *reason == crate::eligibility::Exclusion::AlreadyLoaded)
         .map(|(id, _)| id.clone())
         .collect();
+    // Feedback needs eligibility for the whole historical roster, including
+    // skills excluded before retrieval. Fit/model misses remain judgeable;
+    // explicit exclusions, snoozes and proven reusable references do not.
+    let historical_eligibility = HistoricalEligibility {
+        excluded: excluded_skills.clone(),
+        snoozed: snoozed_skills.clone(),
+        already_loaded: suppressed_content.clone(),
+    };
     if let Some(verdict) = admission.verdict {
         match verdict {
             Verdict::Abstain(reason) => {
@@ -2373,6 +2364,7 @@ async fn rank_once(
                     &gate,
                     args.ledger_dir.as_deref(),
                     &roster,
+                    Some(&historical_eligibility),
                     &normalized_context,
                     &record_identity,
                     crate::storage::DecisionKind::Abstain,
@@ -2585,6 +2577,7 @@ async fn rank_once(
             &gate,
             args.ledger_dir.as_deref(),
             &roster,
+            Some(&historical_eligibility),
             &normalized_context,
             &record_identity,
             crate::storage::DecisionKind::Abstain,
@@ -3479,6 +3472,7 @@ async fn rank_once(
                 &gate,
                 args.ledger_dir.as_deref(),
                 &roster,
+                Some(&historical_eligibility),
                 &normalized_context,
                 &record_identity,
                 crate::storage::DecisionKind::Abstain,
@@ -3855,6 +3849,7 @@ async fn rank_once(
                     &gate,
                     args.ledger_dir.as_deref(),
                     &roster,
+                    Some(&historical_eligibility),
                     &normalized_context,
                     &record_identity,
                     crate::storage::DecisionKind::Abstain,
@@ -3922,6 +3917,7 @@ async fn rank_once(
                     &gate,
                     args.ledger_dir.as_deref(),
                     &roster,
+                    Some(&historical_eligibility),
                     &normalized_context,
                     &record_identity,
                     crate::storage::DecisionKind::Unavailable,
@@ -3994,6 +3990,7 @@ async fn rank_once(
         &gate,
         args.ledger_dir.as_deref(),
         &roster,
+        Some(&historical_eligibility),
         &normalized_context,
         &record_identity,
         crate::storage::DecisionKind::Ranked,
@@ -5124,6 +5121,31 @@ fn map_transport_error(kind: TransportErrorKind) -> PipelineFailure {
     }
 }
 
+fn resolved_explicit_binding<'a>(
+    roster: &'a ResolvedRoster,
+    id: &SkillId,
+) -> Result<AdvisorySkill<'a>, PipelineFailure> {
+    roster
+        .skills()
+        .iter()
+        .find_map(|skill| {
+            skill
+                .bindings()
+                .iter()
+                .find(|binding| &binding.id == id)
+                .map(|binding| AdvisorySkill {
+                    record: skill.record(),
+                    binding,
+                })
+        })
+        .ok_or_else(|| {
+            failure(
+                ErrorKind::RosterChanged,
+                "An explicitly resolved binding is absent from its roster snapshot",
+            )
+        })
+}
+
 fn build_explicit_document(
     skills: &[ResolvedExplicitSkill],
     context: &NormalizedContext,
@@ -5131,49 +5153,36 @@ fn build_explicit_document(
     roster: &ResolvedRoster,
     elapsed_ms: u64,
     evaluated: &Evaluated,
-) -> OutputDocument {
+) -> Result<OutputDocument, PipelineFailure> {
     let quality = &evaluated.quality;
     let (warnings, warnings_omitted) = roster_warnings(roster, evaluated.source_warning.as_ref());
     let skill_values: Vec<Value> = skills
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            let sk = roster.skills().iter().find(|sk| sk.record().id == s.id);
-            let (name, path_str, content_hash, visibility) = if let Some(sk) = sk {
-                let rec = sk.record();
-                let p = match &rec.target {
-                    LoadTarget::File(p) => p.as_path().display().to_string(),
-                    LoadTarget::Harness(h) => h.as_str().to_string(),
-                };
-                (
-                    rec.display_name.as_str(),
-                    p,
-                    rec.source_content.as_str().to_string(),
-                    visibility_label(&rec.visibility),
-                )
-            } else {
-                (
-                    s.invocation.as_str(),
-                    String::new(),
-                    String::new(),
-                    "unverified",
-                )
-            };
-            json!({
+            let skill = resolved_explicit_binding(roster, &s.id)?;
+            let record = skill.record;
+            let path = (!s.manual_only).then(|| match &record.target {
+                LoadTarget::File(path) => path.as_path().display().to_string(),
+                LoadTarget::Harness(target) => target.as_str().to_string(),
+            });
+            Ok(json!({
                 "rank": i + 1,
                 "skill_id": s.id.as_str(),
-                "name": name,
+                "name": record.display_name.as_str(),
                 "invocation_name": s.invocation.as_str(),
+                "invocation_kind": if s.manual_only { "manual-only" } else { "agent" },
+                "manual_only": s.manual_only,
                 "rank_score": null,
                 "rerank_probability": null,
                 "wide_probability": null,
                 "fits": null,
-                "path": path_str,
-                "content_hash": content_hash,
-                "visibility": visibility,
-            })
+                "path": path,
+                "content_hash": record.source_content.as_str(),
+                "visibility": visibility_label(&skill.binding.visibility),
+            }))
         })
-        .collect();
+        .collect::<Result<_, PipelineFailure>>()?;
 
     let event_id = record_identity.event_id.as_str();
 
@@ -5231,7 +5240,12 @@ fn build_explicit_document(
         "elapsed_ms": elapsed_ms,
     });
 
-    OutputDocument::from_value(val).expect("valid explicit document")
+    OutputDocument::from_value(val).map_err(|error| {
+        failure(
+            ErrorKind::OutputLimit,
+            format!("Explicit output: {error:?}"),
+        )
+    })
 }
 
 /// The admitted input's quality. Before rendering it describes the full
@@ -5806,11 +5820,21 @@ fn attempt_evidence<'a>(
     })
 }
 
+/// Local advisory restrictions in force for this ranking. Model retrieval,
+/// fit and shortlist misses deliberately do not make a historical alternative
+/// ineligible for corrective feedback.
+struct HistoricalEligibility {
+    excluded: BTreeSet<SkillId>,
+    snoozed: BTreeSet<SkillId>,
+    already_loaded: BTreeSet<SkillId>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_ledger_record(
     gate: &EffectGate,
     ledger_dir: Option<&Path>,
     roster: &ResolvedRoster,
+    eligibility: Option<&HistoricalEligibility>,
     context: &NormalizedContext,
     record_identity: &RankingRecordIdentity,
     decision: crate::storage::DecisionKind,
@@ -5824,51 +5848,74 @@ fn prepare_ledger_record(
     if matches!(gate.ledger(), crate::privacy::StoreAccess::Disabled(_)) {
         return None;
     }
-    let snapshot_members: Vec<crate::storage::SnapshotMember> = roster
-        .skills()
-        .iter()
-        .map(|skill| {
-            let rec = skill.record();
-            let eligible_binding = skill.bindings().iter().find(|b| {
-                matches!(b.visibility, crate::roster::Visibility::Verified { .. })
-                    && b.restrictions.agent_invocable
-            });
-            let (eligible, invocation_name, exclusion_reason) = match eligible_binding {
-                Some(b) => (true, Some(b.invocation.as_str().to_string()), None),
-                None => {
-                    let first_b = skill.bindings().first();
-                    let reason = first_b.map(|b| {
-                        if !b.restrictions.agent_invocable {
-                            "not-agent-invocable".to_string()
-                        } else {
-                            match &b.visibility {
-                                crate::roster::Visibility::Shadowed { .. } => {
-                                    "shadowed".to_string()
-                                }
-                                crate::roster::Visibility::Ambiguous => "ambiguous".to_string(),
-                                crate::roster::Visibility::Unverified => "unverified".to_string(),
-                                _ => "ineligible".to_string(),
-                            }
-                        }
-                    });
-                    let inv_name = first_b.map(|b| b.invocation.as_str().to_string());
-                    (false, inv_name, reason)
+    let candidate_ids: BTreeSet<&str> = candidates.iter().map(|c| c.skill_id.as_str()).collect();
+    let mut snapshot_members = Vec::with_capacity(roster.skills().len());
+    for skill in roster.skills() {
+        let rec = skill.record();
+        // A provider option or explicit request names a binding, which can be
+        // an alias rather than the record's arbitrary canonical file binding.
+        // Preserve that observed identity as the judgment key for this event.
+        let primary = skill
+            .bindings()
+            .iter()
+            .find(|binding| candidate_ids.contains(binding.id.as_str()))
+            .or_else(|| {
+                skill.bindings().iter().find(|binding| {
+                    matches!(binding.visibility, Visibility::Verified { .. })
+                        && binding.restrictions.agent_invocable
+                })
+            })
+            .or_else(|| skill.bindings().first())?;
+        let contains = |ids: &BTreeSet<SkillId>| {
+            ids.contains(&rec.id) || skill.bindings().iter().any(|b| ids.contains(&b.id))
+        };
+        let local_reason = match eligibility {
+            Some(state) if contains(&state.snoozed) => Some("snoozed"),
+            Some(state) if contains(&state.excluded) => Some("excluded"),
+            Some(state) if contains(&state.already_loaded) => Some("already-loaded"),
+            Some(_) => None,
+            // Explicit resolution exits before advisory controls and loaded
+            // evidence are assessed. Do not invent eligibility for that path.
+            None => Some("eligibility-not-assessed"),
+        };
+        let exclusion_reason =
+            |binding: &crate::roster::resolution::Binding| match &binding.visibility {
+                Visibility::Shadowed { .. } => Some("shadowed"),
+                Visibility::Ambiguous => Some("ambiguous"),
+                Visibility::Unverified => Some("unverified"),
+                Visibility::Verified { .. } if !binding.restrictions.agent_invocable => {
+                    Some("not-agent-invocable")
                 }
+                Visibility::Verified { .. } => local_reason,
             };
-            crate::storage::SnapshotMember {
-                skill_id: rec.id.as_str().to_string(),
-                invocation_name: if eligible {
-                    invocation_name
-                } else {
-                    invocation_name.or_else(|| Some(rec.display_name.as_str().to_string()))
-                },
-                content_hash: Some(rec.source_content.as_str().to_string()),
-                source: rec.source.as_str().to_string(),
-                eligible,
-                exclusion_reason,
-            }
-        })
-        .collect();
+        let primary_reason = exclusion_reason(primary);
+        let mut aliases: Vec<_> = skill
+            .bindings()
+            .iter()
+            .filter(|binding| binding.id != primary.id)
+            .map(|binding| {
+                let reason = exclusion_reason(binding);
+                crate::storage::SnapshotAlias {
+                    skill_id: binding.id.as_str().to_owned(),
+                    invocation_name: binding.invocation.as_str().to_owned(),
+                    source: binding.source.as_str().to_owned(),
+                    eligible: reason.is_none(),
+                    exclusion_reason: reason.map(str::to_owned),
+                }
+            })
+            .collect();
+        aliases.sort_by(|a, b| a.skill_id.cmp(&b.skill_id));
+        snapshot_members.push(crate::storage::SnapshotMember {
+            skill_id: primary.id.as_str().to_owned(),
+            invocation_name: Some(primary.invocation.as_str().to_owned()),
+            content_hash: Some(rec.source_content.as_str().to_owned()),
+            source: primary.source.as_str().to_owned(),
+            eligible: primary_reason.is_none(),
+            exclusion_reason: primary_reason.map(str::to_owned),
+            aliases,
+        });
+    }
+    snapshot_members.sort_by(|a, b| a.skill_id.cmp(&b.skill_id));
 
     let members_json = match serde_json::to_string(&snapshot_members) {
         Ok(j) => j,
@@ -5881,10 +5928,23 @@ fn prepare_ledger_record(
         .as_millis() as u64;
 
     let adapter = context.harness.as_str();
+    // Identical disk rosters may have different exclusions, snoozes or loaded
+    // evidence in two turns. Include the actual recorded eligibility in the
+    // immutable snapshot identity so neither turn overwrites the other's facts.
+    let membership_identity = format!(
+        "eligibility-v1:{}:{}:{}",
+        crate::roster::evidence::snapshot_id(roster).as_str(),
+        if roster.is_partial() {
+            "partial"
+        } else {
+            "complete"
+        },
+        ContentHash::from_bytes(members_json.as_bytes()).as_str(),
+    );
     let snapshot_id = crate::storage::NewRosterSnapshot::scoped_id(
         &record_identity.workspace_root,
         adapter,
-        crate::roster::evidence::snapshot_id(roster).as_str(),
+        &membership_identity,
     );
     let total_candidates = snapshot_members.len() as u64;
     let eligible_candidates = snapshot_members.iter().filter(|m| m.eligible).count() as u64;

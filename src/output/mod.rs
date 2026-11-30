@@ -658,6 +658,21 @@ fn validate_decision(m: &Map<String, Value>, decision: Decision) -> Result<CliEx
         if !path.is_null() {
             text(path)?;
         }
+        // Explicit requests can identify user-only skills without granting an
+        // agent permission to invoke them or to bypass the harness by reading
+        // their source file. Older v1 records omit these additive fields.
+        if s.contains_key("invocation_kind") || s.contains_key("manual_only") {
+            let manual_only = boolean(s, "manual_only")?;
+            let invocation_kind = text(field(s, "invocation_kind")?)?;
+            if !matches!(invocation_kind, "agent" | "manual-only") {
+                return Err(ContractError::InvalidField);
+            }
+            if manual_only != (invocation_kind == "manual-only")
+                || (manual_only && (decision != Decision::Explicit || !path.is_null()))
+            {
+                return Err(ContractError::InconsistentFields);
+            }
+        }
         for name in [
             "rank_score",
             "wide_probability",

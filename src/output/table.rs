@@ -306,7 +306,12 @@ fn render_explicit_view(val: &Value) -> String {
             name_width,
             true,
         );
-        out.push_str(&format!("{c_cmd}  {c_id}  {c_name}  Required\n"));
+        let status = if s["manual_only"].as_bool() == Some(true) {
+            "Required (user invocation only)"
+        } else {
+            "Required"
+        };
+        out.push_str(&format!("{c_cmd}  {c_id}  {c_name}  {status}\n"));
     }
 
     out

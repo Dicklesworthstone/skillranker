@@ -34,6 +34,7 @@ fn controlling_terminal_keys_refresh_resize_and_signals_restore_real_modes() {
         eligible_candidates: 1,
         membership_coverage: MembershipCoverage::Complete,
         members_json: serde_json::to_string(&vec![SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "tui-recorded-skill".into(),
             invocation_name: Some("recorded-skill".into()),
             content_hash: Some("a".repeat(64)),

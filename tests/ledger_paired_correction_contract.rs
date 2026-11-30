@@ -24,6 +24,126 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[test]
+fn aliases_share_one_feedback_identity_without_weakening_binding_restrictions() {
+    let dir = temp_private_dir("alias-restrictions");
+    let (inv, cx) = test_invocation();
+    init_ledger(&inv, &cx, LedgerLocation::Directory(dir.clone())).unwrap();
+    let mut store = match open_ledger(
+        &inv,
+        &cx,
+        LedgerAccess::ExistingOnly,
+        LedgerLocation::Directory(dir.clone()),
+    )
+    .unwrap()
+    {
+        LedgerOpen::Ready(store) => store,
+        other => panic!("expected qualified ledger: {other:?}"),
+    };
+    let members = vec![
+        SnapshotMember {
+            skill_id: "alpha".into(),
+            invocation_name: Some("alpha".into()),
+            content_hash: Some("hash-alpha".into()),
+            source: "workspace".into(),
+            eligible: true,
+            exclusion_reason: None,
+            aliases: vec![
+                SnapshotAlias {
+                    skill_id: "alpha-alias-id".into(),
+                    invocation_name: "alpha-alias".into(),
+                    source: "workspace".into(),
+                    eligible: true,
+                    exclusion_reason: None,
+                },
+                SnapshotAlias {
+                    skill_id: "alpha-shadowed-id".into(),
+                    invocation_name: "alpha-shadowed".into(),
+                    source: "other-root".into(),
+                    eligible: false,
+                    exclusion_reason: Some("shadowed".into()),
+                },
+            ],
+        },
+        SnapshotMember {
+            skill_id: "beta".into(),
+            invocation_name: Some("beta".into()),
+            content_hash: Some("hash-beta".into()),
+            source: "workspace".into(),
+            eligible: true,
+            exclusion_reason: None,
+            aliases: Vec::new(),
+        },
+    ];
+    let snapshot = make_snapshot("snap-aliases", &members, MembershipCoverage::Complete);
+    let event = make_event("event-aliases", Some(&snapshot.snapshot_id));
+    let candidate = make_candidate(&event.event_id, "beta", 1, false, None);
+    let stamp = store.stamp();
+    store
+        .record_ranking_event(
+            inv.clock(),
+            &cx,
+            &event,
+            &[candidate],
+            Some(&snapshot),
+            stamp,
+        )
+        .unwrap();
+    let mut correction = PairedCorrectionRequest {
+        event_id: event.event_id.clone(),
+        original_skill_id: "beta".into(),
+        alternative_skill_id: "alpha-shadowed".into(),
+        reason_code: None,
+        provenance: None,
+        expected_version: None,
+    };
+    let stamp = store.stamp();
+    let refused = store
+        .record_paired_correction(inv.clock(), &cx, &correction, stamp)
+        .unwrap_err();
+    assert!(matches!(
+        refused,
+        FeedbackError::IneligibleAlternative { skill_id, reason }
+            if skill_id == "alpha" && reason.as_deref() == Some("shadowed")
+    ));
+    assert!(
+        store
+            .get_judgment(inv.clock(), &cx, &event.event_id, "beta")
+            .unwrap()
+            .is_none()
+    );
+    correction.original_skill_id = "alpha".into();
+    correction.alternative_skill_id = "alpha-alias-id".into();
+    assert!(matches!(
+        store.record_paired_correction(inv.clock(), &cx, &correction, stamp),
+        Err(FeedbackError::IdenticalSkills)
+    ));
+    correction.original_skill_id = "beta".into();
+    let (outcome, _) = store
+        .record_paired_correction(inv.clock(), &cx, &correction, stamp)
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        FeedbackOutcome::PairedCorrection { alternative_skill_id, .. }
+            if alternative_skill_id == "alpha"
+    ));
+    assert_eq!(
+        store
+            .get_judgment(inv.clock(), &cx, &event.event_id, "alpha")
+            .unwrap()
+            .unwrap()
+            .label,
+        JudgmentLabel::Useful
+    );
+    assert!(
+        store
+            .get_judgment(inv.clock(), &cx, &event.event_id, "alpha-alias-id")
+            .unwrap()
+            .is_none()
+    );
+    assert!(inv.shutdown());
+}
+
 fn test_invocation() -> (ProcessInvocation, Cx) {
     let inv = ProcessInvocation::enter().expect("process invocation");
     let cx = inv.request_cx().expect("request cx");
@@ -131,6 +251,7 @@ fn unchanged_roster_snapshot_deduplication() {
 
     let members = vec![
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "git-commit".into(),
             invocation_name: Some("git-commit".into()),
             content_hash: Some("hash-git-123".into()),
@@ -139,6 +260,7 @@ fn unchanged_roster_snapshot_deduplication() {
             exclusion_reason: None,
         },
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "code-review".into(),
             invocation_name: Some("code-review".into()),
             content_hash: Some("hash-cr-456".into()),
@@ -223,6 +345,7 @@ fn valid_paired_correction_atomic_commit() {
 
     let members = vec![
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "inferior-skill".into(),
             invocation_name: Some("inferior-skill".into()),
             content_hash: Some("hash-inf".into()),
@@ -231,6 +354,7 @@ fn valid_paired_correction_atomic_commit() {
             exclusion_reason: None,
         },
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "superior-skill".into(),
             invocation_name: Some("superior-skill".into()),
             content_hash: Some("hash-sup".into()),
@@ -366,6 +490,7 @@ fn ineligible_alternative_aborts_transaction_zero_judgments() {
 
     let members = vec![
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "active-skill".into(),
             invocation_name: Some("active-skill".into()),
             content_hash: Some("hash-act".into()),
@@ -374,6 +499,7 @@ fn ineligible_alternative_aborts_transaction_zero_judgments() {
             exclusion_reason: None,
         },
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "shadowed-skill".into(),
             invocation_name: Some("shadowed-skill".into()),
             content_hash: Some("hash-shd".into()),
@@ -382,6 +508,7 @@ fn ineligible_alternative_aborts_transaction_zero_judgments() {
             exclusion_reason: Some("shadowed".into()),
         },
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "manual-only-skill".into(),
             invocation_name: Some("manual-only-skill".into()),
             content_hash: Some("hash-man".into()),
@@ -390,6 +517,7 @@ fn ineligible_alternative_aborts_transaction_zero_judgments() {
             exclusion_reason: Some("manual-only".into()),
         },
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "excluded-skill".into(),
             invocation_name: Some("excluded-skill".into()),
             content_hash: Some("hash-exc".into()),
@@ -514,6 +642,7 @@ fn absent_alternative_records_prospective_proposal() {
     };
 
     let members = vec![SnapshotMember {
+        aliases: Vec::new(),
         skill_id: "existing-skill".into(),
         invocation_name: Some("existing-skill".into()),
         content_hash: Some("hash-ex".into()),
@@ -608,6 +737,7 @@ fn outside_shortlist_eligible_alternative_accepted() {
     // 5 skills in full snapshot
     let members: Vec<SnapshotMember> = (1..=5)
         .map(|i| SnapshotMember {
+            aliases: Vec::new(),
             skill_id: format!("skill-{}", i),
             invocation_name: Some(format!("skill-{}", i)),
             content_hash: Some(format!("hash-{}", i)),
@@ -713,6 +843,7 @@ fn missing_snapshot_fails_closed() {
 
     // 2. Snapshot with partial coverage
     let members = vec![SnapshotMember {
+        aliases: Vec::new(),
         skill_id: "skill-a".into(),
         invocation_name: Some("skill-a".into()),
         content_hash: Some("hash-a".into()),
@@ -793,6 +924,7 @@ fn revision_conflict_prevents_stale_overwrites() {
 
     let members = vec![
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "skill-alpha".into(),
             invocation_name: Some("skill-alpha".into()),
             content_hash: Some("hash-alpha".into()),
@@ -801,6 +933,7 @@ fn revision_conflict_prevents_stale_overwrites() {
             exclusion_reason: None,
         },
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "skill-beta".into(),
             invocation_name: Some("skill-beta".into()),
             content_hash: Some("hash-beta".into()),
@@ -921,6 +1054,7 @@ fn single_feedback_useful_and_harmful() {
     };
 
     let members = vec![SnapshotMember {
+        aliases: Vec::new(),
         skill_id: "single-test-skill".into(),
         invocation_name: Some("single-test-skill".into()),
         content_hash: Some("hash-single".into()),
@@ -1035,6 +1169,7 @@ fn cli_feedback_command_e2e() {
 
     let members = vec![
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "skill-cli-1".into(),
             invocation_name: Some("skill-cli-1".into()),
             content_hash: Some("hash-c1".into()),
@@ -1043,6 +1178,7 @@ fn cli_feedback_command_e2e() {
             exclusion_reason: None,
         },
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "skill-cli-2".into(),
             invocation_name: Some("skill-cli-2".into()),
             content_hash: Some("hash-c2".into()),
@@ -1051,6 +1187,7 @@ fn cli_feedback_command_e2e() {
             exclusion_reason: None,
         },
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "skill-cli-inelig".into(),
             invocation_name: Some("skill-cli-inelig".into()),
             content_hash: Some("hash-cinel".into()),
@@ -1236,6 +1373,7 @@ fn invalid_alternative_leaves_existing_original_untouched() {
 
     let members = vec![
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "orig-skill".into(),
             invocation_name: Some("orig-skill".into()),
             content_hash: Some("hash-orig".into()),
@@ -1244,6 +1382,7 @@ fn invalid_alternative_leaves_existing_original_untouched() {
             exclusion_reason: None,
         },
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "shadowed-alt".into(),
             invocation_name: Some("shadowed-alt".into()),
             content_hash: Some("hash-shd".into()),
@@ -1347,6 +1486,7 @@ fn partial_group_revision_invalidates_derivation() {
 
     let members = vec![
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "paired-orig".into(),
             invocation_name: Some("paired-orig".into()),
             content_hash: Some("hash-po".into()),
@@ -1355,6 +1495,7 @@ fn partial_group_revision_invalidates_derivation() {
             exclusion_reason: None,
         },
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "paired-alt".into(),
             invocation_name: Some("paired-alt".into()),
             content_hash: Some("hash-pa".into()),
@@ -1483,6 +1624,7 @@ fn multiple_acceptable_alternatives_stay_partial() {
 
     let members = vec![
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "skill-1".into(),
             invocation_name: Some("skill-1".into()),
             content_hash: Some("hash-1".into()),
@@ -1491,6 +1633,7 @@ fn multiple_acceptable_alternatives_stay_partial() {
             exclusion_reason: None,
         },
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "skill-2".into(),
             invocation_name: Some("skill-2".into()),
             content_hash: Some("hash-2".into()),
@@ -1499,6 +1642,7 @@ fn multiple_acceptable_alternatives_stay_partial() {
             exclusion_reason: None,
         },
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "skill-3".into(),
             invocation_name: Some("skill-3".into()),
             content_hash: Some("hash-3".into()),
@@ -1507,6 +1651,7 @@ fn multiple_acceptable_alternatives_stay_partial() {
             exclusion_reason: None,
         },
         SnapshotMember {
+            aliases: Vec::new(),
             skill_id: "skill-4".into(),
             invocation_name: Some("skill-4".into()),
             content_hash: Some("hash-4".into()),
