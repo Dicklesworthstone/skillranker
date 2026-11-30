@@ -100,15 +100,11 @@ struct Term<'a> {
     source: &'a str,
 }
 
-/// Compile deduplicated literal terms, interleaving sources so a terse request
-/// retains task/error evidence and a long request cannot consume every slot.
-/// All input scanning, allocations, analysis and parser work are bounded by the
-/// constants above. Check the invocation Cx between bounded synchronous stages.
-pub fn compile_query(
+fn analyze_sources<'a>(
     cx: &Cx,
-    input: QueryInput<'_>,
-) -> Result<QueryCompilation, QueryCompileError> {
-    let mut diagnostics = QueryDiagnostics::default();
+    input: QueryInput<'a>,
+    diagnostics: &mut QueryDiagnostics,
+) -> Result<[Vec<Term<'a>>; 3], QueryCompileError> {
     let mut sources = [Vec::new(), Vec::new(), Vec::new()];
     let mut analyzer = FrankensearchTokenizer::default();
     for (i, source) in [input.latest_request, input.active_task, input.recent_errors]
@@ -122,13 +118,25 @@ pub fn compile_query(
             diagnostics.analyzed_tokens += 1;
             sources[i].push(Term {
                 normalized: token.text.clone(),
-                // Render the original token spelling: Unicode lowercase is not
-                // always idempotent under tokenization (e.g. dotted capital I).
-                // Quill then analyzes it exactly once, as it does for documents.
+                // Analyze the original spelling once, just as document indexing
+                // does; lowercasing a dotted capital I twice changes its terms.
                 source: &bounded[token.offset_from..token.offset_to],
             });
         });
     }
+    Ok(sources)
+}
+
+/// Compile deduplicated literal terms, interleaving sources so a terse request
+/// retains task/error evidence and a long request cannot consume every slot.
+/// All input scanning, allocations, analysis and parser work are bounded by the
+/// constants above. Check the invocation Cx between bounded synchronous stages.
+pub fn compile_query(
+    cx: &Cx,
+    input: QueryInput<'_>,
+) -> Result<QueryCompilation, QueryCompileError> {
+    let mut diagnostics = QueryDiagnostics::default();
+    let sources = analyze_sources(cx, input, &mut diagnostics)?;
 
     let mut seen = BTreeSet::new();
     let mut expected = BTreeSet::new();
@@ -180,6 +188,96 @@ pub fn compile_query(
         query: Some(LiteralQuery(rendered)),
         diagnostics,
     })
+}
+
+/// Compile independent views under one aggregate literal-query budget. A view
+/// is empty only when bounded analysis found no terms, before any searches.
+/// Nonempty views that cannot fit a single complete term fail the experiment.
+fn compile_multiview_queries(
+    cx: &Cx,
+    input: QueryInput<'_>,
+    diagnostics: &mut QueryDiagnostics,
+    views: &mut MultiviewDiagnostics,
+) -> Result<Vec<(usize, LiteralQuery)>, QueryCompileError> {
+    let sources = analyze_sources(cx, input, diagnostics)?;
+    let mut enabled = [false; 3];
+    let mut normalized_views = BTreeSet::new();
+    for (i, source) in sources.iter().enumerate() {
+        let normalized: BTreeSet<_> = source.iter().map(|term| term.normalized.as_str()).collect();
+        if normalized.is_empty() {
+            views.empty_views += 1;
+        } else if !normalized_views.insert(normalized) {
+            // OR-query meaning is independent of spelling, repetition and order.
+            views.duplicate_views += 1;
+        } else {
+            enabled[i] = true;
+        }
+    }
+
+    let mut seen: [BTreeSet<&str>; 3] = Default::default();
+    let mut expected: [BTreeSet<&str>; 3] = Default::default();
+    let mut rendered: [String; 3] = Default::default();
+    let rounds = sources.iter().map(Vec::len).max().unwrap_or(0);
+    for round in 0..rounds {
+        cx.checkpoint().map_err(|_| QueryCompileError::Cancelled)?;
+        for (i, source) in sources.iter().enumerate() {
+            if !enabled[i] {
+                continue;
+            }
+            let Some(term) = source.get(round) else {
+                continue;
+            };
+            if !seen[i].insert(term.normalized.as_str()) {
+                diagnostics.duplicate_terms += 1;
+                continue;
+            }
+            if diagnostics.emitted_terms == MAX_QUERY_TERMS {
+                diagnostics.term_limit_reached = true;
+                diagnostics.omitted_terms += 1;
+                continue;
+            }
+            let literal = quote_literal(term.source);
+            let separator = if rendered[i].is_empty() { "" } else { " OR " };
+            let added = separator.len() + literal.chars().count();
+            if diagnostics.query_scalars + added > MAX_QUERY_SCALARS {
+                diagnostics.scalar_limit_reached = true;
+                diagnostics.omitted_terms += 1;
+                continue;
+            }
+            rendered[i].push_str(separator);
+            rendered[i].push_str(&literal);
+            diagnostics.query_scalars += added;
+            diagnostics.emitted_terms += 1;
+            expected[i].insert(term.normalized.as_str());
+        }
+    }
+
+    let mut queries = Vec::with_capacity(3);
+    let mut emitted_views = BTreeSet::new();
+    for (i, rendered) in rendered.into_iter().enumerate() {
+        if !enabled[i] {
+            continue;
+        }
+        cx.checkpoint().map_err(|_| QueryCompileError::Cancelled)?;
+        if expected[i].is_empty() {
+            return Err(QueryCompileError::UnrepresentableTerms);
+        }
+        // Truncation can make originally different views identical. They still
+        // get one vote, and only the actual queries consume the search budget.
+        if !emitted_views.insert(expected[i].clone()) {
+            views.duplicate_views += 1;
+            continue;
+        }
+        validate_query(&rendered, &expected[i])?;
+        views.view_query_terms[i] = expected[i].len();
+        views.view_query_scalars[i] = rendered.chars().count();
+        queries.push((i, LiteralQuery(rendered)));
+    }
+    views.active_views = queries.len();
+    diagnostics.emitted_terms = views.view_query_terms.iter().sum();
+    diagnostics.query_scalars = views.view_query_scalars.iter().sum();
+    cx.checkpoint().map_err(|_| QueryCompileError::Cancelled)?;
+    Ok(queries)
 }
 
 fn validate_query(rendered: &str, expected: &BTreeSet<&str>) -> Result<(), QueryCompileError> {
@@ -298,6 +396,8 @@ fn preserves_terms(query: &Query, expected: &BTreeSet<&str>) -> bool {
 
 /// Versioned mapping/selection policy, separate from the pinned engine version.
 pub const RETRIEVAL_VERSION: &str = "roster-quill-v1";
+pub const MULTIVIEW_RETRIEVAL_VERSION: &str = "roster-quill-multiview-rrf-v1";
+pub const MULTIVIEW_RRF_K: f64 = 60.0;
 pub const RETRIEVAL_SCHEMA: &str = "quill-default-content-title-v1";
 pub const MAX_CANDIDATES: usize = 254;
 pub const TITLE_SCALARS: usize = 2048;
@@ -339,6 +439,23 @@ impl RetrievalBudget {
 pub enum RetrievalMethod {
     FullRoster,
     QuillBm25,
+    QuillMultiview,
+}
+
+/// Counts only: indices always mean request, active task and recent error.
+/// A zero/None slot can be an empty or duplicate view, never a failed search
+/// silently excluded from a successful fused result.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
+pub struct MultiviewDiagnostics {
+    pub active_views: usize,
+    pub empty_views: usize,
+    pub duplicate_views: usize,
+    pub attempted_views: usize,
+    pub completed_views: usize,
+    pub view_hits: [Option<usize>; 3],
+    pub view_query_terms: [usize; 3],
+    pub view_query_scalars: [usize; 3],
+    pub per_view_query_fuel: u64,
 }
 #[derive(Clone, Debug)]
 pub struct RetrievalDiagnostics {
@@ -352,13 +469,15 @@ pub struct RetrievalDiagnostics {
     pub partial_roster: bool,
     /// Candidates omitted relative to the eligible roster, not an exact match count.
     pub truncated: bool,
-    /// The page filled; more matches may exist, without requesting exact count.
+    /// A page or fused selection filled; more matches may exist, without
+    /// requesting an exact count.
     pub hit_limit_reached: bool,
     pub truncated_documents: usize,
     pub indexed_bytes: usize,
     pub build_commit_us: Option<u64>,
     pub search_us: Option<u64>,
     pub query: Option<QueryDiagnostics>,
+    pub multiview: Option<MultiviewDiagnostics>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RetrievalError {
@@ -452,7 +571,39 @@ pub async fn retrieve<'a>(
     cx: &Cx,
     clock: &crate::runtime::EntryClock,
 ) -> Result<RetrievalSelection<'a>, RetrievalFailure> {
-    retrieve_with(roster, excluded, input, budget, cx, clock, false).await
+    retrieve_with(
+        roster,
+        excluded,
+        input,
+        budget,
+        cx,
+        clock,
+        RetrievalStrategy::Combined,
+    )
+    .await
+}
+
+/// Evaluation-only multi-view overflow retrieval. The <=254 eligible-candidate
+/// path is unchanged. Overflow shares one bounded index and divides the query
+/// fuel among normalized distinct views before any search is attempted.
+pub async fn retrieve_multiview<'a>(
+    roster: &'a super::resolution::ResolvedRoster,
+    excluded: &BTreeSet<crate::identity::SkillId>,
+    input: QueryInput<'_>,
+    budget: RetrievalBudget,
+    cx: &Cx,
+    clock: &crate::runtime::EntryClock,
+) -> Result<RetrievalSelection<'a>, RetrievalFailure> {
+    retrieve_with(
+        roster,
+        excluded,
+        input,
+        budget,
+        cx,
+        clock,
+        RetrievalStrategy::Multiview,
+    )
+    .await
 }
 
 /// Rank the eligible roster lexically with Quill even when it fits the wide
@@ -465,7 +616,23 @@ pub async fn retrieve_ranked<'a>(
     cx: &Cx,
     clock: &crate::runtime::EntryClock,
 ) -> Result<RetrievalSelection<'a>, RetrievalFailure> {
-    retrieve_with(roster, excluded, input, budget, cx, clock, true).await
+    retrieve_with(
+        roster,
+        excluded,
+        input,
+        budget,
+        cx,
+        clock,
+        RetrievalStrategy::AlwaysRank,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum RetrievalStrategy {
+    Combined,
+    AlwaysRank,
+    Multiview,
 }
 
 async fn retrieve_with<'a>(
@@ -475,10 +642,15 @@ async fn retrieve_with<'a>(
     budget: RetrievalBudget,
     cx: &Cx,
     clock: &crate::runtime::EntryClock,
-    always_rank: bool,
+    strategy: RetrievalStrategy,
 ) -> Result<RetrievalSelection<'a>, RetrievalFailure> {
+    let multiview = matches!(strategy, RetrievalStrategy::Multiview);
     let mut diagnostics = RetrievalDiagnostics {
-        policy_version: RETRIEVAL_VERSION,
+        policy_version: if multiview {
+            MULTIVIEW_RETRIEVAL_VERSION
+        } else {
+            RETRIEVAL_VERSION
+        },
         engine_version: frankensearch_quill::FRANKENSEARCH_QUILL_CRATE_VERSION,
         schema_version: RETRIEVAL_SCHEMA,
         method: None,
@@ -493,6 +665,7 @@ async fn retrieve_with<'a>(
         build_commit_us: None,
         search_us: None,
         query: None,
+        multiview: None,
     };
     let outcome: Result<Vec<super::resolution::AdvisorySkill<'a>>, RetrievalError> = async {
         retrieval_checkpoint(cx, clock)?;
@@ -525,14 +698,39 @@ async fn retrieve_with<'a>(
         if selected.is_empty() {
             return Err(RetrievalError::NoEligibleCandidates);
         }
-        if selected.len() <= MAX_CANDIDATES && !always_rank {
+        if selected.len() <= MAX_CANDIDATES && !matches!(strategy, RetrievalStrategy::AlwaysRank) {
             diagnostics.admitted_count = selected.len();
             return Ok(selected);
         }
-        diagnostics.method = Some(RetrievalMethod::QuillBm25);
-        let compiled = compile_query(cx, input).map_err(RetrievalError::Query)?;
-        diagnostics.query = Some(compiled.diagnostics);
-        let query = compiled.query.ok_or(RetrievalError::RetrievalEmpty)?;
+        let (queries, per_query_fuel) = if multiview {
+            diagnostics.method = Some(RetrievalMethod::QuillMultiview);
+            let mut query_diagnostics = QueryDiagnostics::default();
+            let mut view_diagnostics = MultiviewDiagnostics::default();
+            let compiled =
+                compile_multiview_queries(cx, input, &mut query_diagnostics, &mut view_diagnostics);
+            diagnostics.query = Some(query_diagnostics);
+            diagnostics.multiview = Some(view_diagnostics);
+            let queries = compiled.map_err(RetrievalError::Query)?;
+            if queries.is_empty() {
+                return Err(RetrievalError::RetrievalEmpty);
+            }
+            // Quill grants fuel separately per search. Partition its aggregate
+            // allowance here so extra views cannot multiply the original cap.
+            let fuel = budget.query_fuel / queries.len() as u64;
+            if fuel == 0 {
+                return Err(RetrievalError::QueryFuel);
+            }
+            if let Some(views) = diagnostics.multiview.as_mut() {
+                views.per_view_query_fuel = fuel;
+            }
+            (queries, fuel)
+        } else {
+            diagnostics.method = Some(RetrievalMethod::QuillBm25);
+            let compiled = compile_query(cx, input).map_err(RetrievalError::Query)?;
+            diagnostics.query = Some(compiled.diagnostics);
+            let query = compiled.query.ok_or(RetrievalError::RetrievalEmpty)?;
+            (vec![(0, query)], budget.query_fuel)
+        };
         retrieval_checkpoint(cx, clock)?;
         let started = std::time::Instant::now();
         let build_result = async {
@@ -595,7 +793,7 @@ async fn retrieve_with<'a>(
                 delta_budget_bytes: budget.delta_bytes,
                 max_ingest_shards: 1,
                 deterministic_ingest: true,
-                query_fuel_budget: budget.query_fuel,
+                query_fuel_budget: per_query_fuel,
                 glob_expansion_limit: MAX_QUERY_TERMS,
                 max_visibility_lag_ms: u64::MAX,
                 ..frankensearch_quill::QuillConfig::default()
@@ -614,41 +812,74 @@ async fn retrieve_with<'a>(
         diagnostics.build_commit_us = Some(elapsed_us(started));
         retrieval_checkpoint(cx, clock)?;
         let index = build_result?;
-        let started = std::time::Instant::now();
-        let page = index
-            .search_paginated(cx, query.as_str(), MAX_CANDIDATES, 0, false)
-            .map_err(engine_error);
-        diagnostics.search_us = Some(elapsed_us(started));
-        retrieval_checkpoint(cx, clock)?;
-        let page = page?;
-        if !page.diagnostics.is_empty()
-            || page.total_count.is_some()
-            || page.doc_count != selected.len() as u64
-            || page.hits.len() > MAX_CANDIDATES
-        {
-            return Err(RetrievalError::EngineContract);
-        }
         let snapshot: BTreeMap<_, _> = selected
             .iter()
             .map(|s| (s.record.id.as_str(), *s))
             .collect();
-        let mut seen = BTreeSet::new();
-        let mut hits = Vec::with_capacity(page.hits.len());
-        for hit in page.hits.iter() {
-            if !hit.score.is_finite() || !seen.insert(hit.document_id.as_str()) {
+        let started = std::time::Instant::now();
+        let mut hits = Vec::new();
+        let mut fused: BTreeMap<&str, (super::resolution::AdvisorySkill<'a>, f64)> =
+            BTreeMap::new();
+        for (view_index, query) in queries {
+            retrieval_checkpoint(cx, clock)?;
+            if let Some(views) = diagnostics.multiview.as_mut() {
+                views.attempted_views += 1;
+            }
+            let page = index
+                .search_paginated(cx, query.as_str(), MAX_CANDIDATES, 0, false)
+                .map_err(engine_error);
+            diagnostics.search_us = Some(elapsed_us(started));
+            retrieval_checkpoint(cx, clock)?;
+            let page = page?;
+            if !page.diagnostics.is_empty()
+                || page.total_count.is_some()
+                || page.doc_count != selected.len() as u64
+                || page.hits.len() > MAX_CANDIDATES
+            {
                 return Err(RetrievalError::EngineContract);
             }
-            hits.push(
-                *snapshot
+            let mut seen = BTreeSet::new();
+            for (rank, hit) in page.hits.iter().enumerate() {
+                if !hit.score.is_finite() || !seen.insert(hit.document_id.as_str()) {
+                    return Err(RetrievalError::EngineContract);
+                }
+                let skill = *snapshot
                     .get(hit.document_id.as_str())
-                    .ok_or(RetrievalError::EngineContract)?,
-            );
+                    .ok_or(RetrievalError::EngineContract)?;
+                if multiview {
+                    let contribution = 1.0 / (MULTIVIEW_RRF_K + (rank + 1) as f64);
+                    fused
+                        .entry(skill.record.id.as_str())
+                        .or_insert((skill, 0.0))
+                        .1 += contribution;
+                } else {
+                    hits.push(skill);
+                }
+            }
+            diagnostics.hit_limit_reached |= page.hits.len() == MAX_CANDIDATES;
+            if let Some(views) = diagnostics.multiview.as_mut() {
+                views.completed_views += 1;
+                views.view_hits[view_index] = Some(page.hits.len());
+            }
+        }
+        if multiview {
+            let mut ordered: Vec<_> = fused.into_values().collect();
+            ordered.sort_by(|(a, a_score), (b, b_score)| {
+                b_score
+                    .total_cmp(a_score)
+                    .then_with(|| a.record.id.cmp(&b.record.id))
+            });
+            diagnostics.hit_limit_reached |= ordered.len() >= MAX_CANDIDATES;
+            hits = ordered
+                .into_iter()
+                .take(MAX_CANDIDATES)
+                .map(|(skill, _)| skill)
+                .collect();
         }
         if hits.is_empty() {
             return Err(RetrievalError::RetrievalEmpty);
         }
         diagnostics.admitted_count = hits.len();
-        diagnostics.hit_limit_reached = hits.len() == MAX_CANDIDATES;
         diagnostics.truncated = hits.len() < selected.len();
         retrieval_checkpoint(cx, clock)?;
         Ok(hits)
