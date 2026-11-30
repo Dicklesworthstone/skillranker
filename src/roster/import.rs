@@ -285,8 +285,21 @@ pub fn import_authorized(
     clock: &EntryClock,
 ) -> Result<ResolvedRoster, ImportError> {
     budget(cx, clock)?;
-    // Only Claude's layout rule is verified; other adapters cannot import yet.
-    if plan.harness().as_str() != crate::adapter::CLAUDE_CODE_ID {
+    // Pi manual input admits only explicit configured direct-layout roots.
+    // Its manifest remains a supplied visibility claim, not native discovery.
+    let pi = plan.harness().as_str() == crate::context::pi::HARNESS_ID;
+    if plan.harness().as_str() != crate::adapter::CLAUDE_CODE_ID && !pi {
+        return Err(ImportError::UnsupportedHarness);
+    }
+    if pi
+        && plan.roots().iter().any(|root| {
+            !root.spec().source().as_str().starts_with("configured.")
+                || !matches!(
+                    root.spec().kind(),
+                    super::discovery::SourceKind::Project | super::discovery::SourceKind::User
+                )
+        })
+    {
         return Err(ImportError::UnsupportedHarness);
     }
     let wires = parse(bytes, plan.harness(), Mode::AuthorizedFiles)?;

@@ -2849,6 +2849,17 @@ fn observe_owned(
     let transcript_file = matches.get_one::<String>("transcript");
     let harness_opt = matches.get_one::<String>("harness");
 
+    let pi_native = transcript_file.is_some()
+        && harness_opt.is_some_and(|harness| harness == crate::context::pi::HARNESS_ID);
+    let roster_file = matches.get_one::<String>("roster");
+    if pi_native && (roster_file.is_none() || config.effective().roster_roots().is_empty()) {
+        return Err((
+            5u8,
+            "unusable-roster",
+            "Pi transcript input requires --roster and explicitly configured roster.roots".into(),
+        ));
+    }
+
     let location = if let Some(dir) = matches.get_one::<String>("dir") {
         crate::storage::LedgerLocation::Directory(PathBuf::from(dir))
     } else {
@@ -2897,11 +2908,13 @@ fn observe_owned(
     } else if let (Some(transcript_str), Some(harness_str)) = (transcript_file, harness_opt) {
         let harness_id = crate::identity::HarnessId::new(harness_str)
             .map_err(|_| (2u8, "invalid-arguments", "Invalid harness ID".into()))?;
-        if harness_id.as_str() != "claude_code" {
+        if harness_id.as_str() != "claude_code"
+            && harness_id.as_str() != crate::context::pi::HARNESS_ID
+        {
             return Err((
                 2u8,
                 "invalid-usage",
-                "Unsupported harness: only claude_code is supported for native transcripts".into(),
+                "Native transcripts support claude_code or pi_agent_rust".into(),
             ));
         }
         let path = PathBuf::from(transcript_str);
@@ -2910,113 +2923,148 @@ fn observe_owned(
         } else {
             workspace.join(path)
         };
-        let session = {
-            let absolute = transcript_path.clone();
-            let ws = workspace.clone();
-            crate::blocking::run_blocking_leaf(
+        if pi_native {
+            let snapshot = crate::context::pi::snapshot_pi(
                 invocation,
                 cx,
-                crate::blocking::BlockingLeafKind::Filesystem,
-                false,
-                move || crate::context::discovery::transcript_session(&absolute, &ws),
+                &transcript_path,
+                &workspace,
+                crate::context::jsonl::CursorKind::Observation,
             )
-            .ok()
-            .and_then(|outcome| outcome.value)
-        };
-        // Resume where the previous observation pass stopped. Passing None here -- which is what
-        // this call did -- meant the read always started at byte 0 and the window, bounded by
-        // OBSERVATION_DELTA_BYTES or 2,000 records, never advanced: a session longer than that
-        // window had everything past it silently unobserved forever, however many times `observe`
-        // ran (sr-jgez).
-        //
-        // The ledger cannot persist the transcript's (dev, ino), so the identity below is the file
-        // as it is right now and the reader proves the watermark by CONTENT instead: the record the
-        // watermark names must still be inside the window, or the read falls back to the beginning.
-        //
-        // The branch is the explicit --branch, or "main". A native Claude transcript carries no
-        // branch id of its own, and the cursor namespace needs a branch before the context has been
-        // parsed, so this is the honest approximation available at this point. Guessing wrong costs
-        // a resume, never correctness: an unmatched cursor row simply yields None and the read
-        // starts at the beginning, exactly as it always did.
-        let resume = session.as_ref().and_then(|session_id| {
-            let branch = matches
-                .get_one::<String>("branch")
-                .cloned()
-                .unwrap_or_else(|| "main".to_string());
-            let key = format!(
-                "native:{}:{}",
-                harness_opt.map_or("", |h| h.as_str()),
-                session_id.as_str()
-            );
-            let stored = crate::storage::get_session_cursor(
-                invocation,
-                cx,
-                crate::storage::LedgerAccess::ExistingOnly,
-                location.clone(),
-                workspace.to_string_lossy().as_ref(),
-                &key,
-                &branch,
-                crate::storage::CursorKind::Observation,
-            )
-            .ok()
-            .flatten()?;
-            let meta = std::fs::metadata(&transcript_path).ok()?;
-            Some(crate::context::jsonl::JsonlCursor {
-                kind: crate::context::jsonl::CursorKind::Observation,
-                identity: crate::context::jsonl::FileIdentity::from_metadata(&meta),
-                generation: stored.transcript_generation,
-                byte_offset: stored.last_offset_bytes,
-                last_event_id: crate::identity::EventId::new(stored.last_complete_event_id.clone())
+            .map_err(|error| {
+                let kind = error.kind();
+                (kind.exit_code() as u8, kind.as_str(), error.to_string())
+            })?;
+            if !snapshot.attribution_complete {
+                return Err((
+                    3u8,
+                    "insufficient-context",
+                    "Pi observation requires a complete transcript with verified active-branch ancestry".into(),
+                ));
+            }
+            if requested_branch
+                .as_ref()
+                .is_some_and(|requested| Some(requested) != snapshot.context.branch_id.as_ref())
+            {
+                return Err(invalid(
+                    "--branch conflicts with the Pi transcript's derived active branch",
+                ));
+            }
+            // A header-only leaf change must be noticed. Pi deliberately
+            // replays the bounded snapshot; native event keys deduplicate it.
+            let bytes_scanned = snapshot.cursor.byte_offset;
+            (snapshot.context, bytes_scanned)
+        } else {
+            let session = {
+                let absolute = transcript_path.clone();
+                let ws = workspace.clone();
+                crate::blocking::run_blocking_leaf(
+                    invocation,
+                    cx,
+                    crate::blocking::BlockingLeafKind::Filesystem,
+                    false,
+                    move || crate::context::discovery::transcript_session(&absolute, &ws),
+                )
+                .ok()
+                .and_then(|outcome| outcome.value)
+            };
+            // Resume where the previous observation pass stopped. Passing None here -- which is what
+            // this call did -- meant the read always started at byte 0 and the window, bounded by
+            // OBSERVATION_DELTA_BYTES or 2,000 records, never advanced: a session longer than that
+            // window had everything past it silently unobserved forever, however many times `observe`
+            // ran (sr-jgez).
+            //
+            // The ledger cannot persist the transcript's (dev, ino), so the identity below is the file
+            // as it is right now and the reader proves the watermark by CONTENT instead: the record the
+            // watermark names must still be inside the window, or the read falls back to the beginning.
+            //
+            // The branch is the explicit --branch, or "main". A native Claude transcript carries no
+            // branch id of its own, and the cursor namespace needs a branch before the context has been
+            // parsed, so this is the honest approximation available at this point. Guessing wrong costs
+            // a resume, never correctness: an unmatched cursor row simply yields None and the read
+            // starts at the beginning, exactly as it always did.
+            let resume = session.as_ref().and_then(|session_id| {
+                let branch = matches
+                    .get_one::<String>("branch")
+                    .cloned()
+                    .unwrap_or_else(|| "main".to_string());
+                let key = format!(
+                    "native:{}:{}",
+                    harness_opt.map_or("", |h| h.as_str()),
+                    session_id.as_str()
+                );
+                let stored = crate::storage::get_session_cursor(
+                    invocation,
+                    cx,
+                    crate::storage::LedgerAccess::ExistingOnly,
+                    location.clone(),
+                    workspace.to_string_lossy().as_ref(),
+                    &key,
+                    &branch,
+                    crate::storage::CursorKind::Observation,
+                )
+                .ok()
+                .flatten()?;
+                let meta = std::fs::metadata(&transcript_path).ok()?;
+                Some(crate::context::jsonl::JsonlCursor {
+                    kind: crate::context::jsonl::CursorKind::Observation,
+                    identity: crate::context::jsonl::FileIdentity::from_metadata(&meta),
+                    generation: stored.transcript_generation,
+                    byte_offset: stored.last_offset_bytes,
+                    last_event_id: crate::identity::EventId::new(
+                        stored.last_complete_event_id.clone(),
+                    )
                     .ok(),
-                parser_version: crate::context::jsonl::PARSER_VERSION,
-            })
-        });
-        let snapshot = crate::context::jsonl::snapshot_jsonl(
-            invocation,
-            cx,
-            &transcript_path,
-            resume.as_ref(),
-            crate::context::jsonl::CursorKind::Observation,
-        )
-        .map_err(|e| {
-            (
-                7u8,
-                "malformed-input",
-                format!("Transcript snapshot failed: {e}"),
+                    parser_version: crate::context::jsonl::PARSER_VERSION,
+                })
+            });
+            let snapshot = crate::context::jsonl::snapshot_jsonl(
+                invocation,
+                cx,
+                &transcript_path,
+                resume.as_ref(),
+                crate::context::jsonl::CursorKind::Observation,
             )
-        })?;
-        // Partial coverage has to be visible. The reader computes this and nothing used to read
-        // it, so a pass that stopped before the end of the file reported "ok" with no hint that
-        // there was more (AGENTS.md: expose truncation and partial coverage).
-        unread_backlog = snapshot.unread_backlog;
-        let bytes_scanned = snapshot.cursor.byte_offset;
-        let events = snapshot.events;
-        let current = events.iter().rev().find(|e| {
-            e.role == crate::context::Role::User && e.kind == crate::context::EventKind::Message
-        });
-        let current_req_text =
-            current.map_or_else(|| crate::context::PrivateText::new(""), |e| e.text.clone());
-        let current_event_id = current.and_then(|e| e.event_id.clone());
-        let ctx = crate::context::NormalizedContext {
-            schema_version: 1,
-            harness: harness_id,
-            producer_id: None,
-            workspace_root: crate::context::PrivateText::new(workspace.to_string_lossy()),
-            session_id: session,
-            agent_id: None,
-            branch_id: None,
-            context_epoch: None,
-            current_request: crate::context::CurrentRequest {
-                event_id: current_event_id,
-                text: current_req_text,
-                attachments_omitted: false,
-                essential_attachment_missing: false,
-            },
-            events,
-            explicit_skill_references: Vec::new(),
-            supplied_loads: Vec::new(),
-        };
-        (ctx, bytes_scanned)
+            .map_err(|e| {
+                (
+                    7u8,
+                    "malformed-input",
+                    format!("Transcript snapshot failed: {e}"),
+                )
+            })?;
+            // Partial coverage has to be visible. The reader computes this and nothing used to read
+            // it, so a pass that stopped before the end of the file reported "ok" with no hint that
+            // there was more (AGENTS.md: expose truncation and partial coverage).
+            unread_backlog = snapshot.unread_backlog;
+            let bytes_scanned = snapshot.cursor.byte_offset;
+            let events = snapshot.events;
+            let current = events.iter().rev().find(|e| {
+                e.role == crate::context::Role::User && e.kind == crate::context::EventKind::Message
+            });
+            let current_req_text =
+                current.map_or_else(|| crate::context::PrivateText::new(""), |e| e.text.clone());
+            let current_event_id = current.and_then(|e| e.event_id.clone());
+            let ctx = crate::context::NormalizedContext {
+                schema_version: 1,
+                harness: harness_id,
+                producer_id: None,
+                workspace_root: crate::context::PrivateText::new(workspace.to_string_lossy()),
+                session_id: session,
+                agent_id: None,
+                branch_id: None,
+                context_epoch: None,
+                current_request: crate::context::CurrentRequest {
+                    event_id: current_event_id,
+                    text: current_req_text,
+                    attachments_omitted: false,
+                    essential_attachment_missing: false,
+                },
+                events,
+                explicit_skill_references: Vec::new(),
+                supplied_loads: Vec::new(),
+            };
+            (ctx, bytes_scanned)
+        }
     } else {
         return Err((
             3u8,
@@ -3026,6 +3074,7 @@ fn observe_owned(
     };
 
     let session_id = match &normalized_context.session_id {
+        Some(s) if pi_native => crate::context::pi::ledger_session_id(&workspace, s.as_str()),
         Some(s) => s.as_str().to_string(),
         None => {
             return Err((
@@ -3075,8 +3124,16 @@ fn observe_owned(
     let home = std::env::var_os("HOME")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from);
-    let roster_file = matches.get_one::<String>("roster");
-    let plan = if roster_file.is_none()
+    let plan = if normalized_context.harness.as_str() == crate::context::pi::HARNESS_ID {
+        crate::roster::discovery::configured_roots_plan(
+            &workspace,
+            &normalized_context.harness,
+            crate::roster::Visibility::Verified {
+                contract_version: crate::pipeline::PROVISIONAL_CONFIGURED_CONTRACT.into(),
+            },
+            config.effective().roster_roots(),
+        )
+    } else if roster_file.is_none()
         && normalized_context.harness.as_str() != crate::adapter::CLAUDE_CODE_ID
     {
         if config.effective().roster_roots().is_empty() {
@@ -3156,7 +3213,8 @@ fn observe_owned(
             })?,
     };
 
-    let evidence_resolver = crate::pipeline::skill_evidence_resolver_from_roster(&roster);
+    let evidence_resolver =
+        crate::pipeline::skill_evidence_resolver_from_roster(&roster, pi_native);
 
     let cursor_session_id = if is_native {
         format!("native:{}:{}", harness_opt.unwrap(), session_id)
@@ -3219,10 +3277,20 @@ fn observe_owned(
     };
 
     let session_identity = if is_native {
-        let adapter = crate::identity::AdapterId::new(crate::adapter::CLAUDE_CODE_ID).unwrap();
+        let (adapter, version) = if pi_native {
+            (
+                crate::context::pi::HARNESS_ID,
+                crate::context::pi::CONTRACT_VERSION.to_owned(),
+            )
+        } else {
+            (
+                crate::adapter::CLAUDE_CODE_ID,
+                crate::adapter::CONTRACT_VERSION.to_string(),
+            )
+        };
+        let adapter = crate::identity::AdapterId::new(adapter).expect("fixed native adapter ID");
         let version =
-            crate::identity::AdapterVersion::new(crate::adapter::CONTRACT_VERSION.to_string())
-                .unwrap();
+            crate::identity::AdapterVersion::new(version).expect("fixed native adapter version");
         crate::identity::SessionIdentity {
             source: crate::identity::SourceProvenance::Native { adapter, version },
             workspace: Some(workspace_id.clone()),
@@ -3294,6 +3362,19 @@ fn observe_owned(
                         .context_epoch
                         .as_ref()
                         .map(|id| id.as_str()),
+                    event_id_str,
+                    obs.skill_id.as_str(),
+                ])
+            )
+        } else if pi_native {
+            format!(
+                "native:pi-v1:{}",
+                serde_json::json!([
+                    workspace.to_string_lossy(),
+                    crate::context::pi::HARNESS_ID,
+                    crate::context::pi::CONTRACT_VERSION,
+                    session_id,
+                    agent_branch,
                     event_id_str,
                     obs.skill_id.as_str(),
                 ])

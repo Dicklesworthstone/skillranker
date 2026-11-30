@@ -51,6 +51,7 @@ pub enum SourceTarget {
     NormalizedStdin,
     NormalizedFile(LocalPath),
     ClaudeTranscript(LocalPath),
+    PiTranscript(LocalPath),
     CassSession(LocalPath),
 }
 
@@ -302,12 +303,12 @@ impl SourceOptions {
             }
             SelectedSource::NativeTranscript => {
                 let harness = self.harness.as_ref().ok_or(SourceError::HarnessRequired)?;
-                if harness.as_str() != "claude_code" {
-                    return Err(SourceError::UnsupportedHarness);
+                let path = self.transcript.clone().ok_or(SourceError::InvalidPath)?;
+                match harness.as_str() {
+                    "claude_code" => SourceTarget::ClaudeTranscript(path),
+                    "pi_agent_rust" => SourceTarget::PiTranscript(path),
+                    _ => return Err(SourceError::UnsupportedHarness),
                 }
-                SourceTarget::ClaudeTranscript(
-                    self.transcript.clone().ok_or(SourceError::InvalidPath)?,
-                )
             }
             SelectedSource::CassSession => {
                 if !policy.cass_allowed() {
@@ -322,7 +323,7 @@ impl SourceOptions {
                 return select_inventory(workspace, policy, interactive, self.latest, inventory);
             }
         };
-        if matches!(&target, SourceTarget::ClaudeTranscript(p) | SourceTarget::CassSession(p) if p.as_path() == Path::new("-"))
+        if matches!(&target, SourceTarget::ClaudeTranscript(p) | SourceTarget::PiTranscript(p) | SourceTarget::CassSession(p) if p.as_path() == Path::new("-"))
         {
             return Err(SourceError::InvalidPath);
         }

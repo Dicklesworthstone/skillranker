@@ -18,6 +18,16 @@ const WRONG_REQUEST: &str = "current request event does not match its declared s
 pub(crate) fn select(
     context: &NormalizedContext,
 ) -> Result<(Vec<NormalizedEvent>, bool), &'static str> {
+    select_at_leaf(context, None)
+}
+
+/// Native readers can prove that the selected leaf is later than the most
+/// recent user message. Preserve that message's authority while including the
+/// independently selected tool/lifecycle descendants in current history.
+pub(crate) fn select_at_leaf(
+    context: &NormalizedContext,
+    leaf: Option<&crate::identity::EventId>,
+) -> Result<(Vec<NormalizedEvent>, bool), &'static str> {
     let in_scope = |event: &&NormalizedEvent| {
         event.agent_id == context.agent_id && event.branch_id == context.branch_id
     };
@@ -59,6 +69,9 @@ pub(crate) fn select(
         .filter(in_scope)
         .any(|event| event.parent_id.is_some())
     {
+        if leaf.is_some_and(|id| Some(id) != current) {
+            return Err(AMBIGUOUS);
+        }
         let mut selected = Vec::new();
         let mut seen = BTreeMap::new();
         let mut past_current = false;
@@ -90,13 +103,18 @@ pub(crate) fn select(
         .cloned()
         .collect();
     let target = BranchResolutionTarget {
-        target_event_id: if has_current { current.cloned() } else { None },
+        target_event_id: leaf
+            .cloned()
+            .or_else(|| if has_current { current.cloned() } else { None }),
         target_branch_id: context.branch_id.clone(),
         target_agent_id: context.agent_id.clone(),
     };
     let BranchResolution::Resolved(mut branch) = resolve_active_branch(&events, &target) else {
         return Err(AMBIGUOUS);
     };
+    if has_current && current.is_some_and(|id| !branch.contains_event(id)) {
+        return Err(WRONG_REQUEST);
+    }
     // A graph entry without identity cannot be placed on the selected chain.
     // Count its omission as incomplete, rather than interpreting its prose.
     let incomplete = branch.ancestor_chain_truncated

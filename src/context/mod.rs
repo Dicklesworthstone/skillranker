@@ -10,6 +10,8 @@ pub mod cass;
 pub mod discovery;
 pub mod jsonl;
 pub mod overlay;
+#[cfg(unix)]
+pub mod pi;
 pub mod render;
 pub mod signals;
 pub mod source;

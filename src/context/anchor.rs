@@ -241,6 +241,15 @@ pub fn resolve_task_anchor(
     supplied_anchor: Option<(&str, &str)>, // (summary_text, provenance)
     redactor: &Redactor,
 ) -> AnchorResolution {
+    resolve_task_anchor_at_leaf(context, supplied_anchor, redactor, None)
+}
+
+pub(crate) fn resolve_task_anchor_at_leaf(
+    context: &NormalizedContext,
+    supplied_anchor: Option<(&str, &str)>,
+    redactor: &Redactor,
+    leaf: Option<&crate::identity::EventId>,
+) -> AnchorResolution {
     let req_raw = context.current_request.text.as_str();
 
     // 1. Guard against oversized uninspectable request
@@ -251,7 +260,11 @@ pub fn resolve_task_anchor(
         };
     }
 
-    let (history, _) = match history::select(context) {
+    let selected = match leaf {
+        Some(_) => history::select_at_leaf(context, leaf),
+        None => history::select(context),
+    };
+    let (history, _) = match selected {
         Ok(history) => history,
         Err(reason) => return AnchorResolution::MissingTaskContext { reason },
     };

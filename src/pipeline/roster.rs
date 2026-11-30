@@ -92,6 +92,28 @@ impl Source<'_> {
         clock
             .admit_new_work()
             .map_err(|_| validation_error(RevalidationError::Deadline))?;
+        if self.harness.as_str() == crate::context::pi::HARNESS_ID {
+            if self.configured.is_empty() {
+                return Err(failure(
+                    ErrorKind::UnusableRoster,
+                    "Pi input requires explicitly configured roster.roots",
+                ));
+            }
+            return configured_roots_plan(
+                self.workspace,
+                self.harness,
+                Visibility::Verified {
+                    contract_version: PROVISIONAL_CONFIGURED_CONTRACT.into(),
+                },
+                self.configured,
+            )
+            .map_err(|_| {
+                failure(
+                    ErrorKind::UnusableRoster,
+                    "Failed to create Pi roster source plan",
+                )
+            });
+        }
         if self.manifest.is_none() && self.harness.as_str() != crate::adapter::CLAUDE_CODE_ID {
             if self.configured.is_empty() {
                 return Err(failure(

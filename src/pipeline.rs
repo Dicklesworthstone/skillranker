@@ -24,9 +24,7 @@ use crate::config::{
 use crate::context::anchor::resolve_task_anchor;
 use crate::context::branch::{SkillUsageKind, resolve_active_branch};
 use crate::context::jsonl::{CursorKind, snapshot_jsonl};
-use crate::context::render::{
-    RenderContextOptions, render_context_and_receipt, retrieval_error_context,
-};
+use crate::context::render::RenderContextOptions;
 use crate::context::source::{
     SelectionOutcome, SelectionReason, SourceError, SourceOptions, SourceTarget,
 };
@@ -1135,7 +1133,12 @@ fn compute_context_digest(ctx: &NormalizedContext) -> ContentHash {
 
 /// A current inventory identifies a load, but does not date its content. Only
 /// the complete result from that historical call can prove a matching version.
-struct RosterSkillResolver(SimpleSkillResolver);
+struct RosterSkillResolver {
+    resolver: SimpleSkillResolver,
+    // Only a verified native Pi source enables full-text `read` result proof.
+    // Path identity alone, and every other input contract, keep unknown versions.
+    native_pi_file_versions: BTreeMap<SkillId, (ContentHash, Option<ContentHash>)>,
+}
 
 impl SkillEvidenceResolver for RosterSkillResolver {
     fn resolve_tool(&self, name: &str, arguments: Option<&str>) -> Option<SkillMatch> {
@@ -1148,7 +1151,13 @@ impl SkillEvidenceResolver for RosterSkillResolver {
         arguments: Option<&str>,
         result: Option<&str>,
     ) -> Option<SkillMatch> {
-        let mut matched = self.0.resolve_tool(name, arguments)?;
+        let mut matched = self.resolver.resolve_tool(name, arguments)?;
+        if name == "read"
+            && let Some((source, rendered)) = self.native_pi_file_versions.get(&matched.skill_id)
+        {
+            matched.source_content = Some(source.clone());
+            matched.rendered_content = rendered.clone();
+        }
         let verified = result.is_some_and(|result| {
             let observed = ContentHash::from_bytes(result.as_bytes());
             matched.source_content.as_ref() == Some(&observed)
@@ -1165,14 +1174,16 @@ impl SkillEvidenceResolver for RosterSkillResolver {
     }
 
     fn resolve_file_read(&self, path: &str) -> Option<SkillMatch> {
-        self.0.resolve_file_read(path)
+        self.resolver.resolve_file_read(path)
     }
 }
 
 pub(crate) fn skill_evidence_resolver_from_roster(
     roster: &ResolvedRoster,
+    native_pi_file_results: bool,
 ) -> impl SkillEvidenceResolver {
     let mut resolver = SimpleSkillResolver::new();
+    let mut native_pi_file_versions = BTreeMap::new();
     for skill in roster.skills() {
         let record = skill.record();
         let usage_kind = match record.usage_kind {
@@ -1210,6 +1221,15 @@ pub(crate) fn skill_evidence_resolver_from_roster(
             _ => None,
         };
         if let Some(p) = path_str {
+            if native_pi_file_results {
+                native_pi_file_versions.insert(
+                    record.id.clone(),
+                    (
+                        record.source_content.clone(),
+                        record.rendered_content.clone(),
+                    ),
+                );
+            }
             let path_match = SkillMatch {
                 source_content: None,
                 rendered_content: None,
@@ -1218,7 +1238,10 @@ pub(crate) fn skill_evidence_resolver_from_roster(
             resolver.register_path(p, path_match);
         }
     }
-    RosterSkillResolver(resolver)
+    RosterSkillResolver {
+        resolver,
+        native_pi_file_versions,
+    }
 }
 
 async fn rank_once(
@@ -1381,6 +1404,7 @@ async fn rank_once(
     // whose invocations the read window does not explain has source gaps.
     let mut transcript_windowed = false;
     let mut transcript_gaps = false;
+    let mut native_selected_leaf = None;
     let mut normalized_context = match source_selection.target() {
         SourceTarget::NormalizedFile(path) => {
             let bytes = match progress.supplied_context.take() {
@@ -1435,6 +1459,38 @@ async fn rank_once(
                     format!("Invalid normalized context: {e}"),
                 )
             })?
+        }
+        SourceTarget::PiTranscript(path) => {
+            if args.roster_file.is_none() || effective.roster_roots().is_empty() {
+                return Err(failure(
+                    ErrorKind::UnusableRoster,
+                    "Pi transcript input requires --roster and explicitly configured roster.roots",
+                ));
+            }
+            let transcript_path = if path.as_path().is_absolute() {
+                path.as_path().to_owned()
+            } else {
+                args.workspace.join(path.as_path())
+            };
+            let snapshot = crate::context::pi::snapshot_pi(
+                invocation,
+                cx,
+                &transcript_path,
+                &args.workspace,
+                CursorKind::Ranking,
+            )
+            .map_err(|error| failure(error.kind(), error.to_string()))?;
+            // A bounded or still-being-written Pi graph cannot establish the
+            // branch scope needed by cache, ledger, and loaded-state reuse.
+            if !snapshot.attribution_complete {
+                return Err(failure(
+                    ErrorKind::InsufficientContext,
+                    "Pi ranking requires a complete transcript with verified active-branch ancestry",
+                ));
+            }
+            transcript_gaps = snapshot.missing_tool_counterpart;
+            native_selected_leaf = snapshot.cursor.last_event_id;
+            snapshot.context
         }
         SourceTarget::ClaudeTranscript(path) => {
             // The transcript's own records attribute it to a session of this
@@ -1705,7 +1761,9 @@ async fn rank_once(
 
     // 3. Resolve active branch & task anchor
     let branch_target = crate::context::branch::BranchResolutionTarget {
-        target_event_id: normalized_context.current_request.event_id.clone(),
+        target_event_id: native_selected_leaf
+            .clone()
+            .or_else(|| normalized_context.current_request.event_id.clone()),
         target_branch_id: normalized_context.branch_id.clone(),
         target_agent_id: normalized_context.agent_id.clone(),
     };
@@ -1713,7 +1771,16 @@ async fn rank_once(
     let active_branch = resolved_branch.active_branch();
 
     let redactor = Redactor::default();
-    let anchor_res = resolve_task_anchor(&normalized_context, None, &redactor);
+    let anchor_res = if native_selected_leaf.is_some() {
+        crate::context::anchor::resolve_task_anchor_at_leaf(
+            &normalized_context,
+            None,
+            &redactor,
+            native_selected_leaf.as_ref(),
+        )
+    } else {
+        resolve_task_anchor(&normalized_context, None, &redactor)
+    };
     // An evaluation needs a task anchor. A terse continuation without an
     // antecedent, an uninspectable request or contradictory directives never
     // reaches ranking.
@@ -2139,7 +2206,10 @@ async fn rank_once(
     }
 
     // 6. Advisory candidate admission & local policy filtering
-    let evidence_resolver = skill_evidence_resolver_from_roster(&roster);
+    let evidence_resolver = skill_evidence_resolver_from_roster(
+        &roster,
+        matches!(source_selection.target(), SourceTarget::PiTranscript(_)),
+    );
     let default_epoch = crate::identity::ContextEpoch::new("epoch-0").expect("valid default epoch");
     let current_epoch = active_branch
         .map(|b| &b.current_epoch)
@@ -2392,7 +2462,7 @@ async fn rank_once(
     // query will run.
     let recent_errors =
         if eligible_count > wide::MAX_REAL_OPTIONS || progress.stage_evidence.is_some() {
-            retrieval_error_context(
+            crate::context::render::retrieval_error_context_at_leaf(
                 &normalized_context,
                 &RenderContextOptions {
                     no_tools: effective.no_tools(),
@@ -2401,6 +2471,7 @@ async fn rank_once(
                     redactor,
                     ..Default::default()
                 },
+                native_selected_leaf.as_ref(),
             )
             .map_err(|error| match error {
                 crate::context::render::RenderContextError::UnsupportedContext(_) => failure(
@@ -2611,7 +2682,12 @@ async fn rank_once(
         ..Default::default()
     };
     let (rendered_context, disclosure_receipt) =
-        render_context_and_receipt(&normalized_context, &render_opts).map_err(|e| match e {
+        crate::context::render::render_context_and_receipt_at_leaf(
+            &normalized_context,
+            &render_opts,
+            native_selected_leaf.as_ref(),
+        )
+        .map_err(|e| match e {
             crate::context::render::RenderContextError::UnsupportedContext(_) => failure(
                 ErrorKind::InsufficientContext,
                 "The request depends on content that is not in the context",
@@ -2711,18 +2787,26 @@ async fn rank_once(
             crate::cache::SourceKind::Normalized
         }
         SourceTarget::CassSession(_) => crate::cache::SourceKind::Cass,
-        SourceTarget::ClaudeTranscript(_) | SourceTarget::ClaudeHookStdin => {
-            crate::cache::SourceKind::Native
-        }
+        SourceTarget::ClaudeTranscript(_)
+        | SourceTarget::PiTranscript(_)
+        | SourceTarget::ClaudeHookStdin => crate::cache::SourceKind::Native,
     });
-    if matches!(
-        source_selection.target(),
-        SourceTarget::ClaudeTranscript(_) | SourceTarget::ClaudeHookStdin
-    ) && let (Ok(adapter), Ok(version)) = (
-        crate::identity::AdapterId::new(crate::adapter::CLAUDE_CODE_ID),
-        crate::identity::AdapterVersion::new(crate::adapter::CONTRACT_VERSION.to_string()),
-    ) {
-        cache_ns = cache_ns.with_adapter(adapter, version);
+    let native_adapter = match source_selection.target() {
+        SourceTarget::ClaudeTranscript(_) | SourceTarget::ClaudeHookStdin => Some((
+            crate::adapter::CLAUDE_CODE_ID,
+            crate::adapter::CONTRACT_VERSION.to_string(),
+        )),
+        SourceTarget::PiTranscript(_) => Some((
+            crate::context::pi::HARNESS_ID,
+            crate::context::pi::CONTRACT_VERSION.to_owned(),
+        )),
+        _ => None,
+    };
+    if let Some((adapter, version)) = native_adapter {
+        cache_ns = cache_ns.with_adapter(
+            crate::identity::AdapterId::new(adapter).expect("fixed native adapter ID"),
+            crate::identity::AdapterVersion::new(version).expect("fixed native adapter version"),
+        );
     }
     if let Some(id) = &normalized_context.producer_id {
         cache_ns = cache_ns.with_producer(id.clone());
@@ -5367,6 +5451,26 @@ impl RankingRecordIdentity {
             .session_id
             .as_ref()
             .map_or("session-0", |id| id.as_str());
+        if matches!(source, SourceTarget::PiTranscript(_)) {
+            let session_id = crate::context::pi::ledger_session_id(workspace, raw_session);
+            let event_bytes = serde_json::to_vec(&json!([
+                "skillranker.pi-ranking-event.v1",
+                session_id,
+                context.branch_id,
+                context.context_epoch,
+                raw_event,
+                context
+                    .events
+                    .last()
+                    .and_then(|event| event.event_id.as_ref()),
+            ]))
+            .expect("fixed identity encoding");
+            return Self {
+                workspace_root: workspace.to_string_lossy().into_owned(),
+                event_id: format!("native-pi-event-{}", blake3::hash(&event_bytes).to_hex()),
+                session_id,
+            };
+        }
         if !matches!(
             source,
             SourceTarget::NormalizedFile(_) | SourceTarget::NormalizedStdin
@@ -6736,7 +6840,10 @@ mod roster_load_evidence_tests {
         };
         inner.register_tool("docs", matched.clone());
         inner.register_path("/skills/docs/SKILL.md", matched);
-        RosterSkillResolver(inner)
+        RosterSkillResolver {
+            resolver: inner,
+            native_pi_file_versions: Default::default(),
+        }
     }
 
     fn event(result: Option<&str>, status: ToolStatus) -> NormalizedEvent {

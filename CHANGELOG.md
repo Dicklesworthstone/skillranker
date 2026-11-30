@@ -4,6 +4,15 @@
 
 ### Added
 
+- Explicit Pi Rust JSONL v3 input for ranking and observation through
+  `--harness pi_agent_rust --transcript FILE --roster FILE`. The reader follows
+  selected native ancestry, joins tool calls/results, handles compaction and
+  durable rewind, and omits thinking/media/advisory text. Complete snapshot proof,
+  explicit configured-root roster authorization, and separate native ledger
+  identities preserve workspace, session, branch, and lifecycle scope. Observation
+  rereads bounded snapshots to detect header-only branch switches; incomplete
+  attribution is refused. The manual reader does not claim hook or live-harness
+  qualification.
 - `sr eval --description-overlay FILE` compares source-hash-bound description
   edits against original descriptions on a fixed independently judged cohort.
   Both arms receive disclosure previews and fresh, separately fingerprinted

@@ -472,7 +472,14 @@ pub fn render_context_and_receipt(
                             }
                         }
                         if let Some(res) = &tool_ev.result {
-                            let sanitized_res = sanitize_media_data(res.as_str());
+                            // Raw private result bytes can prove an exact local
+                            // file version. Apply every disclosure sanitizer
+                            // before summaries or captured provider text.
+                            let cleaned_res = strip_advisory_from_non_user(
+                                Role::Tool,
+                                &strip_thinking_blocks(res.as_str()),
+                            );
+                            let sanitized_res = sanitize_media_data(&cleaned_res);
                             let redacted_res = redactor.redact_field(&sanitized_res)?;
                             tool_redactions += redacted_res.redaction_count();
                             let raw_res_str = redacted_res.into_string();

@@ -42,12 +42,20 @@ pub fn retrieval_error_context(
     context: &NormalizedContext,
     options: &RenderContextOptions<'_>,
 ) -> Result<PrivateText, RenderContextError> {
+    retrieval_error_context_at_leaf(context, options, None)
+}
+
+pub(crate) fn retrieval_error_context_at_leaf(
+    context: &NormalizedContext,
+    options: &RenderContextOptions<'_>,
+    leaf: Option<&crate::identity::EventId>,
+) -> Result<PrivateText, RenderContextError> {
     use crate::context::tool::{associate_tool_events, head_tail_truncate, summarize_tool_result};
 
     if options.no_tools || options.context_profile == ContextProfile::Minimal {
         return Ok(PrivateText::new(""));
     }
-    let (history, _) = super::anchor::history::select(context)
+    let (history, _) = super::anchor::history::select_at_leaf(context, leaf)
         .map_err(|reason| RenderContextError::UnsupportedContext(reason.to_owned()))?;
     let task_start = history
         .iter()
@@ -174,8 +182,26 @@ fn category_counts<'a>(events: impl Iterator<Item = &'a NormalizedEvent>) -> [us
 fn project(
     context: &NormalizedContext,
 ) -> Result<(NormalizedContext, bool, [usize; 2]), RenderContextError> {
-    let (events, incomplete) = super::anchor::history::select(context)
+    project_at_leaf(context, None)
+}
+
+fn project_at_leaf(
+    context: &NormalizedContext,
+    leaf: Option<&crate::identity::EventId>,
+) -> Result<(NormalizedContext, bool, [usize; 2]), RenderContextError> {
+    let (mut events, incomplete) = super::anchor::history::select_at_leaf(context, leaf)
         .map_err(|reason| RenderContextError::UnsupportedContext(reason.to_owned()))?;
+    if leaf.is_some() {
+        // Native lifecycle summaries are current model context, but never
+        // become user instructions. Only this provider projection changes
+        // their kind; local load extraction retains the original epoch marker.
+        for event in &mut events {
+            if event.kind == EventKind::Compaction && !event.text.as_str().is_empty() {
+                event.kind = EventKind::Message;
+                event.role = Role::System;
+            }
+        }
+    }
     let selected = category_counts(events.iter());
     let original = category_counts(context.events.iter().filter(|event| {
         // Only the actual current event is excluded from history accounting;
@@ -227,7 +253,15 @@ pub fn render_context_and_receipt(
     context: &NormalizedContext,
     options: &RenderContextOptions<'_>,
 ) -> Result<(RenderedContextPayload, DisclosureReceipt), RenderContextError> {
-    let (mut context, incomplete, omitted) = project(context)?;
+    render_context_and_receipt_at_leaf(context, options, None)
+}
+
+pub(crate) fn render_context_and_receipt_at_leaf(
+    context: &NormalizedContext,
+    options: &RenderContextOptions<'_>,
+    leaf: Option<&crate::identity::EventId>,
+) -> Result<(RenderedContextPayload, DisclosureReceipt), RenderContextError> {
+    let (mut context, incomplete, omitted) = project_at_leaf(context, leaf)?;
     let labels = labels::prepare(&mut context, options)?;
     let (prepared, session_receipt) = session::prepare(options)?;
     let incomplete = incomplete

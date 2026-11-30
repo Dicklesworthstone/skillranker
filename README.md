@@ -330,7 +330,9 @@ hook output, deadlines, and delivery. Native advice requires passing real-harnes
 evidence for every dimension on the installed version; protocol fixtures and
 official schema documentation alone cannot authorize it. Cass remains an
 explicit archive source. Native Codex, omp/pi, and Grok integrations each need
-their own support record. Incompatible identity or visibility semantics disable
+their own support record. Explicit file input for Pi Rust JSONL v3 is available
+with `--harness pi_agent_rust`; its manual transcript contract does not qualify
+automatic hooks or other Pi implementations. Incompatible identity or visibility semantics disable
 advice. The [adapter contract](docs/adapter-contract.md) defines these checks.
 
 ## Command Reference
@@ -786,6 +788,39 @@ invocation-local namespace; unknown attribution disables durable session updates
 A terse “continue” needs a recoverable task anchor; an essential missing
 instruction or attachment yields `unavailable` and a quiet hook, rather than a
 guess from incomplete context.
+
+#### Read an explicit Pi Rust session
+
+```bash
+sr rank --transcript /path/to/session.jsonl --harness pi_agent_rust \
+  --roster pi-roster.json --dry-run --json
+sr rank --transcript /path/to/session.jsonl --harness pi_agent_rust \
+  --roster pi-roster.json --allow-network --json
+sr observe --transcript /path/to/session.jsonl --harness pi_agent_rust \
+  --roster pi-roster.json --json
+```
+
+Run these commands from the session's workspace. The header's `cwd` must match
+that independently selected workspace. Pi Rust input requires an explicit
+`pi_agent_rust` file-backed roster and configured `roster.roots`; it reads only
+the supplied manifest's authorized skill files. The
+[Pi Rust input guide](docs/adapter-pi-rust-v3.md) shows how to prepare the manifest
+from a local roster snapshot without calculating internal IDs.
+
+The reader follows the active leaf's actual parent chain, handles compaction and
+durable rewind, and associates tool results with their calls. Thinking, media,
+and previous non-user SkillRanker advice are omitted. A complete bounded snapshot
+establishes a conservative branch scope; truncated or unfinished history cannot
+authorize ranking or observation. Ordinary appends preserve that scope, while
+discovering a new fork conservatively separates it from older stored evidence.
+An arbitrary `--branch` cannot replace the source's branch proof.
+
+Pi observation rereads the complete bounded snapshot because a header rewrite can
+switch branches without appending a record. Native event identities make retries
+idempotent, and Pi ledger identities remain separate from Claude and normalized
+imports. `observe` requires a ready ledger and never calls a provider. This manual
+input contract covers the pinned Pi Rust JSONL v3 format; session discovery,
+automatic hooks, RPC streams, and other Pi implementations have separate contracts.
 
 Project signals use language/framework filenames, allowlisted tools on a trusted
 PATH, and bounded repository-relative dirty paths. Absolute workspace paths and

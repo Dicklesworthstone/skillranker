@@ -143,6 +143,21 @@ pub fn registry() -> Value {
         "planned_flags": planned_flags,
         "adapters": foundation.adapters,
         "adapter_contract_version": foundation.adapter_contract_version,
+        "native_transcript_inputs": {
+            "pi_agent_rust": {
+                "implemented": cfg!(unix),
+                "format": "jsonl-v3",
+                "source_contract": "jsonl-v3-1",
+                "commands": ["rank", "observe"],
+                "requires": ["explicit-transcript", "exact-workspace", "explicit-roster", "configured-roster-roots", "complete-branch-attribution"],
+                "visibility": "supplied-file-backed-roster",
+                "branch_identity": "adapter-derived-from-complete-native-parent-graph",
+                "observation": "bounded-snapshot-replay-with-native-event-idempotence",
+                "discovery": false,
+                "hooks": false,
+                "installed_harness_qualified": false,
+            },
+        },
         "schemas": {
             "output": crate::output::SCHEMA_VERSION,
             "configuration": crate::config::CONFIG_SCHEMA_VERSION,
@@ -156,8 +171,17 @@ pub fn registry() -> Value {
             "replay_case": crate::replay::REPLAY_CASE_SCHEMA_VERSION,
             "frozen_replay_inputs": crate::replay::frozen::FORMAT_VERSION,
             "replay_computation": crate::replay::frozen::COMPUTATION_VERSION,
+            "description_overlay": crate::experiments::DESCRIPTION_OVERLAY_SCHEMA,
+            "monitor": crate::learning::BOUND_MONITOR_SCHEMA,
         },
         "evaluation": {
+            "description_overlay": {
+                "implemented": true,
+                "flag": "--description-overlay",
+                "requires": ["labels", "online", "allow-network", "max-requests"],
+                "fresh_requests": true,
+                "default_enabled": false,
+            },
             "calibration_export": {
                 "implemented": true,
                 "flag": "--calibration-output",
