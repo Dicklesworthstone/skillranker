@@ -330,8 +330,9 @@ hook output, deadlines, and delivery. Native advice requires passing real-harnes
 evidence for every dimension on the installed version; protocol fixtures and
 official schema documentation alone cannot authorize it. Cass remains an
 explicit archive source. Native Codex, omp/pi, and Grok integrations each need
-their own support record. Explicit file input for Pi Rust JSONL v3 is available
-with `--harness pi_agent_rust`; its manual transcript contract does not qualify
+their own support record. Explicit file input is available for self-contained
+Codex legacy rollouts with `--harness codex` and Pi Rust JSONL v3 with
+`--harness pi_agent_rust`; these manual transcript contracts do not qualify
 automatic hooks or other Pi implementations. Incompatible identity or visibility semantics disable
 advice. The [adapter contract](docs/adapter-contract.md) defines these checks.
 
@@ -836,6 +837,39 @@ idempotent, and Pi ledger identities remain separate from Claude and normalized
 imports. `observe` requires a ready ledger and never calls a provider. This manual
 input contract covers the pinned Pi Rust JSONL v3 format; session discovery,
 automatic hooks, RPC streams, and other Pi implementations have separate contracts.
+
+#### Read an explicit Codex legacy rollout
+
+```bash
+sr rank --transcript /path/to/rollout.jsonl --harness codex \
+  --roster codex-roster.json --dry-run --json
+sr rank --transcript /path/to/rollout.jsonl --harness codex \
+  --roster codex-roster.json --allow-network --json
+sr observe --transcript /path/to/rollout.jsonl --harness codex \
+  --roster codex-roster.json --json
+```
+
+Run from the rollout's exact workspace and supply a `codex` file-backed roster
+authorized by configured `roster.roots`. The
+[Codex input guide](docs/adapter-codex-legacy.md) covers roster preparation and
+the pinned source contract.
+
+The reader supports complete, self-contained legacy root rollouts. Canonical
+user-message events supply the actual request; model-facing user/developer
+injections do not acquire user authority. Rollback restores the surviving
+conversation and separates its branch scope. Compaction keeps the actual request
+and readable summary while retiring old content and load proof.
+
+Generic function output has unknown success status. Only an exact durable MCP
+completion can prove the result, and it must match the call, qualified tool,
+arguments, source order, and lifecycle segment. An explicitly registered skill
+tool can therefore progress from attempted to loaded without duplicating its
+observation. Appended completion evidence also advances the native ranking leaf.
+
+Ranking and observation refuse unfinished or windowed histories, unpaired tool
+results, paginated/external histories, and unsupported lifecycle formats before
+durable use. This manual input does not discover sessions, infer Codex's skill
+inventory, install hooks, or qualify native adapter conformance.
 
 Project signals use language/framework filenames, allowlisted tools on a trusted
 PATH, and bounded repository-relative dirty paths. Absolute workspace paths and

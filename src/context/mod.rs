@@ -4,9 +4,11 @@
 
 pub mod anchor;
 pub mod branch;
-pub mod claude;
 #[cfg(unix)]
 pub mod cass;
+pub mod claude;
+#[cfg(unix)]
+pub mod codex;
 #[cfg(unix)]
 pub mod discovery;
 pub mod jsonl;

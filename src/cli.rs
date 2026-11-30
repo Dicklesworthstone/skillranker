@@ -2851,12 +2851,19 @@ fn observe_owned(
 
     let pi_native = transcript_file.is_some()
         && harness_opt.is_some_and(|harness| harness == crate::context::pi::HARNESS_ID);
+    let codex_native = transcript_file.is_some()
+        && harness_opt.is_some_and(|harness| harness == crate::context::codex::HARNESS_ID);
     let roster_file = matches.get_one::<String>("roster");
-    if pi_native && (roster_file.is_none() || config.effective().roster_roots().is_empty()) {
+    if (pi_native || codex_native)
+        && (roster_file.is_none() || config.effective().roster_roots().is_empty())
+    {
         return Err((
             5u8,
             "unusable-roster",
-            "Pi transcript input requires --roster and explicitly configured roster.roots".into(),
+            format!(
+                "{} transcript input requires --roster and explicitly configured roster.roots",
+                if codex_native { "Codex" } else { "Pi" },
+            ),
         ));
     }
 
@@ -2912,11 +2919,12 @@ fn observe_owned(
             .map_err(|_| (2u8, "invalid-arguments", "Invalid harness ID".into()))?;
         if harness_id.as_str() != "claude_code"
             && harness_id.as_str() != crate::context::pi::HARNESS_ID
+            && harness_id.as_str() != crate::context::codex::HARNESS_ID
         {
             return Err((
                 2u8,
                 "invalid-usage",
-                "Native transcripts support claude_code or pi_agent_rust".into(),
+                "Native transcripts support claude_code, pi_agent_rust, or codex".into(),
             ));
         }
         let path = PathBuf::from(transcript_str);
@@ -2954,6 +2962,38 @@ fn observe_owned(
             }
             // A header-only leaf change must be noticed. Pi deliberately
             // replays the bounded snapshot; native event keys deduplicate it.
+            let bytes_scanned = snapshot.cursor.byte_offset;
+            (snapshot.context, bytes_scanned)
+        } else if codex_native {
+            let snapshot = crate::context::codex::snapshot_codex(
+                invocation,
+                cx,
+                &transcript_path,
+                &workspace,
+                crate::context::jsonl::CursorKind::Observation,
+            )
+            .map_err(|error| {
+                let kind = error.kind();
+                (kind.exit_code() as u8, kind.as_str(), error.to_string())
+            })?;
+            if !snapshot.attribution_complete {
+                return Err((
+                    3u8,
+                    "insufficient-context",
+                    "Codex observation requires a complete transcript with verified active history"
+                        .into(),
+                ));
+            }
+            if requested_branch
+                .as_ref()
+                .is_some_and(|requested| Some(requested) != snapshot.context.branch_id.as_ref())
+            {
+                return Err(invalid(
+                    "--branch conflicts with the Codex transcript's derived active branch",
+                ));
+            }
+            // Rollback and later durable completions can change effective
+            // evidence. Replay the bounded snapshot under native event keys.
             let bytes_scanned = snapshot.cursor.byte_offset;
             (snapshot.context, bytes_scanned)
         } else {
@@ -3091,6 +3131,7 @@ fn observe_owned(
 
     let session_id = match &normalized_context.session_id {
         Some(s) if pi_native => crate::context::pi::ledger_session_id(&workspace, s.as_str()),
+        Some(s) if codex_native => crate::context::codex::ledger_session_id(&workspace, s.as_str()),
         Some(s) => s.as_str().to_string(),
         None => {
             return Err((
@@ -3119,7 +3160,7 @@ fn observe_owned(
         },
         target_agent_id: normalized_context.agent_id.clone(),
     };
-    let resolved_branch = if is_native && !pi_native {
+    let resolved_branch = if is_native && !pi_native && !codex_native {
         crate::context::branch::resolve_active_branch_with_response_evidence(
             &normalized_context.events,
             &branch_target,
@@ -3147,7 +3188,10 @@ fn observe_owned(
     let home = std::env::var_os("HOME")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from);
-    let plan = if normalized_context.harness.as_str() == crate::context::pi::HARNESS_ID {
+    let plan = if matches!(
+        normalized_context.harness.as_str(),
+        crate::context::pi::HARNESS_ID | crate::context::codex::HARNESS_ID
+    ) {
         crate::roster::discovery::configured_roots_plan(
             &workspace,
             &normalized_context.harness,
@@ -3237,7 +3281,7 @@ fn observe_owned(
     };
 
     let evidence_resolver =
-        crate::pipeline::skill_evidence_resolver_from_roster(&roster, pi_native);
+        crate::pipeline::skill_evidence_resolver_from_roster(&roster, pi_native || codex_native);
 
     let cursor_session_id = if is_native {
         format!("native:{}:{}", harness_opt.unwrap(), session_id)
@@ -3304,6 +3348,11 @@ fn observe_owned(
             (
                 crate::context::pi::HARNESS_ID,
                 crate::context::pi::CONTRACT_VERSION.to_owned(),
+            )
+        } else if codex_native {
+            (
+                crate::context::codex::HARNESS_ID,
+                crate::context::codex::CONTRACT_VERSION.to_owned(),
             )
         } else {
             (
@@ -3398,6 +3447,20 @@ fn observe_owned(
                     crate::context::pi::CONTRACT_VERSION,
                     session_id,
                     agent_branch,
+                    event_id_str,
+                    obs.skill_id.as_str(),
+                ])
+            )
+        } else if codex_native {
+            format!(
+                "native:codex-v1:{}",
+                serde_json::json!([
+                    workspace.to_string_lossy(),
+                    crate::context::codex::HARNESS_ID,
+                    crate::context::codex::CONTRACT_VERSION,
+                    session_id,
+                    agent_branch,
+                    normalized_context.context_epoch,
                     event_id_str,
                     obs.skill_id.as_str(),
                 ])

@@ -599,7 +599,8 @@ pub fn apply_claude_prompt_overlay_before(
     } else {
         None
     };
-    let branch_res = resolve_active_branch_with_response_evidence(&work_events, &branch_target, &responses);
+    let branch_res =
+        resolve_active_branch_with_response_evidence(&work_events, &branch_target, &responses);
     let mut active_branch = branch_res.active_branch().cloned();
     if let (Some(branch), Some(prompt)) = (active_branch.as_mut(), anonymous_prompt) {
         branch.events.push(prompt);

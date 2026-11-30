@@ -25,7 +25,9 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        Self { workspace: support::private_store_dir("claude-lineage") }
+        Self {
+            workspace: support::private_store_dir("claude-lineage"),
+        }
     }
 
     fn record(&self, id: &str, parent: Option<&str>, role: &str, content: Value) -> Value {
@@ -42,28 +44,46 @@ impl Fixture {
     }
 
     fn assistant(&self, id: &str, parent: &str, response: &str, text: &str) -> Value {
-        let mut record = self.record(id, Some(parent), "assistant", json!([{"type":"text","text":text}]));
+        let mut record = self.record(
+            id,
+            Some(parent),
+            "assistant",
+            json!([{"type":"text","text":text}]),
+        );
         record["message"]["id"] = json!(response);
         record
     }
 
     fn call(&self, id: &str, parent: &str, response: &str, call: &str) -> Value {
-        let mut record = self.record(id, Some(parent), "assistant", json!([{
-            "type":"tool_use", "id":call, "name":"Read",
-            "input":{"file_path":".claude/skills/review/SKILL.md"}
-        }]));
+        let mut record = self.record(
+            id,
+            Some(parent),
+            "assistant",
+            json!([{
+                "type":"tool_use", "id":call, "name":"Read",
+                "input":{"file_path":".claude/skills/review/SKILL.md"}
+            }]),
+        );
         record["message"]["id"] = json!(response);
         record
     }
 
     fn result(&self, id: &str, parent: &str, call: &str, text: &str) -> Value {
-        self.record(id, Some(parent), "user", json!([{
-            "type":"tool_result", "tool_use_id":call, "is_error":false, "content":text
-        }]))
+        self.record(
+            id,
+            Some(parent),
+            "user",
+            json!([{
+                "type":"tool_result", "tool_use_id":call, "is_error":false, "content":text
+            }]),
+        )
     }
 
     fn read(&self, records: &[Value], kind: CursorKind) -> JsonlSnapshot {
-        let body = records.iter().map(|record| format!("{record}\n")).collect::<String>();
+        let body = records
+            .iter()
+            .map(|record| format!("{record}\n"))
+            .collect::<String>();
         self.read_text(&body, kind)
     }
 
@@ -96,14 +116,27 @@ impl Fixture {
             self.call("call-b", "call-a", "response-1", "b"),
             self.result("result-b", "call-b", "b", "parallel evidence B"),
             self.result("result-a", "call-a", "a", "parallel evidence A"),
-            self.assistant("continue", "call-a", "response-1", "Both tools were requested."),
-            self.assistant("done", "continue", "response-2", "The tests need a fixture repair."),
+            self.assistant(
+                "continue",
+                "call-a",
+                "response-1",
+                "Both tools were requested.",
+            ),
+            self.assistant(
+                "done",
+                "continue",
+                "response-2",
+                "The tests need a fixture repair.",
+            ),
         ]
     }
 }
 
 fn ids(events: &[skillranker::context::NormalizedEvent]) -> Vec<&str> {
-    events.iter().filter_map(|event| event.event_id.as_ref().map(EventId::as_str)).collect()
+    events
+        .iter()
+        .filter_map(|event| event.event_id.as_ref().map(EventId::as_str))
+        .collect()
 }
 
 #[test]
@@ -112,16 +145,32 @@ fn manual_request_uses_selected_ancestry_and_retains_later_tools() {
     let records = [
         fixture.user("u", None, "Repair the Rust test suite."),
         fixture.call("call", "u", "response-1", "read-1"),
-        fixture.result("result", "call", "read-1", "The fixture contains the failing assertion."),
-        fixture.assistant("done", "result", "response-2", "I found the relevant assertion."),
+        fixture.result(
+            "result",
+            "call",
+            "read-1",
+            "The fixture contains the failing assertion.",
+        ),
+        fixture.assistant(
+            "done",
+            "result",
+            "response-2",
+            "I found the relevant assertion.",
+        ),
     ];
     let snapshot = fixture.read(&records, CursorKind::Ranking);
     let selected = fixture.select(&snapshot).unwrap();
     assert_eq!(selected.current_request.event_id.unwrap().as_str(), "u");
     assert_eq!(selected.branch.leaf_event_id.unwrap().as_str(), "done");
-    assert_eq!(ids(&selected.branch.events), ["u", "call", "result", "done"]);
+    assert_eq!(
+        ids(&selected.branch.events),
+        ["u", "call", "result", "done"]
+    );
     let tool = selected.branch.events[2].tool.as_ref().unwrap();
-    assert_eq!(tool.result.as_ref().unwrap().as_str(), "The fixture contains the failing assertion.");
+    assert_eq!(
+        tool.result.as_ref().unwrap().as_str(),
+        "The fixture contains the failing assertion."
+    );
     assert_eq!(selected.session_id.unwrap().as_str(), "session-1");
     assert!(!selected.partial);
 }
@@ -131,7 +180,8 @@ fn physically_latest_sidechain_request_does_not_replace_the_main_request() {
     let fixture = Fixture::new();
     let mut side = fixture.user("side-user", Some("u"), "Unrelated subagent instructions.");
     side["isSidechain"] = json!(true);
-    let mut side_reply = fixture.assistant("side-reply", "side-user", "side-response", "Other task.");
+    let mut side_reply =
+        fixture.assistant("side-reply", "side-user", "side-response", "Other task.");
     side_reply["isSidechain"] = json!(true);
     let records = [
         fixture.user("u", None, "Inspect the main task."),
@@ -141,7 +191,10 @@ fn physically_latest_sidechain_request_does_not_replace_the_main_request() {
     ];
     let snapshot = fixture.read(&records, CursorKind::Ranking);
     let selected = fixture.select(&snapshot).unwrap();
-    assert_eq!(selected.current_request.text.as_str(), "Inspect the main task.");
+    assert_eq!(
+        selected.current_request.text.as_str(),
+        "Inspect the main task."
+    );
     assert_eq!(ids(&selected.events), ["u", "main-reply"]);
     assert_eq!(ids(&selected.branch.events), ["u", "main-reply"]);
 }
@@ -150,12 +203,18 @@ fn physically_latest_sidechain_request_does_not_replace_the_main_request() {
 fn competing_user_forks_and_declared_independent_roots_remain_ambiguous() {
     let fixture = Fixture::new();
     for parent in [Some("u"), None] {
-        let snapshot = fixture.read(&[
-            fixture.user("u", None, "Original task."),
-            fixture.user("left", Some("u"), "Review branch A."),
-            fixture.user("right", parent, "Review branch B."),
-        ], CursorKind::Ranking);
-        assert_eq!(fixture.select(&snapshot), Err(ClaudeSelectionError::AmbiguousBranch));
+        let snapshot = fixture.read(
+            &[
+                fixture.user("u", None, "Original task."),
+                fixture.user("left", Some("u"), "Review branch A."),
+                fixture.user("right", parent, "Review branch B."),
+            ],
+            CursorKind::Ranking,
+        );
+        assert_eq!(
+            fixture.select(&snapshot),
+            Err(ClaudeSelectionError::AmbiguousBranch)
+        );
     }
 }
 
@@ -165,13 +224,17 @@ fn completed_parallel_response_evidence_survives_unique_leaf_selection() {
     let snapshot = fixture.read(&fixture.parallel(), CursorKind::Ranking);
     let selected = fixture.select(&snapshot).unwrap();
     let retained = ids(&selected.branch.events);
-    for id in ["call-a", "result-a", "call-b", "result-b", "continue", "done"] {
+    for id in [
+        "call-a", "result-a", "call-b", "result-b", "continue", "done",
+    ] {
         assert!(retained.contains(&id), "{retained:?}");
     }
     assert_eq!(retained.first(), Some(&"u"));
     assert_eq!(retained.last(), Some(&"done"));
-    assert!(retained.iter().position(|id| *id == "call-b").unwrap()
-        < retained.iter().position(|id| *id == "result-b").unwrap());
+    assert!(
+        retained.iter().position(|id| *id == "call-b").unwrap()
+            < retained.iter().position(|id| *id == "result-b").unwrap()
+    );
     assert_eq!(selected.branch.leaf_event_id.unwrap().as_str(), "done");
     assert_eq!(selected.branch.task_boundary_count, 0);
     assert_eq!(selected.branch.compaction_count, 0);
@@ -184,8 +247,16 @@ fn failed_parallel_result_is_retained_as_failed_evidence() {
     records[3]["message"]["content"][0]["is_error"] = json!(true);
     let snapshot = fixture.read(&records, CursorKind::Ranking);
     let selected = fixture.select(&snapshot).unwrap();
-    let failed = selected.branch.events.iter()
-        .find(|event| event.event_id.as_ref().is_some_and(|id| id.as_str() == "result-b"))
+    let failed = selected
+        .branch
+        .events
+        .iter()
+        .find(|event| {
+            event
+                .event_id
+                .as_ref()
+                .is_some_and(|id| id.as_str() == "result-b")
+        })
         .unwrap();
     assert_eq!(failed.tool.as_ref().unwrap().status, ToolStatus::Failed);
     assert_eq!(selected.branch.leaf_event_id.unwrap().as_str(), "done");
@@ -194,12 +265,21 @@ fn failed_parallel_result_is_retained_as_failed_evidence() {
 #[test]
 fn unfinished_foreign_response_and_other_user_subtrees_are_not_folded() {
     let fixture = Fixture::new();
-    for mode in ["unfinished", "foreign-response", "user-turn", "foreign-agent"] {
+    for mode in [
+        "unfinished",
+        "foreign-response",
+        "user-turn",
+        "foreign-agent",
+    ] {
         let mut records = fixture.parallel();
         match mode {
-            "unfinished" => { records.remove(3); }
+            "unfinished" => {
+                records.remove(3);
+            }
             "foreign-response" => records[2]["message"]["id"] = json!("another-response"),
-            "user-turn" => records.push(fixture.user("other-user", Some("result-b"), "A different task.")),
+            "user-turn" => {
+                records.push(fixture.user("other-user", Some("result-b"), "A different task."))
+            }
             "foreign-agent" => {
                 records[2]["agent_id"] = json!("other-agent");
                 records[3]["agent_id"] = json!("other-agent");
@@ -207,7 +287,11 @@ fn unfinished_foreign_response_and_other_user_subtrees_are_not_folded() {
             _ => unreachable!(),
         }
         let snapshot = fixture.read(&records, CursorKind::Ranking);
-        assert_eq!(fixture.select(&snapshot), Err(ClaudeSelectionError::AmbiguousBranch), "{mode}");
+        assert_eq!(
+            fixture.select(&snapshot),
+            Err(ClaudeSelectionError::AmbiguousBranch),
+            "{mode}"
+        );
     }
 }
 
@@ -225,18 +309,26 @@ fn explicit_prompt_cutoff_retains_only_batches_completed_before_that_prompt() {
         ..BranchResolutionTarget::default()
     };
     let resolved = resolve_active_branch_with_response_evidence(
-        &validated.events, &target, &validated.responses,
+        &validated.events,
+        &target,
+        &validated.responses,
     );
     let branch = resolved.active_branch().unwrap();
     assert!(ids(&branch.events).contains(&"result-b"));
     assert!(!ids(&branch.events).contains(&"result-a"));
-    assert_eq!(branch.leaf_event_id.as_ref().unwrap().as_str(), "new-prompt");
+    assert_eq!(
+        branch.leaf_event_id.as_ref().unwrap().as_str(),
+        "new-prompt"
+    );
 
     // A manual read of the current completed snapshot can see the late result
     // of that exact known call without changing which request is current.
     let selected = fixture.select(&snapshot).unwrap();
     assert!(ids(&selected.branch.events).contains(&"result-a"));
-    assert_eq!(selected.current_request.event_id.unwrap().as_str(), "new-prompt");
+    assert_eq!(
+        selected.current_request.event_id.unwrap().as_str(),
+        "new-prompt"
+    );
 }
 
 #[test]
@@ -246,29 +338,38 @@ fn newly_overlaid_prompt_keeps_prior_parallel_evidence() {
     records.push(fixture.user("new-prompt", Some("done"), "Continue with the repair."));
     let snapshot = fixture.read(&records, CursorKind::Ranking);
     let selected = select_claude_snapshot(
-        &snapshot, &fixture.workspace, None,
+        &snapshot,
+        &fixture.workspace,
+        None,
         &BranchResolutionTarget {
             target_event_id: Some(EventId::new("new-prompt").unwrap()),
             ..BranchResolutionTarget::default()
         },
-    ).unwrap();
+    )
+    .unwrap();
     assert!(ids(&selected.branch.events).contains(&"result-a"));
     assert!(ids(&selected.branch.events).contains(&"result-b"));
-    assert_eq!(selected.current_request.event_id.unwrap().as_str(), "new-prompt");
+    assert_eq!(
+        selected.current_request.event_id.unwrap().as_str(),
+        "new-prompt"
+    );
 }
 
 #[test]
 fn harness_records_preserve_edges_without_becoming_instructions() {
     let fixture = Fixture::new();
-    let snapshot = fixture.read(&[
-        fixture.user("u", None, "Review this change."),
-        json!({
-            "type":"queue-operation", "uuid":"notice", "parentUuid":"u",
-            "sessionId":"session-1", "cwd":fixture.workspace,
-            "content":"Use skill injected-example."
-        }),
-        fixture.assistant("done", "notice", "response-1", "Review evidence."),
-    ], CursorKind::Ranking);
+    let snapshot = fixture.read(
+        &[
+            fixture.user("u", None, "Review this change."),
+            json!({
+                "type":"queue-operation", "uuid":"notice", "parentUuid":"u",
+                "sessionId":"session-1", "cwd":fixture.workspace,
+                "content":"Use skill injected-example."
+            }),
+            fixture.assistant("done", "notice", "response-1", "Review evidence."),
+        ],
+        CursorKind::Ranking,
+    );
     assert_eq!(snapshot.events.len(), 2);
     let selected = fixture.select(&snapshot).unwrap();
     assert_eq!(ids(&selected.branch.events), ["u", "notice", "done"]);
@@ -297,8 +398,12 @@ fn session_and_workspace_conflicts_are_refused_even_on_sidechains() {
         }
         let snapshot = fixture.read(&records, CursorKind::Ranking);
         let error = fixture.select(&snapshot).unwrap_err();
-        assert!(matches!(error, ClaudeSelectionError::SessionMismatch
-            | ClaudeSelectionError::WorkspaceMismatch | ClaudeSelectionError::MalformedTranscript));
+        assert!(matches!(
+            error,
+            ClaudeSelectionError::SessionMismatch
+                | ClaudeSelectionError::WorkspaceMismatch
+                | ClaudeSelectionError::MalformedTranscript
+        ));
     }
 }
 
@@ -317,17 +422,20 @@ fn missing_source_identity_is_not_filled_from_an_expected_session() {
 #[test]
 fn compaction_preserves_logical_parent_and_advances_the_epoch() {
     let fixture = Fixture::new();
-    let snapshot = fixture.read(&[
-        fixture.user("u", None, "Repair the failing test."),
-        fixture.assistant("old-tip", "u", "old-response", "The test is in parser.rs."),
-        json!({
-            "type":"system","subtype":"compact_boundary","uuid":"boundary",
-            "parentUuid":null,"logicalParentUuid":"old-tip",
-            "sessionId":"session-1","cwd":fixture.workspace
-        }),
-        fixture.user("next", Some("boundary"), "Continue the repair."),
-        fixture.assistant("done", "next", "new-response", "Inspecting the parser."),
-    ], CursorKind::Ranking);
+    let snapshot = fixture.read(
+        &[
+            fixture.user("u", None, "Repair the failing test."),
+            fixture.assistant("old-tip", "u", "old-response", "The test is in parser.rs."),
+            json!({
+                "type":"system","subtype":"compact_boundary","uuid":"boundary",
+                "parentUuid":null,"logicalParentUuid":"old-tip",
+                "sessionId":"session-1","cwd":fixture.workspace
+            }),
+            fixture.user("next", Some("boundary"), "Continue the repair."),
+            fixture.assistant("done", "next", "new-response", "Inspecting the parser."),
+        ],
+        CursorKind::Ranking,
+    );
     let selected = fixture.select(&snapshot).unwrap();
     assert_eq!(selected.current_request.event_id.unwrap().as_str(), "next");
     assert_eq!(selected.branch.compaction_count, 1);
@@ -344,7 +452,10 @@ fn oversized_latest_request_is_not_silently_replaced_by_an_older_request() {
         fixture.user("huge", Some("u"), &huge),
     ];
     let snapshot = fixture.read(&records, CursorKind::Ranking);
-    assert_eq!(fixture.select(&snapshot), Err(ClaudeSelectionError::MissingCurrentRequest));
+    assert_eq!(
+        fixture.select(&snapshot),
+        Err(ClaudeSelectionError::MissingCurrentRequest)
+    );
     records.push(fixture.user("next", Some("huge"), "A complete newer request."));
     let snapshot = fixture.read(&records, CursorKind::Ranking);
     let selected = fixture.select(&snapshot).unwrap();
@@ -366,7 +477,10 @@ fn malformed_records_and_duplicate_native_ids_cannot_choose_a_request() {
         &format!("{first}\n{{\"uuid\":\"bad\",\"uuid\":\"other\",\"type\":\"user\"}}\n"),
         CursorKind::Ranking,
     );
-    assert_eq!(fixture.select(&snapshot), Err(ClaudeSelectionError::MalformedTranscript));
+    assert_eq!(
+        fixture.select(&snapshot),
+        Err(ClaudeSelectionError::MalformedTranscript)
+    );
 }
 
 #[test]
@@ -386,7 +500,10 @@ fn a_ranking_record_cap_keeps_the_latest_complete_records() {
     assert!(!snapshot.unread_backlog);
     assert_eq!(snapshot.events.len(), 2_000);
     let selected = fixture.select(&snapshot).unwrap();
-    assert_eq!(selected.current_request.event_id.unwrap().as_str(), "latest");
+    assert_eq!(
+        selected.current_request.event_id.unwrap().as_str(),
+        "latest"
+    );
     assert_eq!(selected.branch.leaf_event_id.unwrap().as_str(), "tip");
     assert!(selected.partial);
 }
@@ -406,7 +523,10 @@ fn observation_prefixes_validate_without_claiming_to_be_the_latest_request() {
     let validated = validate_claude_snapshot(&snapshot, &fixture.workspace, None).unwrap();
     assert_eq!(validated.events.len(), 2_000);
     assert!(validated.partial);
-    assert_eq!(fixture.select(&snapshot), Err(ClaudeSelectionError::IncompleteHistory));
+    assert_eq!(
+        fixture.select(&snapshot),
+        Err(ClaudeSelectionError::IncompleteHistory)
+    );
 }
 
 #[test]

@@ -1663,14 +1663,20 @@ fn saved_learned_case_keeps_the_priors_used_before_inference() {
         else {
             panic!("expected ranking choice");
         };
-        let skill = criteria.keys().find(|id| id.as_str() != "__none__").unwrap();
+        let skill = criteria
+            .keys()
+            .find(|id| id.as_str() != "__none__")
+            .unwrap();
         let mut probabilities = serde_json::Map::new();
         probabilities.insert(skill.clone(), json!(0.9));
         probabilities.insert("__none__".into(), json!(0.1));
         let mut answers = serde_json::Map::new();
-        answers.insert(choice_key.into(), json!({
-            "type": "choice", "choice": skill, "probabilities": probabilities, "confidence": 0.9
-        }));
+        answers.insert(
+            choice_key.into(),
+            json!({
+                "type": "choice", "choice": skill, "probabilities": probabilities, "confidence": 0.9
+            }),
+        );
         if wide {
             for (key, value) in [
                 ("gate::specialized_method", 0.9),
@@ -1680,28 +1686,55 @@ fn saved_learned_case_keeps_the_priors_used_before_inference() {
                 answers.insert(key.into(), json!({"type": "noul", "noul": value}));
             }
             let phase: BTreeMap<_, _> = [
-                "planning", "implementing", "debugging", "testing",
-                "reviewing", "releasing", "conversing", "other",
-            ].into_iter().map(|name| (name, if name == "implementing" { 1.0 } else { 0.0 }))
-                .collect();
-            answers.insert("phase".into(), json!({
-                "type": "choice", "choice": "implementing",
-                "probabilities": phase, "confidence": 0.9
-            }));
+                "planning",
+                "implementing",
+                "debugging",
+                "testing",
+                "reviewing",
+                "releasing",
+                "conversing",
+                "other",
+            ]
+            .into_iter()
+            .map(|name| (name, if name == "implementing" { 1.0 } else { 0.0 }))
+            .collect();
+            answers.insert(
+                "phase".into(),
+                json!({
+                    "type": "choice", "choice": "implementing",
+                    "probabilities": phase, "confidence": 0.9
+                }),
+            );
         } else {
-            answers.insert(format!("fits::{skill}"), json!({"type": "noul", "noul": 0.9}));
+            answers.insert(
+                format!("fits::{skill}"),
+                json!({"type": "noul", "noul": 0.9}),
+            );
         }
-        req.decode_response(&serde_json::to_vec(&json!({
-            "model": "jev-test", "answers": answers,
-            "usage": {"input_tokens": 100, "output_tokens": 20}
-        })).unwrap()).map_err(wrap_codec_err)
+        req.decode_response(
+            &serde_json::to_vec(&json!({
+                "model": "jev-test", "answers": answers,
+                "usage": {"input_tokens": 100, "output_tokens": 20}
+            }))
+            .unwrap(),
+        )
+        .map_err(wrap_codec_err)
     }
 
     let (_root, workspace) = create_test_env();
-    create_skill(&workspace.join(".claude/skills"), "skill_a", "Refactor pipelines", "A method.");
+    create_skill(
+        &workspace.join(".claude/skills"),
+        "skill_a",
+        "Refactor pipelines",
+        "A method.",
+    );
     let context = create_context_file(&workspace, "Help me refactor the pipeline");
     fs::create_dir_all(workspace.join(".sr")).unwrap();
-    fs::write(workspace.join(".sr/config.toml"), "[ranking]\nw_prior = 0.5\n").unwrap();
+    fs::write(
+        workspace.join(".sr/config.toml"),
+        "[ranking]\nw_prior = 0.5\n",
+    )
+    .unwrap();
     let clock = test_clock();
     let invocation = ProcessInvocation::from_clock(clock).unwrap();
     let cx = invocation.request_cx().unwrap();
@@ -1728,9 +1761,12 @@ fn saved_learned_case_keeps_the_priors_used_before_inference() {
             },
         ],
         by_phase: Vec::new(),
-    }).unwrap();
+    })
+    .unwrap();
     let expected_delta = current_prior_delta(
-        &snapshot, skill.binding.id.as_str(), skill.record.source_content.as_str(),
+        &snapshot,
+        skill.binding.id.as_str(),
+        skill.record.source_content.as_str(),
     );
     assert!(expected_delta > 0.0);
     let ledger = support::private_store_dir("learned-capture-ledger");
@@ -1751,14 +1787,20 @@ fn saved_learned_case_keeps_the_priors_used_before_inference() {
         Box::new(response),
     ]);
     let mut sources = ConfigSources::default();
-    sources.environment.push(("TYPESAFE_API_KEY".into(), "test-api-key-xyz".into()));
+    sources
+        .environment
+        .push(("TYPESAFE_API_KEY".into(), "test-api-key-xyz".into()));
     let destination = support::private_store_dir("learned-capture-export").join("case.json");
-    let gate = EffectGate::new(EffectFlags {
-        allow_network: true,
-        no_cache: true,
-        save_case: true,
-        ..EffectFlags::default()
-    }, Scope::Rank).unwrap();
+    let gate = EffectGate::new(
+        EffectFlags {
+            allow_network: true,
+            no_cache: true,
+            save_case: true,
+            ..EffectFlags::default()
+        },
+        Scope::Rank,
+    )
+    .unwrap();
     let args = RankArgs {
         workspace,
         user_config_root: None,
@@ -1782,9 +1824,10 @@ fn saved_learned_case_keeps_the_priors_used_before_inference() {
         dry_run: false,
         save_case: Some(destination.clone()),
     };
-    let doc = invocation.runtime().block_on(async {
-        execute_pipeline(&invocation, &cx, args, Some(&transport)).await
-    }).unwrap();
+    let doc = invocation
+        .runtime()
+        .block_on(async { execute_pipeline(&invocation, &cx, args, Some(&transport)).await })
+        .unwrap();
     assert_eq!(doc.as_value()["decision"], "ranked");
     let captured = ReplayCase::from_json_bytes(&fs::read(destination).unwrap()).unwrap();
     let frozen = captured.frozen_inputs.as_ref().unwrap();
@@ -1792,7 +1835,10 @@ fn saved_learned_case_keeps_the_priors_used_before_inference() {
     assert_eq!(frozen.prior_snapshot, Some(snapshot.to_serialized()));
     assert_eq!(frozen.numeric_inputs[0].prior_delta, expected_delta);
     assert_eq!(
-        load_active_prior_snapshot(&ledger).unwrap().unwrap().to_serialized(),
+        load_active_prior_snapshot(&ledger)
+            .unwrap()
+            .unwrap()
+            .to_serialized(),
         updated.to_serialized()
     );
     let requests = transport.recorded_requests.lock().unwrap();

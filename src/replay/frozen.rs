@@ -338,16 +338,22 @@ impl FrozenReplayInputs {
             // for this revision, including a zero for an unseen revision.
             // Foreign computation profiles remain readable, but cannot supply
             // calibration evidence or an exact replay claim.
-            if validate_prior_values
-                && let Some(priors) = &prior_snapshot
-            {
-                let member = self.visible_roster.iter()
+            if validate_prior_values && let Some(priors) = &prior_snapshot {
+                let member = self
+                    .visible_roster
+                    .iter()
                     .find(|member| member.skill_id == input.skill_id)
                     .ok_or_else(|| invalid("prior input lacks frozen membership"))?;
-                if input.prior_delta != crate::learning::current_prior_delta(
-                    priors, &input.skill_id, &member.content_hash,
-                ) {
-                    return Err(invalid("frozen prior delta differs from its captured snapshot"));
+                if input.prior_delta
+                    != crate::learning::current_prior_delta(
+                        priors,
+                        &input.skill_id,
+                        &member.content_hash,
+                    )
+                {
+                    return Err(invalid(
+                        "frozen prior delta differs from its captured snapshot",
+                    ));
                 }
             }
         }
@@ -403,7 +409,10 @@ impl FrozenReplayInputs {
 }
 
 impl FrozenReplayInputs {
-    fn checked_prior_snapshot(&self, case: &ReplayCase) -> Result<Option<PriorSnapshot>, ReplayError> {
+    fn checked_prior_snapshot(
+        &self,
+        case: &ReplayCase,
+    ) -> Result<Option<PriorSnapshot>, ReplayError> {
         let Some(raw) = &self.prior_snapshot else {
             return Ok(None);
         };
@@ -423,7 +432,8 @@ impl FrozenReplayInputs {
         if Redactor::default()
             .redact_field(encoded)
             .map_err(|_| invalid("captured prior evidence exceeds redaction bounds"))?
-            .redaction_count() > 0
+            .redaction_count()
+            > 0
         {
             return Err(invalid("captured prior evidence contains sensitive values"));
         }
@@ -438,7 +448,8 @@ impl FrozenReplayInputs {
         }
         for cell in &raw.by_phase {
             valid_skill(&cell.skill_id)?;
-            if !bounded(&cell.content_hash) || !bounded(&cell.phase)
+            if !bounded(&cell.content_hash)
+                || !bounded(&cell.phase)
                 || cell.policy_version != CURRENT_PRIOR_POLICY_VERSION
             {
                 return Err(invalid("captured prior identity or policy is incompatible"));
@@ -447,7 +458,9 @@ impl FrozenReplayInputs {
         let snapshot = PriorSnapshot::from_serialized(raw.clone())
             .map_err(|_| invalid("invalid captured prior snapshot"))?;
         if snapshot.as_of_unix_ms() >= case.local_evidence.as_of_unix_ms {
-            return Err(invalid("captured priors must predate the ranking observation"));
+            return Err(invalid(
+                "captured priors must predate the ranking observation",
+            ));
         }
         Ok(Some(snapshot))
     }

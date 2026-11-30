@@ -144,6 +144,19 @@ pub fn registry() -> Value {
         "adapters": foundation.adapters,
         "adapter_contract_version": foundation.adapter_contract_version,
         "native_transcript_inputs": {
+            "codex": {
+                "implemented": cfg!(unix),
+                "format": "legacy-rollout-jsonl",
+                "source_contract": "legacy-jsonl-1",
+                "commands": ["rank", "observe"],
+                "requires": ["explicit-transcript", "exact-workspace", "explicit-roster", "configured-roster-roots", "complete-self-contained-root-history"],
+                "visibility": "supplied-file-backed-roster",
+                "branch_identity": "adapter-derived-from-session-and-durable-rollbacks",
+                "observation": "bounded-snapshot-replay-with-native-event-idempotence",
+                "discovery": false,
+                "hooks": false,
+                "installed_harness_qualified": false,
+            },
             "pi_agent_rust": {
                 "implemented": cfg!(unix),
                 "format": "jsonl-v3",

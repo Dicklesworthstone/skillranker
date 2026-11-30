@@ -34,7 +34,10 @@ impl Fixture {
         ));
         for directory in [
             "workspace/.claude/skills/reference",
-            "home", "config", "data", "cache",
+            "home",
+            "config",
+            "data",
+            "cache",
         ] {
             fs::DirBuilder::new()
                 .recursive(true)
@@ -43,7 +46,11 @@ impl Fixture {
                 .unwrap();
         }
         let workspace = fs::canonicalize(root.join("workspace")).unwrap();
-        fs::write(workspace.join(".claude/skills/reference/SKILL.md"), REFERENCE).unwrap();
+        fs::write(
+            workspace.join(".claude/skills/reference/SKILL.md"),
+            REFERENCE,
+        )
+        .unwrap();
         Self { root, workspace }
     }
 
@@ -60,19 +67,32 @@ impl Fixture {
     }
 
     fn call(&self, id: &str, parent: &str, call: &str, name: &str, input: Value) -> Value {
-        let mut row = self.row(id, Some(parent), "assistant",
-            json!([{"type":"tool_use","id":call,"name":name,"input":input}]));
+        let mut row = self.row(
+            id,
+            Some(parent),
+            "assistant",
+            json!([{"type":"tool_use","id":call,"name":name,"input":input}]),
+        );
         row["message"]["id"] = json!("shared-assistant-response");
         row
     }
 
     fn result(&self, id: &str, parent: &str, call: &str, content: &str) -> Value {
-        self.row(id, Some(parent), "user",
-            json!([{"type":"tool_result","tool_use_id":call,"content":content,"is_error":false}]))
+        self.row(
+            id,
+            Some(parent),
+            "user",
+            json!([{"type":"tool_result","tool_use_id":call,"content":content,"is_error":false}]),
+        )
     }
 
     fn write(&self, rows: &[Value]) {
-        let text = rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
+        let text = rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
         fs::write(self.workspace.join("session.jsonl"), text).unwrap();
     }
 
@@ -93,38 +113,65 @@ impl Fixture {
 
     fn ok(&self, args: &[&str]) -> Value {
         let output = self.run(args);
-        assert!(output.status.success(),
+        assert!(
+            output.status.success(),
             "args={args:?}; stdout={}; stderr={}",
             String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr));
+            String::from_utf8_lossy(&output.stderr)
+        );
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
     fn preview(&self, extra: &[&str]) -> Value {
         let mut args = vec![
-            "rank", "--transcript", "session.jsonl", "--harness", "claude_code",
-            "--dry-run", "--json",
+            "rank",
+            "--transcript",
+            "session.jsonl",
+            "--harness",
+            "claude_code",
+            "--dry-run",
+            "--json",
         ];
         args.extend_from_slice(extra);
         let preview = self.ok(&args);
         assert_eq!(preview["kind"], "preview", "{preview}");
         serde_json::from_str(
-            preview["provider_request"]["stages"][0]["request"].as_str().unwrap()
-        ).unwrap()
+            preview["provider_request"]["stages"][0]["request"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
     }
 
     fn parallel(&self, load: bool) -> Vec<Value> {
         let name = if load { "Skill" } else { "Bash" };
-        let input = if load { json!({"skill":"reference"}) } else { json!({"command":"cargo test"}) };
-        let first = if load { REFERENCE } else { "PARALLEL_FIRST_RESULT" };
-        let second = if load { REFERENCE } else { "PARALLEL_SECOND_RESULT" };
+        let input = if load {
+            json!({"skill":"reference"})
+        } else {
+            json!({"command":"cargo test"})
+        };
+        let first = if load {
+            REFERENCE
+        } else {
+            "PARALLEL_FIRST_RESULT"
+        };
+        let second = if load {
+            REFERENCE
+        } else {
+            "PARALLEL_SECOND_RESULT"
+        };
         vec![
             self.user("u", None, PROMPT),
             self.call("a1", "u", "call-1", name, input.clone()),
             self.call("a2", "a1", "call-2", name, input),
             self.result("r1", "a1", "call-1", first),
             self.result("r2", "a2", "call-2", second),
-            self.row("finish", Some("r2"), "assistant", json!("The two checks completed.")),
+            self.row(
+                "finish",
+                Some("r2"),
+                "assistant",
+                json!("The two checks completed."),
+            ),
         ]
     }
 }
@@ -136,15 +183,30 @@ fn native_preview_retains_tool_work_after_the_current_user_request() {
         fixture.user("u", None, PROMPT),
         fixture.call("a", "u", "call", "Bash", json!({"command":"cargo test"})),
         fixture.result("r", "a", "call", "TOOL_EVIDENCE_AFTER_CURRENT_REQUEST"),
-        fixture.row("end", Some("r"), "assistant", json!("ASSISTANT_CONCLUSION_AFTER_REQUEST")),
+        fixture.row(
+            "end",
+            Some("r"),
+            "assistant",
+            json!("ASSISTANT_CONCLUSION_AFTER_REQUEST"),
+        ),
     ]);
     let request = fixture.preview(&[]);
     assert_eq!(request["state"]["latest_user_request"], PROMPT);
     let rendered = request["state"].to_string();
-    assert!(rendered.contains("TOOL_EVIDENCE_AFTER_CURRENT_REQUEST"), "{request}");
-    assert!(rendered.contains("ASSISTANT_CONCLUSION_AFTER_REQUEST"), "{request}");
+    assert!(
+        rendered.contains("TOOL_EVIDENCE_AFTER_CURRENT_REQUEST"),
+        "{request}"
+    );
+    assert!(
+        rendered.contains("ASSISTANT_CONCLUSION_AFTER_REQUEST"),
+        "{request}"
+    );
     let private = fixture.preview(&["--no-tools"]);
-    assert!(!private["state"].to_string().contains("TOOL_EVIDENCE_AFTER_CURRENT_REQUEST"));
+    assert!(
+        !private["state"]
+            .to_string()
+            .contains("TOOL_EVIDENCE_AFTER_CURRENT_REQUEST")
+    );
     assert_eq!(private["state"]["latest_user_request"], PROMPT);
 }
 
@@ -156,7 +218,10 @@ fn sidechain_requests_cannot_replace_or_influence_the_main_request() {
     side["isSidechain"] = json!(true);
     rows.push(side);
     let mut side_result = fixture.row(
-        "side-assistant", Some("side-user"), "assistant", json!("SIDECHAIN_PRIVATE_RESULT")
+        "side-assistant",
+        Some("side-user"),
+        "assistant",
+        json!("SIDECHAIN_PRIVATE_RESULT"),
     );
     side_result["isSidechain"] = json!(true);
     rows.push(side_result);
@@ -175,8 +240,13 @@ fn unrelated_main_forks_are_refused_instead_of_using_physical_recency() {
         fixture.user("right", Some("root"), "Review the cache implementation."),
     ]);
     let output = fixture.run(&[
-        "rank", "--transcript", "session.jsonl", "--harness", "claude_code",
-        "--dry-run", "--json",
+        "rank",
+        "--transcript",
+        "session.jsonl",
+        "--harness",
+        "claude_code",
+        "--dry-run",
+        "--json",
     ]);
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(output.status.code(), Some(3), "{value}");
@@ -199,19 +269,33 @@ fn completed_parallel_results_survive_preview_and_authoritative_hook_overlay() {
                 "transcript_path":fixture.workspace.join("session.jsonl"),
                 "cwd":fixture.workspace, "prompt":"Continue with the next repair.",
                 "prompt_id":prompt_id
-            })).unwrap(),
+            }))
+            .unwrap(),
             UnknownFieldPolicy::RejectUnknown,
-        ).unwrap();
+        )
+        .unwrap();
         let overlay = apply_claude_prompt_overlay(&ClaudeOverlayRequest {
-            hook_input:hook, transcript_path:None, authorized_root:None,
-        }).unwrap();
-        assert_eq!(overlay.current_request.text.as_str(), "Continue with the next repair.");
+            hook_input: hook,
+            transcript_path: None,
+            authorized_root: None,
+        })
+        .unwrap();
+        assert_eq!(
+            overlay.current_request.text.as_str(),
+            "Continue with the next repair."
+        );
         let serialized = serde_json::to_string(&overlay.events).unwrap();
         for marker in ["PARALLEL_FIRST_RESULT", "PARALLEL_SECOND_RESULT"] {
             assert!(serialized.contains(marker), "{serialized}");
         }
-        assert_eq!(overlay.events.iter()
-            .filter(|event| event.text.as_str()=="Continue with the next repair.").count(), 1);
+        assert_eq!(
+            overlay
+                .events
+                .iter()
+                .filter(|event| event.text.as_str() == "Continue with the next repair.")
+                .count(),
+            1
+        );
     }
 }
 
@@ -225,19 +309,32 @@ fn observation_keeps_parallel_loads_and_the_complete_source_cursor() {
     rows.push(side);
     fixture.write(&rows);
     let arguments = [
-        "observe", "--transcript", "session.jsonl", "--harness", "claude_code", "--json",
+        "observe",
+        "--transcript",
+        "session.jsonl",
+        "--harness",
+        "claude_code",
+        "--json",
     ];
     let first = fixture.ok(&arguments);
     assert_eq!(first["observations_recorded"], 2, "{first}");
     assert_eq!(first["last_event_id"], "side-last", "{first}");
     let conn = Connection::open(fixture.root.join("data/sr/ledger.sqlite3")).unwrap();
-    let counts = || conn.query_row(
-        "SELECT count(*) FROM observations WHERE evidence_state = 'loaded'", [],
-        |row| row.get::<_, u64>(0)
-    ).unwrap();
+    let counts = || {
+        conn.query_row(
+            "SELECT count(*) FROM observations WHERE evidence_state = 'loaded'",
+            [],
+            |row| row.get::<_, u64>(0),
+        )
+        .unwrap()
+    };
     assert_eq!(counts(), 2);
     fixture.ok(&arguments);
-    assert_eq!(counts(), 2, "repeated bounded observation must not duplicate native loads");
+    assert_eq!(
+        counts(),
+        2,
+        "repeated bounded observation must not duplicate native loads"
+    );
 }
 
 #[test]
@@ -255,5 +352,9 @@ fn anonymous_legacy_user_keeps_its_identity_before_later_assistant_work() {
     ]);
     let request = fixture.preview(&[]);
     assert_eq!(request["state"]["latest_user_request"], PROMPT);
-    assert!(request["state"].to_string().contains("LEGACY_ASSISTANT_AFTER_REQUEST"));
+    assert!(
+        request["state"]
+            .to_string()
+            .contains("LEGACY_ASSISTANT_AFTER_REQUEST")
+    );
 }

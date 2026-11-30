@@ -1492,6 +1492,38 @@ async fn rank_once(
             native_selected_leaf = snapshot.cursor.last_event_id;
             snapshot.context
         }
+        SourceTarget::CodexTranscript(path) => {
+            if args.roster_file.is_none() || effective.roster_roots().is_empty() {
+                return Err(failure(
+                    ErrorKind::UnusableRoster,
+                    "Codex transcript input requires --roster and explicitly configured roster.roots",
+                ));
+            }
+            let transcript_path = if path.as_path().is_absolute() {
+                path.as_path().to_owned()
+            } else {
+                args.workspace.join(path.as_path())
+            };
+            let snapshot = crate::context::codex::snapshot_codex(
+                invocation,
+                cx,
+                &transcript_path,
+                &args.workspace,
+                CursorKind::Ranking,
+            )
+            .map_err(|error| failure(error.kind(), error.to_string()))?;
+            // An incomplete or externally based Codex rollout cannot establish the
+            // branch scope needed by cache, ledger, and loaded-state reuse.
+            if !snapshot.attribution_complete {
+                return Err(failure(
+                    ErrorKind::InsufficientContext,
+                    "Codex ranking requires a complete transcript with verified active history",
+                ));
+            }
+            transcript_gaps = snapshot.missing_tool_counterpart;
+            native_selected_leaf = snapshot.cursor.last_event_id;
+            snapshot.context
+        }
         SourceTarget::ClaudeTranscript(path) => {
             // The transcript's own records attribute it to a session of this
             // workspace. Without that it has no durable identity, and its cache
@@ -1771,8 +1803,7 @@ async fn rank_once(
                 // assistant/tool work is retained. Attribute the structurally
                 // selected user, without moving the branch's continuation leaf.
                 if let Some(position) = branch.events.iter().rposition(|event| {
-                    event.role == Role::User
-                        && event.kind == crate::context::EventKind::Message
+                    event.role == Role::User && event.kind == crate::context::EventKind::Message
                 }) {
                     let selected_user = &branch.events[position];
                     if selected_user.event_id.is_none()
@@ -1816,7 +1847,11 @@ async fn rank_once(
         None => resolve_active_branch(&normalized_context.events, &branch_target),
     };
     let active_branch = resolved_branch.active_branch();
-    let prepared_branch = if has_prepared_branch { active_branch } else { None };
+    let prepared_branch = if has_prepared_branch {
+        active_branch
+    } else {
+        None
+    };
 
     let redactor = Redactor::default();
     let anchor_res = crate::context::anchor::resolve_task_anchor_with_branch(
@@ -2236,7 +2271,10 @@ async fn rank_once(
     // 6. Advisory candidate admission & local policy filtering
     let evidence_resolver = skill_evidence_resolver_from_roster(
         &roster,
-        matches!(source_selection.target(), SourceTarget::PiTranscript(_)),
+        matches!(
+            source_selection.target(),
+            SourceTarget::PiTranscript(_) | SourceTarget::CodexTranscript(_)
+        ),
     );
     let default_epoch = crate::identity::ContextEpoch::new("epoch-0").expect("valid default epoch");
     let current_epoch = active_branch
@@ -2829,6 +2867,7 @@ async fn rank_once(
         SourceTarget::CassSession(_) => crate::cache::SourceKind::Cass,
         SourceTarget::ClaudeTranscript(_)
         | SourceTarget::PiTranscript(_)
+        | SourceTarget::CodexTranscript(_)
         | SourceTarget::ClaudeHookStdin => crate::cache::SourceKind::Native,
     });
     let native_adapter = match source_selection.target() {
@@ -2839,6 +2878,10 @@ async fn rank_once(
         SourceTarget::PiTranscript(_) => Some((
             crate::context::pi::HARNESS_ID,
             crate::context::pi::CONTRACT_VERSION.to_owned(),
+        )),
+        SourceTarget::CodexTranscript(_) => Some((
+            crate::context::codex::HARNESS_ID,
+            crate::context::codex::CONTRACT_VERSION.to_owned(),
         )),
         _ => None,
     };
@@ -5532,6 +5575,26 @@ impl RankingRecordIdentity {
             return Self {
                 workspace_root: workspace.to_string_lossy().into_owned(),
                 event_id: format!("native-pi-event-{}", blake3::hash(&event_bytes).to_hex()),
+                session_id,
+            };
+        }
+        if matches!(source, SourceTarget::CodexTranscript(_)) {
+            let session_id = crate::context::codex::ledger_session_id(workspace, raw_session);
+            let event_bytes = serde_json::to_vec(&json!([
+                "skillranker.codex-ranking-event.v1",
+                session_id,
+                context.branch_id,
+                context.context_epoch,
+                raw_event,
+                context
+                    .events
+                    .last()
+                    .and_then(|event| event.event_id.as_ref()),
+            ]))
+            .expect("fixed identity encoding");
+            return Self {
+                workspace_root: workspace.to_string_lossy().into_owned(),
+                event_id: format!("native-codex-event-{}", blake3::hash(&event_bytes).to_hex()),
                 session_id,
             };
         }

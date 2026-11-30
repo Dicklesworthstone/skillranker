@@ -40,12 +40,18 @@ impl ClaudeSelectionError {
 impl std::fmt::Display for ClaudeSelectionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::MalformedTranscript => "Claude transcript contains invalid or conflicting records",
+            Self::MalformedTranscript => {
+                "Claude transcript contains invalid or conflicting records"
+            }
             Self::SessionMismatch => "Claude transcript session identity does not match",
             Self::WorkspaceMismatch => "Claude transcript belongs to a different workspace",
             Self::AmbiguousBranch => "Claude transcript has no unambiguous main-agent continuation",
-            Self::IncompleteHistory => "Claude snapshot has unread records after its retained window",
-            Self::MissingCurrentRequest => "Claude active branch has no complete retained user request",
+            Self::IncompleteHistory => {
+                "Claude snapshot has unread records after its retained window"
+            }
+            Self::MissingCurrentRequest => {
+                "Claude active branch has no complete retained user request"
+            }
         })
     }
 }
@@ -111,7 +117,9 @@ pub fn validate_claude_snapshot(
     for record in &snapshot.native_records {
         if let Some(session) = &record.session_id {
             if expected_session.is_some_and(|expected| expected != session)
-                || observed_session.as_ref().is_some_and(|observed| observed != session)
+                || observed_session
+                    .as_ref()
+                    .is_some_and(|observed| observed != session)
             {
                 return Err(ClaudeSelectionError::SessionMismatch);
             }
@@ -123,7 +131,9 @@ pub fn validate_claude_snapshot(
         if let Some(recorded_workspace) = &record.workspace {
             let recorded_workspace = Path::new(recorded_workspace);
             if !recorded_workspace.is_absolute()
-                || recorded_workspace.components().any(|part| part == Component::ParentDir)
+                || recorded_workspace
+                    .components()
+                    .any(|part| part == Component::ParentDir)
                 || recorded_workspace.components().ne(workspace.components())
             {
                 return Err(ClaudeSelectionError::WorkspaceMismatch);
@@ -150,7 +160,9 @@ pub fn validate_claude_snapshot(
             continue;
         }
         if let Some(response) = &record.response_id {
-            let id = event.event_id.as_ref()
+            let id = event
+                .event_id
+                .as_ref()
                 .ok_or(ClaudeSelectionError::MalformedTranscript)?;
             if event.role != Role::Assistant {
                 return Err(ClaudeSelectionError::MalformedTranscript);
@@ -159,7 +171,9 @@ pub fn validate_claude_snapshot(
         }
         if record.attachments_omitted {
             match &event.event_id {
-                Some(id) => { omitted_attachments.insert(id.clone()); }
+                Some(id) => {
+                    omitted_attachments.insert(id.clone());
+                }
                 None => anonymous_attachments = true,
             }
         }
@@ -170,8 +184,14 @@ pub fn validate_claude_snapshot(
     {
         return Err(ClaudeSelectionError::MalformedTranscript);
     }
-    let agent_id = events.first().and_then(|event| event.agent_id.clone())
-        .filter(|agent| events.iter().all(|event| event.agent_id.as_ref() == Some(agent)));
+    let agent_id = events
+        .first()
+        .and_then(|event| event.agent_id.clone())
+        .filter(|agent| {
+            events
+                .iter()
+                .all(|event| event.agent_id.as_ref() == Some(agent))
+        });
     Ok(ClaudeSnapshotContext {
         events,
         responses,
@@ -210,23 +230,31 @@ pub fn select_claude_snapshot(
     } else {
         legacy_linear_branch(&validated.events, target, snapshot.truncated_history)?
     };
-    let current = branch.events.iter().rev()
+    let current = branch
+        .events
+        .iter()
+        .rev()
         .find(|event| event.role == Role::User && event.kind == EventKind::Message)
         .ok_or(ClaudeSelectionError::MissingCurrentRequest)?;
     if current.text.as_str().trim().is_empty() {
         return Err(ClaudeSelectionError::MissingCurrentRequest);
     }
-    let attachments_omitted = current.event_id.as_ref().map_or(
-        validated.anonymous_attachments,
-        |id| validated.omitted_attachments.contains(id),
-    );
+    let attachments_omitted = current
+        .event_id
+        .as_ref()
+        .map_or(validated.anonymous_attachments, |id| {
+            validated.omitted_attachments.contains(id)
+        });
     let current_request = CurrentRequest {
         event_id: current.event_id.clone(),
         text: current.text.clone(),
         attachments_omitted,
         essential_attachment_missing: false,
     };
-    let agent_id = branch.events.last().and_then(|event| event.agent_id.clone());
+    let agent_id = branch
+        .events
+        .last()
+        .and_then(|event| event.agent_id.clone());
     let partial = validated.partial || branch.ancestor_chain_truncated;
     Ok(ClaudeTranscriptSelection {
         events: validated.events,
@@ -246,24 +274,47 @@ fn legacy_linear_branch(
     target: &BranchResolutionTarget,
     truncated: bool,
 ) -> Result<ActiveBranch, ClaudeSelectionError> {
-    let selected: Vec<_> = events.iter().filter(|event| {
-        target.target_agent_id.as_ref().is_none_or(|id| event.agent_id.as_ref() == Some(id))
-            && target.target_branch_id.as_ref().is_none_or(|id| event.branch_id.as_ref() == Some(id))
-    }).collect();
-    let first = selected.first().ok_or(ClaudeSelectionError::MissingCurrentRequest)?;
-    if selected.iter().any(|event| {
-        event.agent_id != first.agent_id || event.branch_id != first.branch_id
-    }) {
+    let selected: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            target
+                .target_agent_id
+                .as_ref()
+                .is_none_or(|id| event.agent_id.as_ref() == Some(id))
+                && target
+                    .target_branch_id
+                    .as_ref()
+                    .is_none_or(|id| event.branch_id.as_ref() == Some(id))
+        })
+        .collect();
+    let first = selected
+        .first()
+        .ok_or(ClaudeSelectionError::MissingCurrentRequest)?;
+    if selected
+        .iter()
+        .any(|event| event.agent_id != first.agent_id || event.branch_id != first.branch_id)
+    {
         return Err(ClaudeSelectionError::AmbiguousBranch);
     }
     let end = match target.target_event_id.as_ref() {
-        Some(id) => selected.iter().position(|event| event.event_id.as_ref() == Some(id))
+        Some(id) => selected
+            .iter()
+            .position(|event| event.event_id.as_ref() == Some(id))
             .ok_or(ClaudeSelectionError::AmbiguousBranch)?,
         None => selected.len() - 1,
     };
-    let events: Vec<_> = selected[..=end].iter().map(|event| (**event).clone()).collect();
-    let compaction_count = events.iter().filter(|event| event.kind == EventKind::Compaction).count();
-    let task_boundary_count = events.iter().filter(|event| event.kind == EventKind::TaskBoundary).count();
+    let events: Vec<_> = selected[..=end]
+        .iter()
+        .map(|event| (**event).clone())
+        .collect();
+    let compaction_count = events
+        .iter()
+        .filter(|event| event.kind == EventKind::Compaction)
+        .count();
+    let task_boundary_count = events
+        .iter()
+        .filter(|event| event.kind == EventKind::TaskBoundary)
+        .count();
     Ok(ActiveBranch {
         branch_id: events.last().and_then(|event| event.branch_id.clone()),
         leaf_event_id: events.last().and_then(|event| event.event_id.clone()),

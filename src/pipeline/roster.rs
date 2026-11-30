@@ -92,11 +92,14 @@ impl Source<'_> {
         clock
             .admit_new_work()
             .map_err(|_| validation_error(RevalidationError::Deadline))?;
-        if self.harness.as_str() == crate::context::pi::HARNESS_ID {
+        if matches!(
+            self.harness.as_str(),
+            crate::context::pi::HARNESS_ID | crate::context::codex::HARNESS_ID
+        ) {
             if self.configured.is_empty() {
                 return Err(failure(
                     ErrorKind::UnusableRoster,
-                    "Pi input requires explicitly configured roster.roots",
+                    "Native transcript input requires explicitly configured roster.roots",
                 ));
             }
             return configured_roots_plan(
@@ -110,7 +113,7 @@ impl Source<'_> {
             .map_err(|_| {
                 failure(
                     ErrorKind::UnusableRoster,
-                    "Failed to create Pi roster source plan",
+                    "Failed to create native transcript roster source plan",
                 )
             });
         }

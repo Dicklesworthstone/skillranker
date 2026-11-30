@@ -8,8 +8,8 @@ use super::{
 };
 use crate::learning::{
     CALIBRATION_INPUT_SCHEMA_VERSION, CURRENT_PRIOR_POLICY_VERSION, CalibrationArtifact,
-    CalibrationSplit, ManagedRankingPolicy, PriorJudgmentRecord, PriorSnapshot, PriorTrainingCaseBinding,
-    validate_calibration_artifact,
+    CalibrationSplit, ManagedRankingPolicy, PriorJudgmentRecord, PriorSnapshot,
+    PriorTrainingCaseBinding, validate_calibration_artifact,
 };
 use crate::limits::{EVALUATION_CASE_RECORDS, EVALUATION_DATASET_BYTES, EVALUATION_DATASET_DEPTH};
 use crate::replay::ReplayCase;
@@ -274,7 +274,8 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
             let captured = PriorSnapshot::from_serialized(raw.clone())
                 .map_err(|_| invalid("invalid frozen baseline prior snapshot"))?
                 .to_serialized();
-            if baseline_prior_snapshot.as_ref()
+            if baseline_prior_snapshot
+                .as_ref()
                 .is_some_and(|baseline| baseline != &captured)
             {
                 return Err(invalid(

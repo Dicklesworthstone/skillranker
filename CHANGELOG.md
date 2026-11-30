@@ -4,6 +4,14 @@
 
 ### Added
 
+- Explicit self-contained Codex legacy rollout input for ranking and observation
+  with `--harness codex --transcript FILE --roster FILE`. The reader uses canonical
+  user events, replays supported rollback and compaction, preserves tool
+  namespaces, and requires exact durable MCP receipts for successful load proof.
+  Configured-root roster authorization, complete-history admission, separate
+  native identities, and idempotent observation upgrades are enforced. Paginated,
+  externally based, inherited, and unsupported lifecycle histories are refused;
+  this manual contract does not claim discovery, hooks, or native qualification.
 - Native Claude transcript selection retains proven parallel tool results and
   resolves the main continuation before deriving the current request. Task
   anchoring, rendering, load evidence, and hooks reuse that resolved branch and

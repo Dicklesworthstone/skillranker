@@ -285,13 +285,16 @@ pub fn import_authorized(
     clock: &EntryClock,
 ) -> Result<ResolvedRoster, ImportError> {
     budget(cx, clock)?;
-    // Pi manual input admits only explicit configured direct-layout roots.
+    // Manual native input admits only explicit configured direct-layout roots.
     // Its manifest remains a supplied visibility claim, not native discovery.
-    let pi = plan.harness().as_str() == crate::context::pi::HARNESS_ID;
-    if plan.harness().as_str() != crate::adapter::CLAUDE_CODE_ID && !pi {
+    let configured_native = matches!(
+        plan.harness().as_str(),
+        crate::context::pi::HARNESS_ID | crate::context::codex::HARNESS_ID
+    );
+    if plan.harness().as_str() != crate::adapter::CLAUDE_CODE_ID && !configured_native {
         return Err(ImportError::UnsupportedHarness);
     }
-    if pi
+    if configured_native
         && plan.roots().iter().any(|root| {
             !root.spec().source().as_str().starts_with("configured.")
                 || !matches!(

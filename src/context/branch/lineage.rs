@@ -549,13 +549,18 @@ impl<'a> Index<'a> {
         let mut expanded = Vec::with_capacity(branch.events.len());
         for event in &branch.events {
             expanded.push(event.clone());
-            let Some(fork) = key(event).and_then(|id| self.events.get(&id)).and_then(|e| key(*e))
+            let Some(fork) = key(event)
+                .and_then(|id| self.events.get(&id))
+                .and_then(|e| key(*e))
             else {
                 continue;
             };
             let mut pending = BTreeSet::new();
             for (_, batch) in self.answered_side_batches(fork, &kids) {
-                if batch.iter().all(|id| permitted.contains(id) && !selected.contains(id)) {
+                if batch
+                    .iter()
+                    .all(|id| permitted.contains(id) && !selected.contains(id))
+                {
                     pending.extend(batch.into_iter().filter(|id| !emitted.contains(id)));
                 }
             }
@@ -563,14 +568,21 @@ impl<'a> Index<'a> {
                 && fork_event.kind == EventKind::ToolInvocation
             {
                 let response = self.responses.get(fork.2).map_or("", String::as_str);
-                let call = fork_event.tool.as_ref().and_then(|tool| tool.call_id.as_ref());
+                let call = fork_event
+                    .tool
+                    .as_ref()
+                    .and_then(|tool| tool.call_id.as_ref());
                 for child in kids.get(&fork).into_iter().flatten() {
-                    if self.events.get(child).is_some_and(|result| {
-                        answers_own_call(result, Some(fork_event))
-                    })
+                    if self
+                        .events
+                        .get(child)
+                        .is_some_and(|result| answers_own_call(result, Some(fork_event)))
                         && let Batch::Answered(batch) = self.batch(*child, response, call, &kids)
                     {
-                        if batch.iter().all(|id| permitted.contains(id) && !selected.contains(id)) {
+                        if batch
+                            .iter()
+                            .all(|id| permitted.contains(id) && !selected.contains(id))
+                        {
                             pending.extend(batch.into_iter().filter(|id| !emitted.contains(id)));
                         }
                     }
@@ -601,7 +613,12 @@ impl<'a> Index<'a> {
                 }
                 if pending.len() == before {
                     return Err(UnresolvedBranchReason::CycleDetected {
-                        at_event: pending.iter().next().expect("pending is nonempty").2.clone(),
+                        at_event: pending
+                            .iter()
+                            .next()
+                            .expect("pending is nonempty")
+                            .2
+                            .clone(),
                     });
                 }
             }
@@ -716,9 +733,10 @@ pub(super) fn resolve_with_evidence(
     }
     let index = Index::new(events, responses);
     let result = index.select(events, target).and_then(|leaf| {
-        let cutoff = target.target_event_id.as_ref().and_then(|_| {
-            events.iter().position(|event| std::ptr::eq(event, leaf))
-        });
+        let cutoff = target
+            .target_event_id
+            .as_ref()
+            .and_then(|_| events.iter().position(|event| std::ptr::eq(event, leaf)));
         index.trace(leaf, target).map(|branch| (branch, cutoff))
     });
     match result {

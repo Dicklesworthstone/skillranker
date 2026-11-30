@@ -1,0 +1,681 @@
+#![cfg(unix)]
+//! Real CLI journeys for explicit, self-contained Codex legacy rollouts.
+//! Configured inventory is exported through the CLI; tool success requires the
+//! exact durable MCP receipt and an explicitly registered direct skill tool.
+
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use skillranker::context::CursorKind;
+use skillranker::context::codex::{CodexError, CodexSnapshot, parse_codex_transcript};
+use std::fs;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const STAMP: &str = "2026-01-01T00:00:00Z";
+const PROMPT: &str = "Review the Rust changes for defects and missing tests.";
+const SKILL_TOOL: &str = "mcp__skills__rust_review";
+const CONFIG: &str = "[roster]\nroots = ['skills']\n";
+
+struct Fixture {
+    root: PathBuf,
+    workspace: PathBuf,
+    skill_text: String,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "sr-codex-workflow-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        for directory in [
+            "workspace/.sr",
+            "workspace/skills/mcp__skills__rust_review",
+            "workspace/.claude/skills/claude-only",
+            "home",
+            "config",
+            "data/sr",
+            "cache",
+        ] {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(root.join(directory))
+                .unwrap();
+        }
+        let root = fs::canonicalize(root).unwrap();
+        let workspace = root.join("workspace");
+        fs::write(workspace.join(".sr/config.toml"), CONFIG).unwrap();
+        let skill_text = format!(
+            "---\nname: {SKILL_TOOL}\ndescription: Review Rust changes for defects and missing tests\nusage: reference\n---\nInspect ownership and error paths, then verify the regression tests.\n"
+        );
+        fs::write(
+            workspace.join("skills/mcp__skills__rust_review/SKILL.md"),
+            &skill_text,
+        )
+        .unwrap();
+        fs::write(
+            workspace.join(".claude/skills/claude-only/SKILL.md"),
+            "---\nname: claude-only\ndescription: CLAUDE_INVENTORY_PRIVATE\n---\nClaude-only procedure.\n",
+        ).unwrap();
+        let fixture = Self {
+            root,
+            workspace,
+            skill_text,
+        };
+        fixture.ok(&["ledger", "init", "--json"]);
+        fixture.export_manifest();
+        fixture
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_sr"))
+            .env_clear()
+            .env("HOME", self.root.join("home"))
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .env("SR_TIMEOUT_MS", "20000")
+            .current_dir(&self.workspace)
+            .stdin(Stdio::null())
+            .args(arguments)
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, arguments: &[&str]) -> Value {
+        let output = self.run(arguments);
+        assert!(
+            output.status.success(),
+            "args={arguments:?}; stdout={}; stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn export_manifest(&self) {
+        self.ok(&["roster", "--snapshot", "configured-roster.json", "--json"]);
+        let snapshot: Value = serde_json::from_slice(
+            &fs::read(self.workspace.join("configured-roster.json")).unwrap(),
+        )
+        .unwrap();
+        let skills: Vec<_> = snapshot["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|record| {
+                record["source"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("configured.")
+            })
+            .map(|record| {
+                assert_eq!(record["invocation_name"], SKILL_TOOL);
+                json!({"source":record["source"], "path":format!("{SKILL_TOOL}/SKILL.md")})
+            })
+            .collect();
+        assert_eq!(skills.len(), 1);
+        fs::write(
+            self.workspace.join("codex-roster.json"),
+            json!({
+                "schema":"sr.roster.v1", "harness":"codex",
+                "mode":"authorized_files", "skills":skills
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn base(&self) -> Vec<Value> {
+        vec![
+            record(
+                "session_meta",
+                json!({
+                    "id":"same-session", "session_id":"same-session", "cwd":self.workspace,
+                    "timestamp":STAMP, "originator":"codex_cli_rs", "cli_version":"0.0.0-fixture",
+                    "source":"cli", "history_mode":"legacy", "history_base":null
+                }),
+            ),
+            record(
+                "event_msg",
+                json!({"type":"task_started", "turn_id":"turn-1"}),
+            ),
+            user(PROMPT),
+        ]
+    }
+
+    fn write(&self, rows: &[Value]) {
+        let text = rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(self.workspace.join("rollout.jsonl"), text).unwrap();
+    }
+
+    fn parsed(&self) -> CodexSnapshot {
+        parse_codex_transcript(
+            &fs::read(self.workspace.join("rollout.jsonl")).unwrap(),
+            &self.workspace,
+            CursorKind::Ranking,
+        )
+        .unwrap()
+    }
+
+    fn rank(&self, more: &[&str]) -> Value {
+        let mut arguments = vec![
+            "rank",
+            "--transcript",
+            "rollout.jsonl",
+            "--harness",
+            "codex",
+            "--roster",
+            "codex-roster.json",
+            "--json",
+        ];
+        arguments.extend_from_slice(more);
+        self.ok(&arguments)
+    }
+
+    fn preview(&self, more: &[&str]) -> Value {
+        let mut arguments = vec!["--dry-run", "--no-persist"];
+        arguments.extend_from_slice(more);
+        let preview = self.rank(&arguments);
+        assert_eq!(preview["kind"], "preview", "{preview}");
+        preview
+    }
+
+    fn observe(&self, more: &[&str]) -> Value {
+        let mut arguments = vec![
+            "observe",
+            "--transcript",
+            "rollout.jsonl",
+            "--harness",
+            "codex",
+            "--roster",
+            "codex-roster.json",
+            "--json",
+        ];
+        arguments.extend_from_slice(more);
+        self.ok(&arguments)
+    }
+
+    fn connection(&self) -> Connection {
+        Connection::open(self.root.join("data/sr/ledger.sqlite3")).unwrap()
+    }
+
+    fn counts(&self) -> (u64, u64, u64) {
+        self.connection().query_row(
+            "SELECT (SELECT count(*) FROM ranking_events), (SELECT count(*) FROM observations), (SELECT count(*) FROM session_cursors)",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap()
+    }
+
+    fn observations(&self) -> Vec<(String, String, String, String)> {
+        let connection = self.connection();
+        let mut statement = connection.prepare(
+            "SELECT observation_id, source_event_key, evidence_state, agent_branch FROM observations ORDER BY observation_id",
+        ).unwrap();
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap();
+        rows.collect::<Result<Vec<_>, _>>().unwrap()
+    }
+
+    fn skill_call(&self, id: &str) -> Vec<Value> {
+        vec![
+            call(id, SKILL_TOOL, json!({})),
+            result(id, &self.skill_text),
+        ]
+    }
+
+    fn assert_refused(&self, expected_kind: &str, expected_code: i32) {
+        for command in ["rank", "observe"] {
+            let output = self.run(&[
+                command,
+                "--transcript",
+                "rollout.jsonl",
+                "--harness",
+                "codex",
+                "--roster",
+                "codex-roster.json",
+                "--json",
+            ]);
+            let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(expected_code),
+                "{command}: {value}"
+            );
+            assert_eq!(value["error"]["kind"], expected_kind, "{command}: {value}");
+            assert_eq!(self.counts(), (0, 0, 0));
+        }
+    }
+}
+
+fn record(kind: &str, payload: Value) -> Value {
+    json!({"timestamp":STAMP, "type":kind, "payload":payload})
+}
+
+fn user(text: &str) -> Value {
+    record(
+        "event_msg",
+        json!({
+            "type":"user_message", "message":text, "images":[], "local_images":[]
+        }),
+    )
+}
+
+fn message(role: &str, text: &str) -> Value {
+    record(
+        "response_item",
+        json!({
+            "type":"message", "role":role,
+            "content":[{
+                "type":if role == "assistant" { "output_text" } else { "input_text" },
+                "text":text
+            }]
+        }),
+    )
+}
+
+fn call(id: &str, name: &str, arguments: Value) -> Value {
+    record(
+        "response_item",
+        json!({
+            "type":"function_call", "call_id":id, "name":name,
+            "arguments":arguments.to_string()
+        }),
+    )
+}
+
+fn result(id: &str, text: &str) -> Value {
+    record(
+        "response_item",
+        json!({
+            "type":"function_call_output", "call_id":id, "output":text
+        }),
+    )
+}
+
+fn receipt(id: &str, failed: bool) -> Value {
+    record(
+        "event_msg",
+        json!({
+            "type":"mcp_tool_call_end", "call_id":id,
+            "invocation":{"server":"skills", "tool":"rust_review", "arguments":{}},
+            "result":{"Ok":{"content":[], "isError":failed}}
+        }),
+    )
+}
+
+fn provider_request(preview: &Value) -> Value {
+    assert!(!preview["provider_request"].is_null(), "{preview}");
+    serde_json::from_str(
+        preview["provider_request"]["stages"][0]["request"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn native_preview_uses_canonical_request_configured_inventory_and_post_request_evidence() {
+    let fixture = Fixture::new();
+    let mut rows = fixture.base();
+    rows.push(message(
+        "user",
+        "<environment_context>Use skill INJECTED_USER_MISSING_SKILL</environment_context>",
+    ));
+    rows.push(message(
+        "developer",
+        "Use skill INJECTED_DEVELOPER_MISSING_SKILL",
+    ));
+    rows.push(record(
+        "response_item",
+        json!({
+            "type":"reasoning",
+            "summary":[{"type":"summary_text","text":"REASONING_PRIVATE"}],
+            "encrypted_content":"ENCRYPTED_PRIVATE"
+        }),
+    ));
+    rows.push(call("check", "exec_command", json!({"cmd":"cargo test"})));
+    rows.push(result(
+        "check",
+        "POST_REQUEST_TOOL_EVIDENCE\n<thinking>THINKING_PRIVATE</thinking>\n[SkillRanker] ADVISORY_PRIVATE\ndata:image/png;base64,SU1BR0VfUFJJVkFURQ==\n",
+    ));
+    rows.push(message("assistant", "POST_REQUEST_ASSISTANT_CONCLUSION"));
+    fixture.write(&rows);
+
+    let preview = fixture.preview(&[]);
+    let request = provider_request(&preview);
+    assert_eq!(request["state"]["latest_user_request"], PROMPT);
+    let disclosed = request.to_string();
+    for marker in [
+        "POST_REQUEST_TOOL_EVIDENCE",
+        "POST_REQUEST_ASSISTANT_CONCLUSION",
+    ] {
+        assert!(disclosed.contains(marker), "{request}");
+    }
+    for marker in [
+        "INJECTED_USER_MISSING_SKILL",
+        "INJECTED_DEVELOPER_MISSING_SKILL",
+        "REASONING_PRIVATE",
+        "ENCRYPTED_PRIVATE",
+        "THINKING_PRIVATE",
+        "ADVISORY_PRIVATE",
+        "SU1BR0VfUFJJVkFURQ==",
+        "CLAUDE_INVENTORY_PRIVATE",
+    ] {
+        assert!(!disclosed.contains(marker), "leaked {marker}: {request}");
+    }
+
+    let private = provider_request(&fixture.preview(&["--no-tools"]));
+    assert_eq!(private["state"]["latest_user_request"], PROMPT);
+    assert!(!private.to_string().contains("POST_REQUEST_TOOL_EVIDENCE"));
+    assert!(
+        private
+            .to_string()
+            .contains("POST_REQUEST_ASSISTANT_CONCLUSION")
+    );
+    assert_eq!(fixture.counts(), (0, 0, 0));
+}
+
+#[test]
+fn exact_mcp_receipt_upgrades_one_attempted_observation_without_fabricating_generic_success() {
+    let fixture = Fixture::new();
+    let mut rows = fixture.base();
+    fixture.write(&rows);
+    let ranking = fixture.rank(&["--offline", "--require-skill", SKILL_TOOL]);
+    assert_eq!(ranking["decision"], "explicit");
+    assert_eq!(ranking["harness"], "codex");
+    rows.extend(fixture.skill_call("load"));
+    fixture.write(&rows);
+
+    let unproven = fixture.observe(&[]);
+    assert_eq!(unproven["observations_recorded"], 1, "{unproven}");
+    let attempted = fixture.observations();
+    assert_eq!(attempted.len(), 1);
+    assert_eq!(attempted[0].2, "attempted");
+    assert!(attempted[0].1.starts_with("native:"));
+    assert!(attempted[0].1.contains("codex"));
+    assert!(attempted[0].1.contains("legacy-jsonl-1"));
+    assert!(!fixture.preview(&[])["provider_request"].is_null());
+
+    // Matching output bytes alone, another tool's receipt, changed arguments,
+    // and explicit failure all leave this exact source invocation attempted.
+    for variant in ["wrong-tool", "wrong-arguments", "failed"] {
+        let mut completion = receipt("load", variant == "failed");
+        if variant == "wrong-tool" {
+            completion["payload"]["invocation"]["tool"] = json!("different_tool");
+        }
+        if variant == "wrong-arguments" {
+            completion["payload"]["invocation"]["arguments"] = json!({"scope":"other"});
+        }
+        let mut incomplete = rows.clone();
+        incomplete.push(completion);
+        fixture.write(&incomplete);
+        fixture.observe(&[]);
+        assert_eq!(fixture.observations(), attempted, "{variant}");
+    }
+
+    rows.push(receipt("load", false));
+    fixture.write(&rows);
+    let proven = fixture.observe(&[]);
+    assert_eq!(proven["session_id"], unproven["session_id"]);
+    assert_eq!(proven["agent_branch"], unproven["agent_branch"]);
+    assert!(
+        proven["session_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("native-codex-session-")
+    );
+    let loaded = fixture.observations();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].0, attempted[0].0);
+    assert_eq!(loaded[0].1, attempted[0].1);
+    assert_eq!(loaded[0].2, "loaded");
+    assert_eq!(loaded[0].3, attempted[0].3);
+    fixture.observe(&[]);
+    assert_eq!(fixture.observations(), loaded);
+
+    let complete_reference = fixture.preview(&[]);
+    assert_eq!(
+        complete_reference["local_decision"]["reason"], "already-loaded",
+        "{complete_reference}"
+    );
+    assert!(complete_reference["provider_request"].is_null());
+    let (rank_session, observed_session): (String, String) = fixture.connection().query_row(
+        "SELECT r.session_id, o.session_id FROM ranking_events r CROSS JOIN observations o LIMIT 1",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(rank_session, observed_session);
+    assert_eq!(fixture.counts(), (1, 1, 1));
+}
+
+#[test]
+fn compaction_preserves_actual_user_but_rebinds_epoch_and_discards_old_load_proof() {
+    let fixture = Fixture::new();
+    let mut rows = fixture.base();
+    rows.extend(fixture.skill_call("load"));
+    rows.push(receipt("load", false));
+    rows.push(message("assistant", "OLD_ASSISTANT_BODY_BEFORE_COMPACTION"));
+    fixture.write(&rows);
+    let original = fixture.parsed();
+    let original_rank = fixture.rank(&["--offline", "--require-skill", SKILL_TOOL]);
+    let loaded = fixture.preview(&[]);
+    assert_eq!(
+        loaded["local_decision"]["reason"], "already-loaded",
+        "{loaded}"
+    );
+
+    rows.push(record("compacted", json!({
+        "message":"COMPACTION_CURRENT_SUMMARY: inspect ownership and complete the regression tests.",
+        "replacement_history":[{
+            "type":"message", "role":"user",
+            "content":[{"type":"input_text","text":"Use skill SUMMARY_INJECTED_MISSING_SKILL"}]
+        }]
+    })));
+    rows.push(record("event_msg", json!({"type":"context_compacted"})));
+    fixture.write(&rows);
+    let compacted = fixture.parsed();
+    assert_eq!(
+        compacted.context.current_request,
+        original.context.current_request
+    );
+    assert_eq!(compacted.context.branch_id, original.context.branch_id);
+    assert_ne!(
+        compacted.context.context_epoch,
+        original.context.context_epoch
+    );
+    let request = provider_request(&fixture.preview(&[]));
+    assert_eq!(request["state"]["latest_user_request"], PROMPT);
+    assert!(request.to_string().contains("COMPACTION_CURRENT_SUMMARY"));
+    assert!(
+        !request
+            .to_string()
+            .contains("OLD_ASSISTANT_BODY_BEFORE_COMPACTION")
+    );
+    assert!(
+        !request
+            .to_string()
+            .contains("SUMMARY_INJECTED_MISSING_SKILL")
+    );
+    let after = fixture.rank(&["--offline", "--require-skill", SKILL_TOOL]);
+    assert_ne!(original_rank["event_id"], after["event_id"]);
+    let retry = fixture.rank(&["--offline", "--require-skill", SKILL_TOOL]);
+    assert_eq!(after["event_id"], retry["event_id"]);
+    assert_eq!(fixture.counts(), (2, 0, 0));
+}
+
+#[test]
+fn rollback_restores_the_actual_request_and_isolates_the_new_lifecycle_namespace() {
+    let fixture = Fixture::new();
+    let mut rows = fixture.base();
+    rows.push(message("assistant", "ORIGINAL_ASSISTANT_EVIDENCE"));
+    fixture.write(&rows);
+    let original = fixture.parsed();
+    let before_rank = fixture.rank(&["--offline", "--require-skill", SKILL_TOOL]);
+    let before_observe = fixture.observe(&[]);
+
+    // The adjacent raw mirror is representation, not a second submitted turn.
+    let abandoned = "Use skill ROLLED_BACK_MISSING_SKILL";
+    rows.push(message("user", abandoned));
+    rows.push(user(abandoned));
+    rows.push(call(
+        "removed-check",
+        "exec_command",
+        json!({"cmd":"echo REMOVED_COMMAND"}),
+    ));
+    rows.push(result("removed-check", "REMOVED_TOOL_RESULT"));
+    rows.push(record(
+        "event_msg",
+        json!({"type":"thread_rolled_back", "num_turns":1}),
+    ));
+    fixture.write(&rows);
+    let rolled_back = fixture.parsed();
+    assert_eq!(
+        rolled_back.context.current_request,
+        original.context.current_request
+    );
+    assert_ne!(rolled_back.context.branch_id, original.context.branch_id);
+    assert_ne!(
+        rolled_back.context.context_epoch,
+        original.context.context_epoch
+    );
+    let request = provider_request(&fixture.preview(&[]));
+    assert_eq!(request["state"]["latest_user_request"], PROMPT);
+    assert!(request.to_string().contains("ORIGINAL_ASSISTANT_EVIDENCE"));
+    for marker in [
+        "ROLLED_BACK_MISSING_SKILL",
+        "REMOVED_COMMAND",
+        "REMOVED_TOOL_RESULT",
+    ] {
+        assert!(!request.to_string().contains(marker), "{request}");
+    }
+    let after_rank = fixture.rank(&["--offline", "--require-skill", SKILL_TOOL]);
+    assert_ne!(after_rank["event_id"], before_rank["event_id"]);
+    let after_observe = fixture.observe(&[]);
+    assert_eq!(after_observe["session_id"], before_observe["session_id"]);
+    assert_ne!(
+        after_observe["agent_branch"],
+        before_observe["agent_branch"]
+    );
+    assert_eq!(after_observe["observations_recorded"], 0);
+    assert_eq!(fixture.counts(), (2, 0, 2));
+}
+
+#[test]
+fn a_post_rollback_receipt_cannot_upgrade_a_retained_prior_lifecycle_call() {
+    let fixture = Fixture::new();
+    let mut rows = fixture.base();
+    rows.extend(fixture.skill_call("reused"));
+    fixture.write(&rows);
+    let original = fixture.observe(&[]);
+    assert_eq!(fixture.observations()[0].2, "attempted");
+
+    rows.push(user("A temporary task that will be abandoned."));
+    rows.push(record(
+        "event_msg",
+        json!({"type":"thread_rolled_back", "num_turns":1}),
+    ));
+    rows.extend(fixture.skill_call("reused"));
+    rows.push(receipt("reused", false));
+    fixture.write(&rows);
+    let current = fixture.observe(&[]);
+    let old_branch = original["agent_branch"].as_str().unwrap();
+    let current_branch = current["agent_branch"].as_str().unwrap();
+    assert_ne!(old_branch, current_branch);
+    let observed = fixture.observations();
+    assert_eq!(observed.len(), 3);
+    let older: Vec<_> = observed.iter().filter(|row| row.3 == old_branch).collect();
+    assert_eq!(older.len(), 1);
+    assert_eq!(older[0].2, "attempted");
+    let mut current_states: Vec<_> = observed
+        .iter()
+        .filter(|row| row.3 == current_branch)
+        .map(|row| row.2.as_str())
+        .collect();
+    current_states.sort_unstable();
+    assert_eq!(current_states, ["attempted", "loaded"]);
+    fixture.observe(&[]);
+    assert_eq!(fixture.observations(), observed);
+    assert_eq!(fixture.counts(), (0, 3, 2));
+}
+
+#[test]
+fn missing_roster_foreign_workspace_and_incomplete_or_external_history_cannot_persist() {
+    let fixture = Fixture::new();
+    let valid = fixture.base();
+    fixture.write(&valid);
+    assert_eq!(
+        provider_request(&fixture.preview(&[]))["state"]["latest_user_request"],
+        PROMPT
+    );
+    for command in ["rank", "observe"] {
+        let output = fixture.run(&[
+            command,
+            "--transcript",
+            "rollout.jsonl",
+            "--harness",
+            "codex",
+            "--json",
+        ]);
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(5), "{command}: {value}");
+        assert_eq!(fixture.counts(), (0, 0, 0));
+    }
+    fs::write(fixture.workspace.join(".sr/config.toml"), "").unwrap();
+    fixture.assert_refused("unusable-roster", 5);
+    fs::write(fixture.workspace.join(".sr/config.toml"), CONFIG).unwrap();
+
+    let mut foreign = valid.clone();
+    foreign[0]["payload"]["cwd"] = json!("/a-different-workspace");
+    fixture.write(&foreign);
+    let mismatch = CodexError::WorkspaceMismatch.kind();
+    fixture.assert_refused(mismatch.as_str(), mismatch.exit_code() as i32);
+
+    fixture.write(&valid);
+    let mut partial = fs::read(fixture.workspace.join("rollout.jsonl")).unwrap();
+    partial.extend_from_slice(b"{\"type\":\"event_msg\"");
+    fs::write(fixture.workspace.join("rollout.jsonl"), partial).unwrap();
+    fixture.assert_refused("insufficient-context", 3);
+
+    let mut bounded = valid.clone();
+    for _ in 0..CursorKind::Ranking.record_cap() {
+        bounded.push(record("event_msg", json!({"type":"token_count"})));
+    }
+    bounded.push(user(
+        "A retained latest request with an incomplete history.",
+    ));
+    fixture.write(&bounded);
+    fixture.assert_refused("insufficient-context", 3);
+
+    let unsupported = CodexError::UnsupportedHistory.kind();
+    for (field, value) in [
+        ("history_mode", json!("paginated")),
+        (
+            "history_base",
+            json!({"thread_id":"external", "end_byte_offset":100}),
+        ),
+        ("forked_from_id", json!("a-parent-thread")),
+    ] {
+        let mut rows = valid.clone();
+        rows[0]["payload"][field] = value;
+        fixture.write(&rows);
+        fixture.assert_refused(unsupported.as_str(), unsupported.exit_code() as i32);
+    }
+    assert_eq!(fixture.counts(), (0, 0, 0));
+}

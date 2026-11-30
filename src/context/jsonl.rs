@@ -586,7 +586,10 @@ fn parse_window(
 
 fn parse_snapshot_record(
     line: &[u8],
-) -> (Result<NormalizedEvent, SkipKind>, Option<NativeRecordMetadata>) {
+) -> (
+    Result<NormalizedEvent, SkipKind>,
+    Option<NativeRecordMetadata>,
+) {
     if line.len() > ONE_TRANSCRIPT_RECORD_BYTES.max() {
         // Read identity fields only; the large content value is skipped.
         // Public JSONL callers still see an oversize skip. Native selection
@@ -736,8 +739,9 @@ fn opaque_metadata(line: &[u8]) -> Option<NativeRecordMetadata> {
         .map(EventId::new)
         .transpose()
         .ok()?;
-    let parent_declared =
-        identity.parent_uuid.present || identity.parent_id.present || identity.logical_parent.present;
+    let parent_declared = identity.parent_uuid.present
+        || identity.parent_id.present
+        || identity.logical_parent.present;
     let mut parent_id = merge_declared(identity.parent_uuid, identity.parent_id)?
         .map(EventId::new)
         .transpose()
@@ -746,14 +750,21 @@ fn opaque_metadata(line: &[u8]) -> Option<NativeRecordMetadata> {
         || (identity.native_type.as_deref() == Some("system")
             && identity.subtype.as_deref() == Some("compact_boundary"));
     if is_compaction && parent_id.is_none() {
-        parent_id = identity.logical_parent.value.map(EventId::new).transpose().ok()?;
+        parent_id = identity
+            .logical_parent
+            .value
+            .map(EventId::new)
+            .transpose()
+            .ok()?;
     }
     let session_id = merge_declared(identity.session_camel, identity.session_id)?
         .map(SessionId::new)
         .transpose()
         .ok()?;
     let workspace = identity.cwd;
-    if workspace.as_ref().is_some_and(|cwd| !bounded_native_text(cwd, 4096))
+    if workspace
+        .as_ref()
+        .is_some_and(|cwd| !bounded_native_text(cwd, 4096))
         || (identity.sidechain.present && identity.sidechain.value.is_none())
     {
         return None;
@@ -766,7 +777,11 @@ fn opaque_metadata(line: &[u8]) -> Option<NativeRecordMetadata> {
         let mut event = native_placeholder(
             id,
             parent_id,
-            if submitted_user { Role::User } else { Role::System },
+            if submitted_user {
+                Role::User
+            } else {
+                Role::System
+            },
         );
         if is_compaction {
             event.kind = EventKind::Compaction;
@@ -786,7 +801,11 @@ fn opaque_metadata(line: &[u8]) -> Option<NativeRecordMetadata> {
     })
 }
 
-fn native_placeholder(event_id: EventId, parent_id: Option<EventId>, role: Role) -> NormalizedEvent {
+fn native_placeholder(
+    event_id: EventId,
+    parent_id: Option<EventId>,
+    role: Role,
+) -> NormalizedEvent {
     NormalizedEvent {
         event_id: Some(event_id),
         parent_id,

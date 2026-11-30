@@ -206,8 +206,9 @@ fn project_with_branch(
     leaf: Option<&crate::identity::EventId>,
     branch: Option<&crate::context::ActiveBranch>,
 ) -> Result<(NormalizedContext, bool, [usize; 2]), RenderContextError> {
-    let (mut events, incomplete) = super::anchor::history::select_with_branch(context, leaf, branch)
-        .map_err(|reason| RenderContextError::UnsupportedContext(reason.to_owned()))?;
+    let (mut events, incomplete) =
+        super::anchor::history::select_with_branch(context, leaf, branch)
+            .map_err(|reason| RenderContextError::UnsupportedContext(reason.to_owned()))?;
     if leaf.is_some() {
         // Native lifecycle summaries are current model context, but never
         // become user instructions. Only this provider projection changes

@@ -52,6 +52,7 @@ pub enum SourceTarget {
     NormalizedFile(LocalPath),
     ClaudeTranscript(LocalPath),
     PiTranscript(LocalPath),
+    CodexTranscript(LocalPath),
     CassSession(LocalPath),
 }
 
@@ -307,6 +308,7 @@ impl SourceOptions {
                 match harness.as_str() {
                     "claude_code" => SourceTarget::ClaudeTranscript(path),
                     "pi_agent_rust" => SourceTarget::PiTranscript(path),
+                    "codex" => SourceTarget::CodexTranscript(path),
                     _ => return Err(SourceError::UnsupportedHarness),
                 }
             }
@@ -323,7 +325,7 @@ impl SourceOptions {
                 return select_inventory(workspace, policy, interactive, self.latest, inventory);
             }
         };
-        if matches!(&target, SourceTarget::ClaudeTranscript(p) | SourceTarget::PiTranscript(p) | SourceTarget::CassSession(p) if p.as_path() == Path::new("-"))
+        if matches!(&target, SourceTarget::ClaudeTranscript(p) | SourceTarget::PiTranscript(p) | SourceTarget::CodexTranscript(p) | SourceTarget::CassSession(p) if p.as_path() == Path::new("-"))
         {
             return Err(SourceError::InvalidPath);
         }
