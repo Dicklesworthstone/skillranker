@@ -50,12 +50,21 @@ pub(crate) fn retrieval_error_context_at_leaf(
     options: &RenderContextOptions<'_>,
     leaf: Option<&crate::identity::EventId>,
 ) -> Result<PrivateText, RenderContextError> {
+    retrieval_error_context_with_branch(context, options, leaf, None)
+}
+
+pub(crate) fn retrieval_error_context_with_branch(
+    context: &NormalizedContext,
+    options: &RenderContextOptions<'_>,
+    leaf: Option<&crate::identity::EventId>,
+    branch: Option<&crate::context::ActiveBranch>,
+) -> Result<PrivateText, RenderContextError> {
     use crate::context::tool::{associate_tool_events, head_tail_truncate, summarize_tool_result};
 
     if options.no_tools || options.context_profile == ContextProfile::Minimal {
         return Ok(PrivateText::new(""));
     }
-    let (history, _) = super::anchor::history::select_at_leaf(context, leaf)
+    let (history, _) = super::anchor::history::select_with_branch(context, leaf, branch)
         .map_err(|reason| RenderContextError::UnsupportedContext(reason.to_owned()))?;
     let task_start = history
         .iter()
@@ -189,7 +198,15 @@ fn project_at_leaf(
     context: &NormalizedContext,
     leaf: Option<&crate::identity::EventId>,
 ) -> Result<(NormalizedContext, bool, [usize; 2]), RenderContextError> {
-    let (mut events, incomplete) = super::anchor::history::select_at_leaf(context, leaf)
+    project_with_branch(context, leaf, None)
+}
+
+fn project_with_branch(
+    context: &NormalizedContext,
+    leaf: Option<&crate::identity::EventId>,
+    branch: Option<&crate::context::ActiveBranch>,
+) -> Result<(NormalizedContext, bool, [usize; 2]), RenderContextError> {
+    let (mut events, incomplete) = super::anchor::history::select_with_branch(context, leaf, branch)
         .map_err(|reason| RenderContextError::UnsupportedContext(reason.to_owned()))?;
     if leaf.is_some() {
         // Native lifecycle summaries are current model context, but never
@@ -261,7 +278,16 @@ pub(crate) fn render_context_and_receipt_at_leaf(
     options: &RenderContextOptions<'_>,
     leaf: Option<&crate::identity::EventId>,
 ) -> Result<(RenderedContextPayload, DisclosureReceipt), RenderContextError> {
-    let (mut context, incomplete, omitted) = project_at_leaf(context, leaf)?;
+    render_context_and_receipt_with_branch(context, options, leaf, None)
+}
+
+pub(crate) fn render_context_and_receipt_with_branch(
+    context: &NormalizedContext,
+    options: &RenderContextOptions<'_>,
+    leaf: Option<&crate::identity::EventId>,
+    branch: Option<&crate::context::ActiveBranch>,
+) -> Result<(RenderedContextPayload, DisclosureReceipt), RenderContextError> {
+    let (mut context, incomplete, omitted) = project_with_branch(context, leaf, branch)?;
     let labels = labels::prepare(&mut context, options)?;
     let (prepared, session_receipt) = session::prepare(options)?;
     let incomplete = incomplete

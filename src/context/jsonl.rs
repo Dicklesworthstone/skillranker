@@ -12,7 +12,7 @@
 use crate::adapter::{AdapterError, decode_json};
 use crate::blocking::{BlockingLeafKind, run_blocking_leaf};
 use crate::context::{EventKind, NormalizedEvent, PrivateText, Role, ToolEvent, ToolStatus};
-use crate::identity::{AgentId, BranchId, EventId, IdentityError, ToolCallId, TurnId};
+use crate::identity::{AgentId, BranchId, EventId, IdentityError, SessionId, ToolCallId, TurnId};
 use crate::limits::{
     NATIVE_TRANSCRIPT_TAIL_BYTES, NATIVE_TRANSCRIPT_TAIL_RECORDS, OBSERVATION_DELTA_BYTES,
     ONE_TRANSCRIPT_RECORD_BYTES,
@@ -29,7 +29,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 // Identity validation and attribution changed: rebuild prior cursor state.
-pub const PARSER_VERSION: u32 = 3;
+pub const PARSER_VERSION: u32 = 4;
 
 /// How far an observation read rewinds behind its own watermark.
 ///
@@ -125,6 +125,25 @@ pub struct JsonlSnapshot {
     pub unread_backlog: bool,
     pub rebuilt: bool,
     pub skipped: Vec<SkippedRecord>,
+    /// Bounded source metadata in physical record order. Native selection uses
+    /// this beside the normalized events; provider payloads never serialize it.
+    pub native_records: Vec<NativeRecordMetadata>,
+}
+
+/// Local provenance that is lost by ordinary content normalization. An event
+/// index refers only to this snapshot's events; a placeholder keeps an opaque
+/// native record's parent link without reading its content into the context.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeRecordMetadata {
+    pub event_index: Option<usize>,
+    pub placeholder: Option<NormalizedEvent>,
+    pub session_id: Option<SessionId>,
+    pub workspace: Option<String>,
+    pub sidechain: bool,
+    pub response_id: Option<String>,
+    pub parent_declared: bool,
+    pub attachments_omitted: bool,
+    pub content_omitted: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -434,7 +453,7 @@ fn parse_window(
         kind,
         generation,
         mut last_event_id,
-        truncated_history,
+        mut truncated_history,
         unread_backlog,
         rebuilt,
     } = context;
@@ -460,13 +479,31 @@ fn parse_window(
                     unread_backlog,
                     rebuilt,
                     skipped: Vec::new(),
+                    native_records: Vec::new(),
                 });
             }
         }
     }
 
+    // Ranking needs the newest complete records, not an arbitrary prefix of
+    // the bounded byte tail. Observation keeps its forward-only record cap so
+    // a persisted watermark never skips an unprocessed record.
+    if kind == CursorKind::Ranking {
+        if let Some((index, _)) = buf[offset..]
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, byte)| **byte == b'\n')
+            .nth(record_cap)
+        {
+            offset += index + 1;
+            truncated_history = true;
+        }
+    }
+
     let mut events = Vec::new();
     let mut skipped = Vec::new();
+    let mut native_records = Vec::new();
     let mut complete_end = start + offset as u64;
     let mut invocations = std::collections::BTreeSet::new();
     let mut results = Vec::new();
@@ -485,7 +522,14 @@ fn parse_window(
             offset -= nl + 1;
             break;
         }
-        match parse_line(line) {
+        let (parsed, metadata) = parse_snapshot_record(line);
+        if let Some(mut metadata) = metadata {
+            if parsed.is_ok() {
+                metadata.event_index = Some(events.len());
+            }
+            native_records.push(metadata);
+        }
+        match parsed {
             Ok(event) => {
                 if let Some(tool) = event.tool.as_ref()
                     && let Some(id) = tool.call_id.as_ref()
@@ -536,7 +580,225 @@ fn parse_window(
         unread_backlog: unread_backlog || hit_record_cap,
         rebuilt,
         skipped,
+        native_records,
     })
+}
+
+fn parse_snapshot_record(
+    line: &[u8],
+) -> (Result<NormalizedEvent, SkipKind>, Option<NativeRecordMetadata>) {
+    if line.len() > ONE_TRANSCRIPT_RECORD_BYTES.max() {
+        // Read identity fields only; the large content value is skipped.
+        // Public JSONL callers still see an oversize skip. Native selection
+        // keeps an opaque edge and cannot promote an older request to latest.
+        return match opaque_metadata(line) {
+            Some(metadata) => (Err(SkipKind::Oversize), Some(metadata)),
+            None => (Err(SkipKind::Corrupt), None),
+        };
+    }
+    let value = match decode_json(line, ONE_TRANSCRIPT_RECORD_BYTES.max()) {
+        Ok(value) => value,
+        Err(AdapterError::DuplicateKey) => return (Err(SkipKind::DuplicateKey), None),
+        Err(_) => return (Err(SkipKind::Corrupt), None),
+    };
+    let Some(mut metadata) = native_metadata(&value) else {
+        return (Err(SkipKind::Corrupt), None);
+    };
+    if is_unmodeled_record(&value) {
+        let Some(object) = value.as_object() else {
+            return (Err(SkipKind::Corrupt), None);
+        };
+        let Some(event_id) = native_identity(object, &["event_id", "uuid"], EventId::new) else {
+            return (Err(SkipKind::Corrupt), None);
+        };
+        let Some(parent_id) = native_identity(object, &["parent_id", "parentUuid"], EventId::new)
+        else {
+            return (Err(SkipKind::Corrupt), None);
+        };
+        if let Some(event_id) = event_id {
+            metadata.placeholder = Some(native_placeholder(event_id, parent_id, Role::System));
+        }
+        return (Err(SkipKind::Unmodeled), Some(metadata));
+    }
+    (
+        event_from_value(&value).ok_or(SkipKind::Corrupt),
+        Some(metadata),
+    )
+}
+
+fn native_metadata(value: &Value) -> Option<NativeRecordMetadata> {
+    let object = value.as_object()?;
+    let session_id = native_identity(object, &["sessionId", "session_id"], SessionId::new)?;
+    let workspace = match object.get("cwd") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if bounded_native_text(value, 4096) => Some(value.clone()),
+        _ => return None,
+    };
+    let sidechain = match object.get("isSidechain") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return None,
+    };
+    let response_id = if object.get("type").and_then(Value::as_str) == Some("assistant") {
+        match value.pointer("/message/id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) if bounded_native_text(value, 256) => Some(value.clone()),
+            _ => return None,
+        }
+    } else {
+        None
+    };
+    let attachments_omitted = value
+        .pointer("/message/content")
+        .or_else(|| value.get("content"))
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks.iter().any(|block| {
+                matches!(
+                    block.get("type").and_then(Value::as_str),
+                    Some("image" | "document")
+                )
+            })
+        });
+    Some(NativeRecordMetadata {
+        event_index: None,
+        placeholder: None,
+        session_id,
+        workspace,
+        sidechain,
+        response_id,
+        parent_declared: ["parent_id", "parentUuid", "logicalParentUuid"]
+            .iter()
+            .any(|key| object.contains_key(*key)),
+        attachments_omitted,
+        content_omitted: false,
+    })
+}
+
+fn bounded_native_text(value: &str, max: usize) -> bool {
+    !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+}
+
+#[derive(Default)]
+struct Declared<T> {
+    present: bool,
+    value: Option<T>,
+}
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Declared<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self {
+            present: true,
+            value: <Option<T> as serde::Deserialize>::deserialize(deserializer)?,
+        })
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct OpaqueIdentity {
+    #[serde(default)]
+    uuid: Declared<String>,
+    #[serde(default)]
+    event_id: Declared<String>,
+    #[serde(default, rename = "parentUuid")]
+    parent_uuid: Declared<String>,
+    #[serde(default)]
+    parent_id: Declared<String>,
+    #[serde(default, rename = "logicalParentUuid")]
+    logical_parent: Declared<String>,
+    #[serde(default, rename = "sessionId")]
+    session_camel: Declared<String>,
+    #[serde(default)]
+    session_id: Declared<String>,
+    #[serde(default, rename = "isSidechain")]
+    sidechain: Declared<bool>,
+    cwd: Option<String>,
+    #[serde(rename = "type")]
+    native_type: Option<String>,
+    subtype: Option<String>,
+    role: Option<String>,
+    #[serde(rename = "isMeta")]
+    is_meta: Option<bool>,
+    #[serde(rename = "isCompactSummary")]
+    is_compact_summary: Option<bool>,
+}
+
+fn merge_declared<T: Eq>(left: Declared<T>, right: Declared<T>) -> Option<Option<T>> {
+    if left.present && right.present && left.value != right.value {
+        return None;
+    }
+    Some(left.value.or(right.value))
+}
+
+fn opaque_metadata(line: &[u8]) -> Option<NativeRecordMetadata> {
+    let identity: OpaqueIdentity = serde_json::from_slice(line).ok()?;
+    let event_id = merge_declared(identity.uuid, identity.event_id)?
+        .map(EventId::new)
+        .transpose()
+        .ok()?;
+    let parent_declared =
+        identity.parent_uuid.present || identity.parent_id.present || identity.logical_parent.present;
+    let mut parent_id = merge_declared(identity.parent_uuid, identity.parent_id)?
+        .map(EventId::new)
+        .transpose()
+        .ok()?;
+    let is_compaction = identity.native_type.as_deref() == Some("compaction")
+        || (identity.native_type.as_deref() == Some("system")
+            && identity.subtype.as_deref() == Some("compact_boundary"));
+    if is_compaction && parent_id.is_none() {
+        parent_id = identity.logical_parent.value.map(EventId::new).transpose().ok()?;
+    }
+    let session_id = merge_declared(identity.session_camel, identity.session_id)?
+        .map(SessionId::new)
+        .transpose()
+        .ok()?;
+    let workspace = identity.cwd;
+    if workspace.as_ref().is_some_and(|cwd| !bounded_native_text(cwd, 4096))
+        || (identity.sidechain.present && identity.sidechain.value.is_none())
+    {
+        return None;
+    }
+    let submitted_user = (identity.native_type.as_deref() == Some("user")
+        || identity.role.as_deref() == Some("user"))
+        && identity.is_meta != Some(true)
+        && identity.is_compact_summary != Some(true);
+    let placeholder = event_id.map(|id| {
+        let mut event = native_placeholder(
+            id,
+            parent_id,
+            if submitted_user { Role::User } else { Role::System },
+        );
+        if is_compaction {
+            event.kind = EventKind::Compaction;
+        }
+        event
+    });
+    Some(NativeRecordMetadata {
+        event_index: None,
+        placeholder,
+        session_id,
+        workspace,
+        sidechain: identity.sidechain.value.unwrap_or(false),
+        response_id: None,
+        parent_declared,
+        attachments_omitted: true,
+        content_omitted: true,
+    })
+}
+
+fn native_placeholder(event_id: EventId, parent_id: Option<EventId>, role: Role) -> NormalizedEvent {
+    NormalizedEvent {
+        event_id: Some(event_id),
+        parent_id,
+        turn_id: None,
+        agent_id: None,
+        branch_id: None,
+        role,
+        kind: EventKind::Message,
+        timestamp_unix_ms: None,
+        text: PrivateText::new(""),
+        tool: None,
+    }
 }
 
 pub fn parse_line(line: &[u8]) -> Result<NormalizedEvent, SkipKind> {

@@ -28,6 +28,46 @@ pub(crate) fn select_at_leaf(
     context: &NormalizedContext,
     leaf: Option<&crate::identity::EventId>,
 ) -> Result<(Vec<NormalizedEvent>, bool), &'static str> {
+    select_with_branch(context, leaf, None)
+}
+
+/// Native readers retain response-fragment metadata that the normalized
+/// envelope does not serialize. Reuse their resolved branch so another
+/// metadata-free traversal cannot discard parallel tool descendants.
+pub(crate) fn select_with_branch(
+    context: &NormalizedContext,
+    leaf: Option<&crate::identity::EventId>,
+    resolved: Option<&crate::context::ActiveBranch>,
+) -> Result<(Vec<NormalizedEvent>, bool), &'static str> {
+    if let Some(branch) = resolved {
+        if leaf.is_some_and(|id| branch.leaf_event_id.as_ref() != Some(id)) {
+            return Err(AMBIGUOUS);
+        }
+        let current = context
+            .current_request
+            .event_id
+            .as_ref()
+            .ok_or(WRONG_REQUEST)?;
+        let mut found_current = false;
+        let mut selected = Vec::with_capacity(branch.events.len());
+        for event in &branch.events {
+            if event.agent_id != context.agent_id {
+                return Err(WRONG_REQUEST);
+            }
+            if event.event_id.as_ref() == Some(current) {
+                if event.role != Role::User || event.kind != EventKind::Message {
+                    return Err(WRONG_REQUEST);
+                }
+                found_current = true;
+            } else {
+                selected.push(event.clone());
+            }
+        }
+        if !found_current {
+            return Err(WRONG_REQUEST);
+        }
+        return Ok((selected, branch.ancestor_chain_truncated));
+    }
     let in_scope = |event: &&NormalizedEvent| {
         event.agent_id == context.agent_id && event.branch_id == context.branch_id
     };

@@ -18,7 +18,7 @@
 use crate::adapter::{ClaudeUserPromptSubmit, decode_json};
 use crate::authorized_read::{AuthorizedRoot, AuthorizedRoots, FileKind, ReadError};
 use crate::context::branch::{
-    ActiveBranch, BranchResolutionTarget, resolve_active_branch_with_responses,
+    ActiveBranch, BranchResolutionTarget, resolve_active_branch_with_response_evidence,
 };
 use crate::context::jsonl::{SkipKind, parse_line};
 use crate::context::{CurrentRequest, EventKind, NormalizedEvent, PrivateText, Role};
@@ -545,7 +545,7 @@ pub fn apply_claude_prompt_overlay_before(
         // Even if an earlier turn has identical prompt text, do NOT deduplicate by text:
         // repeated identical user messages are distinct turns!
         let parent_id = if had_parent_links {
-            resolve_active_branch_with_responses(
+            resolve_active_branch_with_response_evidence(
                 &work_events,
                 &BranchResolutionTarget {
                     target_event_id: None,
@@ -599,7 +599,7 @@ pub fn apply_claude_prompt_overlay_before(
     } else {
         None
     };
-    let branch_res = resolve_active_branch_with_responses(&work_events, &branch_target, &responses);
+    let branch_res = resolve_active_branch_with_response_evidence(&work_events, &branch_target, &responses);
     let mut active_branch = branch_res.active_branch().cloned();
     if let (Some(branch), Some(prompt)) = (active_branch.as_mut(), anonymous_prompt) {
         branch.events.push(prompt);

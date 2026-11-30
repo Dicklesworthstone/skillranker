@@ -4,6 +4,12 @@
 
 ### Added
 
+- Native Claude transcript selection retains proven parallel tool results and
+  resolves the main continuation before deriving the current request. Task
+  anchoring, rendering, load evidence, and hooks reuse that resolved branch and
+  compaction epoch. Sidechains cannot replace the main request, ambiguous forks
+  are refused, and bounded ranking reads retain the newest complete records.
+  Observation preserves its physical cursor independently of filtered context.
 - Opt-in replay capture freezes the complete learned-prior aggregate used by a
   ranking before inference. Calibration export now carries this evidence into
   schema-3 baselines, validates each scored revision and delta, and rejects mixed

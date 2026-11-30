@@ -21,7 +21,6 @@ use crate::cli::ConfigFiles;
 use crate::config::{
     ConfigSources, PolicyBoundary, PolicyReceipt, PublicationKind, ResolvedConfig, Revalidation,
 };
-use crate::context::anchor::resolve_task_anchor;
 use crate::context::branch::{SkillUsageKind, resolve_active_branch};
 use crate::context::jsonl::{CursorKind, snapshot_jsonl};
 use crate::context::render::RenderContextOptions;
@@ -1405,6 +1404,7 @@ async fn rank_once(
     let mut transcript_windowed = false;
     let mut transcript_gaps = false;
     let mut native_selected_leaf = None;
+    let mut native_resolved_branch: Option<crate::context::ActiveBranch> = None;
     let mut normalized_context = match source_selection.target() {
         SourceTarget::NormalizedFile(path) => {
             let bytes = match progress.supplied_context.take() {
@@ -1545,32 +1545,38 @@ async fn rank_once(
                     .iter()
                     .any(|record| record.kind != crate::context::jsonl::SkipKind::Unmodeled)
                 || (snapshot.missing_tool_counterpart && !snapshot.truncated_history);
-            let events = snapshot.events;
-            // The current request is the latest user message. Keeping its
-            // native event identity lets rendering send it once, not again as
-            // history, and lets branch resolution find the active leaf.
-            let current = events.iter().rev().find(|e| {
-                e.role == crate::context::Role::User && e.kind == crate::context::EventKind::Message
-            });
-            let current_req_text = current.map_or_else(|| PrivateText::new(""), |e| e.text.clone());
-            let current_event_id = current.and_then(|e| e.event_id.clone());
+            let selected = crate::context::claude::select_claude_snapshot(
+                &snapshot,
+                &args.workspace,
+                session.as_ref(),
+                &crate::context::BranchResolutionTarget::default(),
+            )
+            .map_err(|error| failure(error.kind(), error.to_string()))?;
+            if let Some(expected) = source_selection.expected_identity()
+                && expected.session != selected.session_id
+            {
+                return Err(failure(
+                    ErrorKind::MissingSession,
+                    "The selected transcript no longer proves its discovered session",
+                ));
+            }
+            transcript_gaps |= selected.partial;
+            native_selected_leaf = selected.branch.leaf_event_id.clone();
+            let branch_id = selected.branch.branch_id.clone();
+            let context_epoch = Some(selected.branch.current_epoch.clone());
+            native_resolved_branch = Some(selected.branch);
 
             NormalizedContext {
                 schema_version: 1,
                 harness: HarnessId::new("claude_code").unwrap(),
                 producer_id: None,
                 workspace_root: PrivateText::new(args.workspace.to_string_lossy()),
-                session_id: session,
-                agent_id: None,
-                branch_id: None,
-                context_epoch: None,
-                current_request: CurrentRequest {
-                    event_id: current_event_id,
-                    text: current_req_text,
-                    attachments_omitted: false,
-                    essential_attachment_missing: false,
-                },
-                events,
+                session_id: selected.session_id,
+                agent_id: selected.agent_id,
+                branch_id,
+                context_epoch,
+                current_request: selected.current_request,
+                events: selected.events,
                 explicit_skill_references: Vec::new(),
                 supplied_loads: Vec::new(),
             }
@@ -1709,6 +1715,15 @@ async fn rank_once(
                 .active_branch
                 .as_ref()
                 .is_some_and(|b| b.ancestor_chain_truncated);
+            // The overlay may carry native response metadata that no longer
+            // exists in the normalized envelope. Reuse its exact projection.
+            // Legacy flat inputs retain their existing ordered-history path.
+            if let Some(branch) = overlay.active_branch
+                && branch.events == overlay.events
+            {
+                native_selected_leaf = branch.leaf_event_id.clone();
+                native_resolved_branch = Some(branch);
+            }
 
             NormalizedContext {
                 schema_version: 1,
@@ -1718,7 +1733,9 @@ async fn rank_once(
                 session_id: overlay.session_id,
                 agent_id: None,
                 branch_id: overlay.branch_id,
-                context_epoch: None,
+                context_epoch: native_resolved_branch
+                    .as_ref()
+                    .map(|branch| branch.current_epoch.clone()),
                 current_request: overlay.current_request,
                 events: overlay.events,
                 explicit_skill_references: Vec::new(),
@@ -1749,7 +1766,33 @@ async fn rank_once(
     if normalized_context.current_request.event_id.is_none() {
         let derived = derive_request_event_id(&normalized_context);
         if let Ok(id) = crate::identity::EventId::new(&derived) {
-            if let Some(last_ev) = normalized_context.events.last_mut()
+            if let Some(branch) = native_resolved_branch.as_mut() {
+                // A legacy native user record may be anonymous while later
+                // assistant/tool work is retained. Attribute the structurally
+                // selected user, without moving the branch's continuation leaf.
+                if let Some(position) = branch.events.iter().rposition(|event| {
+                    event.role == Role::User
+                        && event.kind == crate::context::EventKind::Message
+                }) {
+                    let selected_user = &branch.events[position];
+                    if selected_user.event_id.is_none()
+                        && selected_user.text == normalized_context.current_request.text
+                    {
+                        if let Some(source_position) = normalized_context
+                            .events
+                            .iter()
+                            .rposition(|event| event == selected_user)
+                        {
+                            normalized_context.events[source_position].event_id = Some(id.clone());
+                        }
+                        branch.events[position].event_id = Some(id.clone());
+                        if position + 1 == branch.events.len() {
+                            branch.leaf_event_id = Some(id.clone());
+                            native_selected_leaf = Some(id.clone());
+                        }
+                    }
+                }
+            } else if let Some(last_ev) = normalized_context.events.last_mut()
                 && last_ev.event_id.is_none()
                 && last_ev.text == normalized_context.current_request.text
             {
@@ -1767,20 +1810,22 @@ async fn rank_once(
         target_branch_id: normalized_context.branch_id.clone(),
         target_agent_id: normalized_context.agent_id.clone(),
     };
-    let resolved_branch = resolve_active_branch(&normalized_context.events, &branch_target);
+    let has_prepared_branch = native_resolved_branch.is_some();
+    let resolved_branch = match native_resolved_branch {
+        Some(branch) => crate::context::BranchResolution::Resolved(branch),
+        None => resolve_active_branch(&normalized_context.events, &branch_target),
+    };
     let active_branch = resolved_branch.active_branch();
+    let prepared_branch = if has_prepared_branch { active_branch } else { None };
 
     let redactor = Redactor::default();
-    let anchor_res = if native_selected_leaf.is_some() {
-        crate::context::anchor::resolve_task_anchor_at_leaf(
-            &normalized_context,
-            None,
-            &redactor,
-            native_selected_leaf.as_ref(),
-        )
-    } else {
-        resolve_task_anchor(&normalized_context, None, &redactor)
-    };
+    let anchor_res = crate::context::anchor::resolve_task_anchor_with_branch(
+        &normalized_context,
+        None,
+        &redactor,
+        native_selected_leaf.as_ref(),
+        prepared_branch,
+    );
     // An evaluation needs a task anchor. A terse continuation without an
     // antecedent, an uninspectable request or contradictory directives never
     // reaches ranking.
@@ -2454,7 +2499,7 @@ async fn rank_once(
     // query will run.
     let recent_errors =
         if eligible_count > wide::MAX_REAL_OPTIONS || progress.stage_evidence.is_some() {
-            crate::context::render::retrieval_error_context_at_leaf(
+            crate::context::render::retrieval_error_context_with_branch(
                 &normalized_context,
                 &RenderContextOptions {
                     no_tools: effective.no_tools(),
@@ -2464,6 +2509,7 @@ async fn rank_once(
                     ..Default::default()
                 },
                 native_selected_leaf.as_ref(),
+                prepared_branch,
             )
             .map_err(|error| match error {
                 crate::context::render::RenderContextError::UnsupportedContext(_) => failure(
@@ -2675,10 +2721,11 @@ async fn rank_once(
         ..Default::default()
     };
     let (rendered_context, disclosure_receipt) =
-        crate::context::render::render_context_and_receipt_at_leaf(
+        crate::context::render::render_context_and_receipt_with_branch(
             &normalized_context,
             &render_opts,
             native_selected_leaf.as_ref(),
+            prepared_branch,
         )
         .map_err(|e| match e {
             crate::context::render::RenderContextError::UnsupportedContext(_) => failure(

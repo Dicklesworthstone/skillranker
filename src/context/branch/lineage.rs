@@ -513,6 +513,103 @@ impl<'a> Index<'a> {
         }
     }
 
+    /// Retain completed fragments that branch selection proved belong to a
+    /// response on the chosen ancestry. The batch classifier rejects user
+    /// turns, different responses, unmatched results, and unfinished calls.
+    /// These records are ordered after their shared fork and before the
+    /// continuation, preserving the selected leaf and its lifecycle epoch.
+    fn retain_response_evidence(
+        &self,
+        branch: &mut ActiveBranch,
+        source: &'a [NormalizedEvent],
+        cutoff: Option<usize>,
+    ) -> Result<(), UnresolvedBranchReason> {
+        let mut kids: BTreeMap<EventKey<'a>, Vec<EventKey<'a>>> = BTreeMap::new();
+        for event in self.events.values() {
+            if let (Some(child), Ok(Some(parent))) = (key(event), self.parent(event))
+                && let Some(parent) = key(parent)
+            {
+                kids.entry(parent).or_default().push(child);
+            }
+        }
+        let selected: BTreeSet<EventKey<'a>> = branch
+            .events
+            .iter()
+            .filter_map(|event| {
+                let event_key = key(event)?;
+                self.events.get(&event_key).and_then(|source| key(*source))
+            })
+            .collect();
+        let permitted: BTreeSet<EventKey<'a>> = source
+            .iter()
+            .take(cutoff.map_or(source.len(), |last| last + 1))
+            .filter_map(key)
+            .collect();
+        let mut emitted = selected.clone();
+        let mut expanded = Vec::with_capacity(branch.events.len());
+        for event in &branch.events {
+            expanded.push(event.clone());
+            let Some(fork) = key(event).and_then(|id| self.events.get(&id)).and_then(|e| key(*e))
+            else {
+                continue;
+            };
+            let mut pending = BTreeSet::new();
+            for (_, batch) in self.answered_side_batches(fork, &kids) {
+                if batch.iter().all(|id| permitted.contains(id) && !selected.contains(id)) {
+                    pending.extend(batch.into_iter().filter(|id| !emitted.contains(id)));
+                }
+            }
+            if let Some(fork_event) = self.events.get(&fork)
+                && fork_event.kind == EventKind::ToolInvocation
+            {
+                let response = self.responses.get(fork.2).map_or("", String::as_str);
+                let call = fork_event.tool.as_ref().and_then(|tool| tool.call_id.as_ref());
+                for child in kids.get(&fork).into_iter().flatten() {
+                    if self.events.get(child).is_some_and(|result| {
+                        answers_own_call(result, Some(fork_event))
+                    })
+                        && let Batch::Answered(batch) = self.batch(*child, response, call, &kids)
+                    {
+                        if batch.iter().all(|id| permitted.contains(id) && !selected.contains(id)) {
+                            pending.extend(batch.into_iter().filter(|id| !emitted.contains(id)));
+                        }
+                    }
+                }
+            }
+            // Source order breaks ties only among already-proven companion
+            // records. It never chooses between conversation leaves. Parent
+            // edges still take precedence for an out-of-order retained record.
+            while !pending.is_empty() {
+                let before = pending.len();
+                for candidate in source {
+                    let Some(candidate_key) = key(candidate) else {
+                        continue;
+                    };
+                    if !pending.contains(&candidate_key) {
+                        continue;
+                    }
+                    let parent_pending = self
+                        .parent(candidate)?
+                        .and_then(key)
+                        .is_some_and(|parent| pending.contains(&parent));
+                    if !parent_pending {
+                        pending.remove(&candidate_key);
+                        if emitted.insert(candidate_key) {
+                            expanded.push(candidate.clone());
+                        }
+                    }
+                }
+                if pending.len() == before {
+                    return Err(UnresolvedBranchReason::CycleDetected {
+                        at_event: pending.iter().next().expect("pending is nonempty").2.clone(),
+                    });
+                }
+            }
+        }
+        branch.events = expanded;
+        Ok(())
+    }
+
     fn trace(
         &self,
         leaf: &'a NormalizedEvent,
@@ -603,6 +700,34 @@ pub(super) fn resolve(
         .and_then(|leaf| index.trace(leaf, target))
     {
         Ok(branch) => BranchResolution::Resolved(branch),
+        Err(reason) => BranchResolution::Unresolved(reason),
+    }
+}
+
+/// The native projection keeps proven answered side batches as evidence while
+/// preserving the same uniquely selected ancestry and logical leaf.
+pub(super) fn resolve_with_evidence(
+    events: &[NormalizedEvent],
+    target: &BranchResolutionTarget,
+    responses: &BTreeMap<EventId, String>,
+) -> BranchResolution {
+    if events.is_empty() {
+        return BranchResolution::Unresolved(UnresolvedBranchReason::EmptyHistory);
+    }
+    let index = Index::new(events, responses);
+    let result = index.select(events, target).and_then(|leaf| {
+        let cutoff = target.target_event_id.as_ref().and_then(|_| {
+            events.iter().position(|event| std::ptr::eq(event, leaf))
+        });
+        index.trace(leaf, target).map(|branch| (branch, cutoff))
+    });
+    match result {
+        Ok((mut branch, cutoff)) => {
+            if let Err(reason) = index.retain_response_evidence(&mut branch, events, cutoff) {
+                return BranchResolution::Unresolved(reason);
+            }
+            BranchResolution::Resolved(branch)
+        }
         Err(reason) => BranchResolution::Unresolved(reason),
     }
 }

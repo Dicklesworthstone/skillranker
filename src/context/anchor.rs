@@ -250,6 +250,16 @@ pub(crate) fn resolve_task_anchor_at_leaf(
     redactor: &Redactor,
     leaf: Option<&crate::identity::EventId>,
 ) -> AnchorResolution {
+    resolve_task_anchor_with_branch(context, supplied_anchor, redactor, leaf, None)
+}
+
+pub(crate) fn resolve_task_anchor_with_branch(
+    context: &NormalizedContext,
+    supplied_anchor: Option<(&str, &str)>,
+    redactor: &Redactor,
+    leaf: Option<&crate::identity::EventId>,
+    branch: Option<&crate::context::ActiveBranch>,
+) -> AnchorResolution {
     let req_raw = context.current_request.text.as_str();
 
     // 1. Guard against oversized uninspectable request
@@ -260,9 +270,10 @@ pub(crate) fn resolve_task_anchor_at_leaf(
         };
     }
 
-    let selected = match leaf {
-        Some(_) => history::select_at_leaf(context, leaf),
-        None => history::select(context),
+    let selected = if branch.is_none() && leaf.is_none() {
+        history::select(context)
+    } else {
+        history::select_with_branch(context, leaf, branch)
     };
     let (history, _) = match selected {
         Ok(history) => history,

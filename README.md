@@ -771,6 +771,21 @@ truncation, compaction, and incomplete final lines are handled explicitly. An
 empty first transcript can still yield prompt-only context; malformed existing
 history is a different condition.
 
+Manual Claude transcript ranking selects the main conversation from parent links
+and assistant response identities before choosing its current user request.
+Completed parallel tool results remain available to task anchoring, load evidence,
+and provider rendering, including work recorded after that request. Sidechain
+requests cannot replace it, and unrelated main-conversation forks are refused.
+Session and workspace declarations are checked across the retained records.
+Legacy linear transcripts without parent fields remain supported, including
+anonymous user records followed by assistant work.
+
+Ranking keeps the newest complete records when a byte window contains more than
+the record limit. Observation keeps its forward cursor so repeated passes can
+catch up without skipping older records; its cursor still identifies the physical
+source record when that record was excluded from the main conversation. Bounded
+or incomplete history remains disclosed as partial.
+
 Windowing drops reasoning blocks, binary/media payloads, and prior `sr` advice.
 Tool summaries preserve invocation/result association and useful failure lines.
 The latest request gets budget priority, with explicit head/tail truncation for

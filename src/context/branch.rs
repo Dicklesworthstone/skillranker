@@ -245,6 +245,19 @@ pub fn resolve_active_branch_with_responses(
     lineage::resolve(events, target, responses)
 }
 
+/// Resolve a naturally selected native leaf and retain completed tool evidence
+/// from the same provider response. Parent links and user turns still determine
+/// the branch; a matching response ID alone never joins another conversation.
+/// An explicit event target retains only batches completed by that record's
+/// position in the retained source, preserving a historical cutoff.
+pub fn resolve_active_branch_with_response_evidence(
+    events: &[NormalizedEvent],
+    target: &BranchResolutionTarget,
+    responses: &BTreeMap<EventId, String>,
+) -> BranchResolution {
+    lineage::resolve_with_evidence(events, target, responses)
+}
+
 fn epoch_name(index: u64) -> ContextEpoch {
     ContextEpoch::new(format!("epoch-{index}"))
         .unwrap_or_else(|_| ContextEpoch::new("epoch-0").expect("valid epoch"))
