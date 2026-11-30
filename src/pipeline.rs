@@ -24,7 +24,9 @@ use crate::config::{
 use crate::context::anchor::resolve_task_anchor;
 use crate::context::branch::{SkillUsageKind, resolve_active_branch};
 use crate::context::jsonl::{CursorKind, snapshot_jsonl};
-use crate::context::render::{RenderContextOptions, render_context_and_receipt};
+use crate::context::render::{
+    RenderContextOptions, render_context_and_receipt, retrieval_error_context,
+};
 use crate::context::source::{
     SelectionOutcome, SelectionReason, SourceError, SourceOptions, SourceTarget,
 };
@@ -2276,13 +2278,49 @@ async fn rank_once(
     let eligible_count = admission.admitted.len();
     progress.evaluated.eligible = eligible_count;
 
+    // Live overflow and the evaluation-only lexical baseline use exactly the
+    // same bounded active-task diagnostics. Explicit requests and local policy
+    // decisions already returned; this neither adds provider calls nor widens
+    // no-tools/minimal disclosure. Do not inspect extra history when no lexical
+    // query will run.
+    let recent_errors =
+        if eligible_count > wide::MAX_REAL_OPTIONS || progress.stage_evidence.is_some() {
+            retrieval_error_context(
+                &normalized_context,
+                &RenderContextOptions {
+                    no_tools: effective.no_tools(),
+                    context_profile: effective.context_profile(),
+                    max_messages: effective.messages() as usize,
+                    redactor,
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| match error {
+                crate::context::render::RenderContextError::UnsupportedContext(_) => failure(
+                    ErrorKind::InsufficientContext,
+                    "Recent diagnostic context is not attributable to the active request",
+                ),
+                crate::context::render::RenderContextError::Redaction(_)
+                | crate::context::render::RenderContextError::SecretsDetected(_) => failure(
+                    ErrorKind::UnsupportedInput,
+                    "Recent diagnostic context could not be selected safely",
+                ),
+                crate::context::render::RenderContextError::Serialization(_) => failure(
+                    ErrorKind::OversizedInput,
+                    "Recent diagnostic context could not be rendered within its bounds",
+                ),
+            })?
+        } else {
+            PrivateText::new("")
+        };
+
     // 7. Bounded Quill retrieval if > 254 candidates
     let (candidate_skills, ran_quill, quill_method) =
         if admission.admitted.len() > wide::MAX_REAL_OPTIONS {
             let query_input = QueryInput {
                 latest_request: normalized_context.current_request.text.as_str(),
                 active_task: task_anchor_text,
-                recent_errors: "",
+                recent_errors: recent_errors.as_str(),
             };
             let budget = RetrievalBudget::default();
             // Quill must choose among what admission admitted, but it selects
@@ -2332,7 +2370,7 @@ async fn rank_once(
                     QueryInput {
                         latest_request: normalized_context.current_request.text.as_str(),
                         active_task: task_anchor_text,
-                        recent_errors: "",
+                        recent_errors: recent_errors.as_str(),
                     },
                     cx,
                     clock,

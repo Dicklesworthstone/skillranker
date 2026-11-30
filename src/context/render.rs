@@ -17,9 +17,139 @@ pub use session::{
     SESSION_REFERENCE_RECORDS, SESSION_REFERENCE_SUMMARY_SCALARS, SESSION_STATE_SCALARS,
 };
 
-use crate::context::{EventKind, NormalizedContext, NormalizedEvent, Role};
+use crate::context::{
+    EventKind, NormalizedContext, NormalizedEvent, PrivateText, Role, ToolStatus,
+};
 use crate::output::ContextQuality;
-use crate::privacy::{DisclosureReceipt, SourceCategory};
+use crate::privacy::{ContextProfile, DisclosureReceipt, SourceCategory};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Aggregate local diagnostic context; matches the Quill compiler's per-source
+/// input budget. A single tool result cannot consume the whole query source.
+pub const RECENT_ERROR_SCALARS: usize = 4096;
+const RECENT_ERROR_RESULT_SCALARS: usize = 512;
+
+/// Select recent diagnostic text for local retrieval using the same active
+/// history and disclosure policy as provider rendering. It never uses tool
+/// arguments, follows paths, or gives tool text directive authority.
+///
+/// Only unambiguously associated, completed tool results in the configured
+/// recent window contribute. Lifecycle boundaries discard earlier diagnostics;
+/// sibling agents, future events, orphan results and ambiguous calls cannot
+/// influence candidate admission. Redact complete fields before selecting error
+/// lines or truncating, including diagnostics buried in otherwise long output.
+pub fn retrieval_error_context(
+    context: &NormalizedContext,
+    options: &RenderContextOptions<'_>,
+) -> Result<PrivateText, RenderContextError> {
+    use crate::context::tool::{associate_tool_events, head_tail_truncate, summarize_tool_result};
+
+    if options.no_tools || options.context_profile == ContextProfile::Minimal {
+        return Ok(PrivateText::new(""));
+    }
+    let (history, _) = super::anchor::history::select(context)
+        .map_err(|reason| RenderContextError::UnsupportedContext(reason.to_owned()))?;
+    let task_start = history
+        .iter()
+        .rposition(|event| {
+            matches!(
+                event.kind,
+                EventKind::TaskBoundary
+                    | EventKind::Compaction
+                    | EventKind::Resume
+                    | EventKind::SessionEnd
+            )
+        })
+        .map_or(0, |index| index + 1);
+    let recent_start = history.len().saturating_sub(options.max_messages);
+    // Flat normalized inputs may legitimately omit event IDs. Give every
+    // selected clone a unique position-only ID for association; these IDs never
+    // escape this local selection or replace the context's actual provenance.
+    let mut positions = BTreeMap::new();
+    let events: Vec<_> = history
+        .iter()
+        .enumerate()
+        .skip(task_start)
+        .filter(|(_, event)| {
+            matches!(
+                (event.kind, event.role),
+                (EventKind::ToolInvocation, Role::Assistant)
+                    | (EventKind::ToolResult, Role::Tool)
+                    | (EventKind::Message, Role::Assistant | Role::Tool)
+            )
+        })
+        .map(|(index, event)| {
+            let mut event = event.clone();
+            let id = crate::identity::EventId::new(format!("retrieval-error-{index}"))
+                .expect("bounded local event position");
+            positions.insert(id.clone(), index);
+            event.event_id = Some(id);
+            if let Some(tool) = &mut event.tool {
+                tool.arguments = None;
+            }
+            event
+        })
+        .collect();
+    let associated = associate_tool_events(&events, RECENT_ERROR_RESULT_SCALARS);
+    let mut completed: Vec<_> = associated
+        .iter()
+        .filter_map(|call| {
+            let invocation = call.invocation_event_id.as_ref()?;
+            if !matches!(call.status, ToolStatus::Failed | ToolStatus::Succeeded) {
+                return None;
+            }
+            let result = call.result_event_id.as_ref().unwrap_or(invocation);
+            let index = *positions.get(result)?;
+            (index >= recent_start).then_some((index, call))
+        })
+        .collect();
+    completed.sort_by_key(|(index, _)| std::cmp::Reverse(*index));
+
+    let mut text = String::new();
+    let mut scalars = 0;
+    let mut seen = BTreeSet::new();
+    for (_, call) in completed {
+        let Some(raw) = &call.raw_result else {
+            continue;
+        };
+        let cleaned =
+            strip_advisory_from_non_user(Role::Tool, &strip_thinking_blocks(raw.as_str()));
+        let sanitized = sanitize_media_data(&cleaned);
+        let redacted = options.redactor.redact_field(&sanitized)?.into_string();
+        let (excerpt, errors) = summarize_tool_result(&redacted, RECENT_ERROR_RESULT_SCALARS);
+        let diagnostic = if errors.is_empty() {
+            if call.status != ToolStatus::Failed {
+                continue;
+            }
+            excerpt
+        } else {
+            // Pick diagnostic lines before excerpting: head/tail alone loses a
+            // compiler error surrounded by progress output. Bound each line and
+            // the joined result so one long line cannot hide every later one.
+            errors
+                .iter()
+                .take(4)
+                .map(|line| head_tail_truncate(line, (RECENT_ERROR_RESULT_SCALARS - 3) / 4))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let remaining = RECENT_ERROR_SCALARS - scalars;
+        let separator = usize::from(!text.is_empty());
+        if remaining <= separator {
+            break;
+        }
+        let diagnostic = head_tail_truncate(&diagnostic, remaining - separator);
+        if diagnostic.is_empty() || !seen.insert(diagnostic.clone()) {
+            continue;
+        }
+        if separator != 0 {
+            text.push('\n');
+        }
+        scalars += separator + diagnostic.chars().count();
+        text.push_str(&diagnostic);
+    }
+    Ok(PrivateText::new(text))
+}
 
 fn category_counts<'a>(events: impl Iterator<Item = &'a NormalizedEvent>) -> [usize; 2] {
     let mut counts = [0usize; 2];

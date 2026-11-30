@@ -31,6 +31,12 @@
 
 ### Fixed
 
+- Overflow retrieval and evaluation's lexical baseline now include recent tool
+  diagnostics, allowing terse follow-up requests to find specialized skills from
+  actual failures. Selection follows active history and lifecycle boundaries,
+  requires completed unambiguous calls, redacts before excerpting, and honors
+  no-tools/minimal profiles. Twelve tests cover selection boundaries and both
+  real pipeline query paths without live provider calls.
 - Sequential monitoring preserves durable cumulative history across CLI runs,
   retries, corrections, and fresh epochs. It refuses rewinds, changed allocations,
   reused task families, corrupt history, and lost registered state; retains spent

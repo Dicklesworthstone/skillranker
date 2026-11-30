@@ -911,7 +911,12 @@ the native lexical engine in FrankenSearch, supplies BM25 retrieval when the
 eligible roster exceeds **254 real skills**. Every Choice also
 includes `__none__`, for at most 255 total options. Retrieval uses the latest
 request plus bounded task and error context; a terse “continue” retains useful
-prior evidence.
+prior evidence. Recent errors come from completed tool calls on the active
+request's history, after the last task or lifecycle boundary. Diagnostic lines
+are redacted before truncation and capped at 4,096 Unicode scalar values across
+results. Tool arguments, sibling branches, ambiguous calls, and future events
+cannot enter this query source. `--no-tools` and the minimal context profile omit
+it. Evaluation's lexical baseline uses the same diagnostic selection.
 
 | Eligible roster | Quill matches | Real skills admitted to Jev |
 |---|---|---|
