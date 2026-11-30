@@ -1251,10 +1251,14 @@ for suppression or version-specific feedback.
 
 Observation ingestion has its own cursor, separate from the bounded ranking
 window. Observations, loaded-state evidence, and cursor advancement commit
-together; unread events remain a backlog, not skipped history. Attribution uses
-the latest preceding emission with a known boundary in the same agent/turn.
-Ambiguous concurrent delivery remains unknown, and identical prompt text does
-not merge distinct turns. `sr observe` can reconcile the final turn without
+together; unread events remain a backlog, not skipped history. Native attribution
+uses the latest uniquely ordered emission strictly after the actual user/task
+boundary and strictly before the tool invocation, within 30 minutes. A matching
+result must stay in that same branch interval; a new user prompt, task boundary,
+compaction, resume, or session end closes it. Missing, future, regressing, or tied
+source clocks leave adoption unknown while preserving independently proven load
+evidence. A late confirmation can clear provisional credit but never move it to
+another suggestion. Identical prompt text does not merge distinct turns. `sr observe` can reconcile the final turn without
 waiting for another user prompt.
 
 Observation requires an explicit source, with the same meaning as ranking:

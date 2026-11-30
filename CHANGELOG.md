@@ -4,6 +4,12 @@
 
 ### Added
 
+- Native observation attribution now ends at the next user/task/lifecycle
+  boundary and requires ordered source invocation and confirmation evidence.
+  Loads remain observable when adoption is unknown. Delayed confirmation cannot
+  credit an earlier turn, provisional credit is cleared if its proof no longer
+  holds, and equal-time emissions cannot choose an arbitrary winner.
+
 - Explicit self-contained Codex legacy rollout input for ranking and observation
   with `--harness codex --transcript FILE --roster FILE`. The reader uses canonical
   user events, replays supported rollback and compaction, preserves tool

@@ -3394,17 +3394,16 @@ fn observe_owned(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
     let mut new_observations = Vec::with_capacity(raw_observations.len());
-    let mut native_observation_times = std::collections::BTreeMap::new();
-    let native_event_times: std::collections::BTreeMap<_, _> = active_branch
-        .into_iter()
-        .flat_map(|branch| &branch.events)
-        .filter(|event| event.kind == crate::context::EventKind::ToolInvocation)
-        .filter_map(|event| {
-            let id = event.event_id.as_ref()?;
-            let time = u64::try_from(event.timestamp_unix_ms?).ok()?;
-            (time <= now_ms).then_some((id, time))
+    let mut native_observation_windows = std::collections::BTreeMap::new();
+    let native_event_windows = active_branch
+        .map(|branch| {
+            crate::context::tool::native_invocation_windows(
+                &normalized_context.events,
+                branch,
+                now_ms,
+            )
         })
-        .collect();
+        .unwrap_or_default();
     for obs in &raw_observations {
         let state = match obs.state {
             crate::context::LoadState::ObservedLoaded => crate::storage::EvidenceState::Loaded,
@@ -3480,15 +3479,15 @@ fn observe_owned(
         // key. AGENTS.md requires those namespaces to stay distinct, not to collide
         // (sr-mdng).
         let observation_id = format!("obs-{source_event_key}");
-        let source_time = is_native
+        let source_window = is_native
             .then(|| {
                 obs.event_id
                     .as_ref()
-                    .and_then(|id| native_event_times.get(id).copied())
+                    .and_then(|id| native_event_windows.get(id).copied())
             })
             .flatten();
-        if let Some(source_time) = source_time {
-            native_observation_times.insert(observation_id.clone(), source_time);
+        if let Some(source_window) = source_window {
+            native_observation_windows.insert(observation_id.clone(), source_window);
         }
         new_observations.push(crate::storage::NewObservation {
             observation_id,
@@ -3537,7 +3536,7 @@ fn observe_owned(
             &new_observations,
             &new_cursor,
             expected_cursor_gen,
-            native_observation_times,
+            native_observation_windows,
         )
     } else {
         crate::storage::ledger::record_imported_observations_with_cursor(

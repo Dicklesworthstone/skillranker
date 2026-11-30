@@ -171,6 +171,121 @@ pub struct AssociatedToolCall {
     pub error_lines: Vec<String>,
 }
 
+/// Source-proven bounds for assigning a native load to an emitted recommendation.
+/// Emission must be strictly after the boundary and before the invocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativeInvocationWindow {
+    pub after_unix_ms: u64,
+    pub invoked_at_unix_ms: u64,
+    pub confirmed_at_unix_ms: Option<u64>,
+}
+
+/// Derive attribution windows from the resolved lineage, never collector time.
+///
+/// Actual user turns and lifecycle boundaries divide the branch into intervals.
+/// A matching completion must belong to the invocation's interval; a late result
+/// after a new prompt still proves a load, but cannot credit the old suggestion.
+/// Missing or contradictory source clocks withhold attribution, not load evidence.
+pub fn native_invocation_windows(
+    events: &[NormalizedEvent],
+    branch: &ActiveBranch,
+    as_of_unix_ms: u64,
+) -> BTreeMap<EventId, NativeInvocationWindow> {
+    let source_time = |event: &NormalizedEvent| {
+        let time = u64::try_from(event.timestamp_unix_ms?).ok()?;
+        (time <= as_of_unix_ms).then_some(time)
+    };
+    // Each pair is (exclusive opening boundary, exclusive closing boundary).
+    let mut intervals = vec![(None, None)];
+    let mut locations = BTreeMap::new();
+    let mut greatest_boundary = None;
+    let mut session_ended = false;
+
+    for event in &branch.events {
+        let time = source_time(event);
+        let user = event.kind == EventKind::Message && event.role == Role::User;
+        let boundary = user
+            || matches!(
+                event.kind,
+                EventKind::TaskBoundary
+                    | EventKind::Compaction
+                    | EventKind::Resume
+                    | EventKind::SessionEnd
+            );
+        if boundary {
+            intervals.last_mut().expect("initial interval").1 = time;
+            if user || event.kind == EventKind::TaskBoundary {
+                session_ended = false;
+            } else if event.kind == EventKind::SessionEnd {
+                session_ended = true;
+            }
+            let opening = time.filter(|time| {
+                !session_ended && greatest_boundary.is_none_or(|previous| *time >= previous)
+            });
+            if let Some(time) = time {
+                greatest_boundary = Some(greatest_boundary.map_or(time, |old: u64| old.max(time)));
+            }
+            // Even an undated boundary closes the old interval. It must never
+            // fall back to a preceding user turn's timestamp.
+            intervals.push((opening, None));
+        }
+        if let Some(id) = &event.event_id {
+            locations.insert(id.clone(), (intervals.len() - 1, time));
+        }
+    }
+
+    let mut windows = BTreeMap::new();
+    for call in associate_tool_event_iter(
+        active_tool_events(events, Some(branch)),
+        DEFAULT_TOOL_EXCERPT_CHARS,
+    ) {
+        let Some(id) = call.invocation_event_id.as_ref() else {
+            continue;
+        };
+        // A combined completed record has no independent completion clock or
+        // position. Its status can prove a load, but a start time alone cannot
+        // prove that completion stayed before a later user/task boundary.
+        if call.result_event_id.is_none()
+            && (call.raw_result.is_some()
+                || matches!(call.status, ToolStatus::Succeeded | ToolStatus::Failed))
+        {
+            continue;
+        }
+        let Some(&(interval, Some(invoked_at))) = locations.get(id) else {
+            continue;
+        };
+        let (Some(after), before) = intervals[interval] else {
+            continue;
+        };
+        if invoked_at <= after || before.is_some_and(|end| invoked_at >= end) {
+            continue;
+        }
+        let confirmed_at = if let Some(result_id) = call.result_event_id.as_ref() {
+            let Some(&(result_interval, Some(completed_at))) = locations.get(result_id) else {
+                continue;
+            };
+            if result_interval != interval
+                || completed_at < invoked_at
+                || before.is_some_and(|end| completed_at >= end)
+            {
+                continue;
+            }
+            Some(completed_at)
+        } else {
+            None
+        };
+        windows.insert(
+            id.clone(),
+            NativeInvocationWindow {
+                after_unix_ms: after,
+                invoked_at_unix_ms: invoked_at,
+                confirmed_at_unix_ms: confirmed_at,
+            },
+        );
+    }
+    windows
+}
+
 /// Associate tool invocations and results from a sequence of normalized events.
 pub fn associate_tool_events(
     events: &[NormalizedEvent],

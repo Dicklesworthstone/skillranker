@@ -11,6 +11,7 @@ use super::platform::{DirectoryIdentity, local_filesystem, storage_path};
 use crate::blocking::{
     BlockingLeafKind, remaining_busy_wait, run_blocking_leaf, run_blocking_leaf_with_clock,
 };
+use crate::context::tool::NativeInvocationWindow;
 use crate::jev::admission::{AttemptFailure, AttemptOutcome, AttemptProvenance, RankingStage};
 use crate::limits::MonotonicMillis;
 use crate::runtime::{EntryClock, ProcessInvocation};
@@ -5332,30 +5333,39 @@ impl LedgerStore {
             }
         }
 
-        // Replayed bounded input can resolve a previously attempted load. Upgrade
-        // only that same observation, without moving its original attribution.
+        // Replayed bounded input can resolve a previously attempted load. Never
+        // move that observation to another recommendation. Native confirmation
+        // must still prove the same attribution; otherwise clear provisional
+        // credit while retaining the successfully observed load.
         // Never let stale attempts or censored input weaken confirmed evidence.
         for obs in observations {
             let attributed_event_id = match (
                 &obs.attributed_event_id,
-                attribution.attribution_time(obs),
+                attribution.attribution_bounds(obs),
             ) {
                 (_, None) => None,
                 (Some(id), Some(_)) => Some(id.clone()),
-                (None, Some(source_time)) => {
+                (None, Some((min_time, max_time))) => {
                     // A newer emission supersedes the old one even when it
                     // did not return this skill. Check membership only after
                     // choosing latest, never search backward for adoption.
-                    let min_time = source_time.saturating_sub(1_800_000);
                     tx.query_row(
                             "SELECT latest.event_id FROM (
-                                 SELECT event_id, decision FROM ranking_events
+                                 SELECT event_id, decision, created_at_unix_ms FROM ranking_events
                                  WHERE workspace_root = ?1 AND session_id = ?2 AND agent_branch = ?3
                                    AND exposure_state IN ('emitted', 'acknowledged')
                                    AND created_at_unix_ms <= ?4 AND created_at_unix_ms >= ?5
                                  ORDER BY created_at_unix_ms DESC LIMIT 1
                              ) AS latest
-                             WHERE EXISTS (
+                             WHERE (?7 = 0 OR NOT EXISTS (
+                                 SELECT 1 FROM ranking_events AS rival
+                                 WHERE rival.workspace_root = ?1 AND rival.session_id = ?2
+                                   AND rival.agent_branch = ?3
+                                   AND rival.exposure_state IN ('emitted', 'acknowledged')
+                                   AND rival.created_at_unix_ms = latest.created_at_unix_ms
+                                   AND rival.event_id != latest.event_id
+                             ))
+                             AND EXISTS (
                                  SELECT 1 FROM ranking_candidates AS candidate
                                  WHERE candidate.event_id = latest.event_id AND candidate.skill_id = ?6
                                    AND candidate.excluded = 0 AND candidate.rank_position IS NOT NULL
@@ -5366,9 +5376,10 @@ impl LedgerStore {
                                 obs.workspace_root,
                                 obs.session_id,
                                 obs.agent_branch,
-                                source_time as i64,
+                                max_time as i64,
                                 min_time as i64,
                                 obs.skill_id,
+                                attribution.is_native(),
                             ],
                             |r| r.get(0),
                         )
@@ -5382,7 +5393,10 @@ impl LedgerStore {
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                 ON CONFLICT (source_event_key) DO UPDATE SET
                     evidence_state = excluded.evidence_state,
-                    observed_at_unix_ms = excluded.observed_at_unix_ms
+                    observed_at_unix_ms = excluded.observed_at_unix_ms,
+                    attributed_event_id = CASE
+                        WHEN ?10 AND observations.attributed_event_id IS NOT excluded.attributed_event_id
+                        THEN NULL ELSE observations.attributed_event_id END
                 WHERE observations.evidence_state = 'attempted'
                   AND excluded.evidence_state = 'loaded'
                   AND observations.observation_id = excluded.observation_id
@@ -5401,6 +5415,7 @@ impl LedgerStore {
                     obs.skill_id,
                     obs.evidence_state.as_str(),
                     obs.observed_at_unix_ms as i64,
+                    attribution.is_native(),
                 ],
             )?;
         }
@@ -6950,21 +6965,40 @@ pub fn record_acknowledgment(
 enum ObservationAttribution {
     Infer,
     Unknown,
-    NativeTimed(BTreeMap<String, u64>),
+    NativeTimed(BTreeMap<String, NativeInvocationWindow>),
 }
 
 impl ObservationAttribution {
-    fn attribution_time(&self, observation: &NewObservation) -> Option<u64> {
+    fn is_native(&self) -> bool {
+        matches!(self, Self::NativeTimed(_))
+    }
+
+    fn attribution_bounds(&self, observation: &NewObservation) -> Option<(u64, u64)> {
         match self {
-            Self::Infer => Some(observation.observed_at_unix_ms),
+            Self::Infer => {
+                let time = observation.observed_at_unix_ms;
+                Some((time.saturating_sub(1_800_000), time))
+            }
             Self::Unknown => None,
-            Self::NativeTimed(times) => times.get(&observation.observation_id).copied(),
+            Self::NativeTimed(windows) => {
+                let window = windows.get(&observation.observation_id)?;
+                let min_time = window.after_unix_ms.checked_add(1)?.max(
+                    window
+                        .confirmed_at_unix_ms
+                        .unwrap_or(window.invoked_at_unix_ms)
+                        .saturating_sub(1_800_000),
+                );
+                // Equal timestamps cannot establish emission before invocation.
+                let max_time = window.invoked_at_unix_ms.checked_sub(1)?;
+                (min_time <= max_time).then_some((min_time, max_time))
+            }
         }
     }
 }
 
 /// Native collection time cannot establish that a load followed an exposure.
-/// Admit attribution only for observations with validated invocation source time.
+/// Admit attribution only within a source-proven user/task interval, with both
+/// the invocation and its confirmation on the same side of the closing boundary.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_native_observations_with_cursor(
     invocation: &ProcessInvocation,
@@ -6974,7 +7008,7 @@ pub(crate) fn record_native_observations_with_cursor(
     observations: &[NewObservation],
     cursor: &SessionCursor,
     expected_cursor_gen: Option<u64>,
-    native_observation_times: BTreeMap<String, u64>,
+    native_observation_windows: BTreeMap<String, NativeInvocationWindow>,
 ) -> Result<bool, StoreError> {
     record_observations_with_cursor_attribution(
         invocation,
@@ -6984,7 +7018,7 @@ pub(crate) fn record_native_observations_with_cursor(
         observations,
         cursor,
         expected_cursor_gen,
-        ObservationAttribution::NativeTimed(native_observation_times),
+        ObservationAttribution::NativeTimed(native_observation_windows),
     )
 }
 

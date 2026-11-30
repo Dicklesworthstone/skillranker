@@ -2253,6 +2253,9 @@ fn native_observe_candidate_journey(split: bool, failed: bool, timing: &str, can
         output_tokens: Some(10),
         snapshot_id: None,
     };
+    if timing == "expired-confirmation" {
+        ranking_ev.created_at_unix_ms = now_ms - 32 * 60_000;
+    }
     if candidate_case == "explicit" {
         ranking_ev.decision = DecisionKind::Explicit;
     }
@@ -2308,18 +2311,41 @@ fn native_observe_candidate_journey(split: bool, failed: bool, timing: &str, can
     ];
     let source_ms = match timing {
         "before-emission" => now_ms - 3_000,
+        "at-emission" => now_ms - 2_002,
+        "expired-confirmation" => now_ms - 3 * 60_000,
         "future" => now_ms + 60_000,
         _ => now_ms - 1_000,
     };
     let mut lines: Vec<String> = lines.into_iter().collect();
     for (index, line) in lines.iter_mut().enumerate().skip(1) {
         let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
-        if timing != "missing" {
-            record["timestamp_unix_ms"] = serde_json::json!(source_ms + index as u64);
+        // The genuine user request precedes the recommendation; the tool
+        // invocation follows it. Collector time establishes neither ordering.
+        let ms = if index == 1 {
+            match timing {
+                "new-turn" => now_ms - 1_500,
+                "at-boundary" => now_ms - 2_000,
+                "future-boundary" => now_ms + 60_000,
+                "expired-confirmation" => now_ms - 33 * 60_000,
+                _ => now_ms - 4_000,
+            }
+        } else {
+            source_ms + index as u64
+        };
+        if timing != "missing"
+            && !(timing == "missing-boundary" && index == 1)
+            && !(timing == "missing-result-time" && index == 3)
+        {
+            record["timestamp_unix_ms"] = serde_json::json!(ms);
+        }
+        if timing == "result-before-call" && index == 3 {
+            record["timestamp_unix_ms"] = serde_json::json!(source_ms + 1);
+        }
+        if timing == "expired-confirmation" && index == 3 {
+            record["timestamp_unix_ms"] = serde_json::json!(now_ms - 60_000);
         }
         if timing == "rfc3339" {
             record.as_object_mut().unwrap().remove("timestamp_unix_ms");
-            let ms = source_ms + index as u64;
             let date = time::OffsetDateTime::from_unix_timestamp((ms / 1_000) as i64).unwrap();
             record["timestamp"] = serde_json::json!(format!(
                 "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
@@ -2368,6 +2394,24 @@ fn native_observe_candidate_journey(split: bool, failed: bool, timing: &str, can
             &later,
             &[NewRankingCandidate {
                 event_id: later.event_id.clone(),
+                ..candidate.clone()
+            }],
+            None,
+        )
+        .unwrap();
+    }
+    if timing == "tied-emissions" {
+        let mut tied = ranking_ev.clone();
+        tied.event_id = "rank-same-source-time".into();
+        let (inv, cx) = test_invocation();
+        record_ranking(
+            &inv,
+            &cx,
+            LedgerAccess::ExistingOnly,
+            LedgerLocation::Directory(ledger_dir.clone()),
+            &tied,
+            &[NewRankingCandidate {
+                event_id: tied.event_id.clone(),
                 ..candidate.clone()
             }],
             None,
@@ -2442,6 +2486,14 @@ fn native_observe_candidate_journey(split: bool, failed: bool, timing: &str, can
             )
             .unwrap();
         assert_eq!(state, "attempted");
+        if matches!(timing, "result-after-boundary" | "expired-confirmation") {
+            let provisional: Option<String> = conn
+                .query_row("SELECT attributed_event_id FROM observations", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(provisional.as_deref(), Some("rank-ev-1"));
+        }
         original_id = Some(id);
         // A later emission must not steal attribution when confirmation arrives.
         let mut later = ranking_ev.clone();
@@ -2467,6 +2519,24 @@ fn native_observe_candidate_journey(split: bool, failed: bool, timing: &str, can
     }
     if failed {
         lines[3] = lines[3].replace("false", "true");
+    }
+    if timing == "result-after-boundary" {
+        let mut result: serde_json::Value = serde_json::from_str(&lines[3]).unwrap();
+        result["parentUuid"] = serde_json::json!("msg-u2");
+        result["timestamp_unix_ms"] = serde_json::json!(source_ms + 4);
+        lines[3] = result.to_string();
+        lines.insert(
+            3,
+            serde_json::json!({
+                "type": "user",
+                "uuid": "msg-u2",
+                "sessionId": "native-sess-1",
+                "parentUuid": "msg-a1",
+                "timestamp_unix_ms": source_ms + 3,
+                "message": { "role": "user", "content": "Start a different task." }
+            })
+            .to_string(),
+        );
     }
     fs::write(&transcript_path, lines.join("\n") + "\n").expect("write transcript");
 
@@ -3124,4 +3194,44 @@ fn native_observation_candidate_explicit_and_acknowledged_loads_still_count() {
     for candidate in ["explicit", "acknowledged"] {
         native_observe_candidate_journey(false, false, "valid", candidate);
     }
+}
+
+#[test]
+fn native_new_user_boundary_cannot_credit_a_previous_turn() {
+    native_observe_timed_journey(false, false, "new-turn");
+}
+
+#[test]
+fn native_unknown_user_boundary_does_not_fall_back_to_an_older_window() {
+    native_observe_timed_journey(false, false, "missing-boundary");
+    native_observe_timed_journey(false, false, "future-boundary");
+}
+
+#[test]
+fn native_same_millisecond_exposure_order_remains_unknown() {
+    native_observe_timed_journey(false, false, "at-boundary");
+    native_observe_timed_journey(false, false, "at-emission");
+    native_observe_timed_journey(false, false, "tied-emissions");
+}
+
+#[test]
+fn native_confirmation_requires_its_own_ordered_source_time() {
+    native_observe_timed_journey(false, false, "missing-result-time");
+    native_observe_timed_journey(false, false, "result-before-call");
+}
+
+#[test]
+fn native_confirmation_after_a_new_prompt_has_unknown_attribution() {
+    native_observe_timed_journey(false, false, "result-after-boundary");
+}
+
+#[test]
+fn native_late_confirmation_clears_provisional_credit_across_observes() {
+    native_observe_timed_journey(true, false, "result-after-boundary");
+}
+
+#[test]
+fn native_confirmation_must_arrive_inside_the_thirty_minute_window() {
+    native_observe_timed_journey(false, false, "expired-confirmation");
+    native_observe_timed_journey(true, false, "expired-confirmation");
 }
