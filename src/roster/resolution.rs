@@ -369,6 +369,47 @@ impl ResolvedRoster {
                 exact,
             )
     }
+
+    /// Resolve a native user selection against files already admitted to this
+    /// roster. The selected path is inert: this performs no filesystem reads,
+    /// canonicalization, or name-only fallback. Both its invocation and its
+    /// declared (or already resolved canonical) file must match one binding.
+    ///
+    /// Path-derived IDs retain declared aliases even when physical-file
+    /// deduplication chose another path as the record's representative.
+    pub fn exact_file(&self, path: &Path, name: &str) -> ExactResolution<'_> {
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return ExactResolution::Missing;
+        }
+        let Ok(key) = path_logical_key(path) else {
+            return ExactResolution::Missing;
+        };
+        let mut matches = self.skills.iter().flat_map(|skill| {
+            let canonical_match = matches!(
+                &skill.record.target,
+                LoadTarget::File(target) if target.as_path() == path
+            );
+            let key = &key;
+            skill.bindings.iter().filter(move |binding| {
+                binding.invocation.as_str() == name
+                    && (canonical_match || binding.id == SkillId::from_source(&binding.source, key))
+            })
+        });
+        let Some(first) = matches.next() else {
+            return ExactResolution::Missing;
+        };
+        // Collision handling already enforces shared restrictions on aliases
+        // of one file. Never substitute a same-name winner at another path.
+        let binding = std::iter::once(first)
+            .chain(matches)
+            .find(|binding| matches!(binding.visibility, Visibility::Verified { .. }))
+            .unwrap_or(first);
+        exact(binding)
+    }
 }
 fn exact(binding: &Binding) -> ExactResolution<'_> {
     match binding.visibility {

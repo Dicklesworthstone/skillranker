@@ -874,6 +874,14 @@ turn/item ownership keeps late completions with their original turn. Exact
 repeated canonical snapshots retain the same context, ranking identity, and
 observation, while substantive status updates advance the evidence.
 
+Native skill-picker selections resolve locally against the supplied roster by
+both invocation name and exact file. They work without a provider request,
+including picker-only prompts and a subsequent terse continuation of the same
+task. Missing or mismatched targets fail explicitly; another file with the same
+name cannot replace the selected one. Exclusions and manual-only restrictions
+still apply. Selected paths stay local, and selection alone is not evidence that
+a skill was loaded. Generic connector/plugin mentions remain unsupported.
+
 Legacy rollback restores the surviving conversation and separates its branch
 scope. Readable compaction keeps the actual request and summary while retiring
 old content and load proof. Native task starts and terminal events close

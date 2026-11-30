@@ -1767,6 +1767,18 @@ fn bounded_request_rendering() {
         },
         events: vec![
             NormalizedEvent {
+                event_id: Some(EventId::new("user-test-task").unwrap()),
+                parent_id: None,
+                turn_id: None,
+                agent_id: None,
+                branch_id: None,
+                role: Role::User,
+                kind: EventKind::Message,
+                timestamp_unix_ms: Some(0),
+                text: PrivateText::new("Run the Rust test suite and diagnose any failures."),
+                tool: None,
+            },
+            NormalizedEvent {
                 event_id: Some(EventId::new("asst-with-thinking").unwrap()),
                 parent_id: None,
                 turn_id: None,
@@ -1800,6 +1812,10 @@ fn bounded_request_rendering() {
 
     let payload_thinking =
         render_context(&thinking_context, &options).expect("render should succeed");
+    assert_eq!(
+        payload_thinking.task_anchor.as_deref(),
+        Some("Run the Rust test suite and diagnose any failures.")
+    );
     assert_eq!(payload_thinking.recent_messages.len(), 1);
     assert_eq!(
         payload_thinking.recent_messages[0].text.as_deref(),
@@ -2557,8 +2573,10 @@ fn task_anchors() {
     // Verify that render_context would drop Turn 1 from recent_messages
     let rendered = render_context(&context_cutoff, &RenderContextOptions::default())
         .expect("render must succeed");
-    assert_eq!(rendered.recent_messages.len(), 12);
-    // Recent messages start at Turn 7, so Turn 1 is dropped from rendered context
+    assert_eq!(rendered.recent_messages.len(), 11);
+    assert_eq!(rendered.task_anchor.as_deref(), Some("Step 17 in progress"));
+    // The anchor and 11 optional messages share the 12-message limit. Recent
+    // messages start at Turn 7, so Turn 1 is dropped from rendered context.
     assert!(!rendered.recent_messages.iter().any(|m| {
         m.text
             .as_deref()

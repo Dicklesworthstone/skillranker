@@ -21,6 +21,7 @@ use crate::context::{
 use crate::identity::{BranchId, ContextEpoch, EventId, HarnessId, SessionId, ToolCallId, TurnId};
 use crate::limits::ONE_TRANSCRIPT_RECORD_BYTES;
 use crate::output::ErrorKind;
+use crate::roster::{InvocationName, LocalPath};
 use crate::runtime::{ProcessInvocation, RuntimeError};
 use asupersync::Cx;
 use nix::fcntl::{OFlag, open};
@@ -33,8 +34,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
 pub const HARNESS_ID: &str = "codex";
-pub const CONTRACT_VERSION: &str = "rollout-jsonl-2";
-pub const PARSER_VERSION: u32 = 2;
+pub const CONTRACT_VERSION: &str = "rollout-jsonl-3";
+pub const PARSER_VERSION: u32 = 3;
 
 pub(crate) fn ledger_session_id(workspace: &Path, session: &str) -> String {
     let identity = serde_json::json!([
@@ -51,8 +52,23 @@ pub(crate) fn ledger_session_id(workspace: &Path, session: &str) -> String {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CodexSkillSelection {
+    /// Canonical user event that supplied this exact selected target. A name
+    /// alone never authorizes substituting another file with the same name.
+    pub event_id: EventId,
+    pub name: PrivateText,
+    /// Inert local data. Only the independently authorized roster can resolve
+    /// this path; the transcript reader never opens or canonicalizes it.
+    pub path: LocalPath,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CodexSnapshot {
     pub context: NormalizedContext,
+    /// Selected targets belonging to retained canonical user events. Callers
+    /// must select the current request or its proven task anchor before local
+    /// roster resolution; older selections are not global requirements.
+    pub skill_selections: Vec<CodexSkillSelection>,
     pub cursor: JsonlCursor,
     pub incomplete_tail: bool,
     pub truncated_history: bool,
@@ -760,6 +776,7 @@ fn parse_window(
         .map_err(|_| CodexError::InvalidIdentity)?;
     Ok(CodexSnapshot {
         context,
+        skill_selections: Vec::new(),
         cursor: JsonlCursor {
             kind,
             identity: FileIdentity::new(0, 0),
@@ -1512,12 +1529,21 @@ fn parse_paginated(
     timeline.sort_by_key(|entry| entry.0);
     let mut events: Vec<NormalizedEvent> = Vec::new();
     let mut request: Option<CurrentRequest> = None;
+    let mut skill_selections: Vec<CodexSkillSelection> = Vec::new();
     let mut latest_checkpoint: Option<&Record> = None;
     let mut missing_tool_counterpart = false;
     for (_, index, source) in timeline {
         let Some(index) = index else {
             epoch.update(source.id.as_str().as_bytes());
             latest_checkpoint = Some(source);
+            // The same current request that survives compaction keeps its
+            // structured selection. Retired user bodies cannot retain hidden
+            // selection authority after being replaced by system placeholders.
+            skill_selections.retain(|selection| {
+                request
+                    .as_ref()
+                    .is_some_and(|request| request.event_id.as_ref() == Some(&selection.event_id))
+            });
             for event in &mut events {
                 if request
                     .as_ref()
@@ -1561,11 +1587,12 @@ fn parse_paginated(
             value: Value::Null,
         };
         if item_type == "UserMessage" {
-            let (body, media) = paginated_user_text(native)?;
-            let body = clean_text(Role::User, &body);
-            if body.as_str().trim().is_empty() && !media {
+            let user = paginated_user_content(native, &projected.id)?;
+            let body = clean_text(Role::User, &user.text);
+            if body.as_str().trim().is_empty() && !user.media {
                 return Err(CodexError::MissingCurrentRequest);
             }
+            skill_selections.extend(user.skill_selections);
             push_event(
                 &mut events,
                 &projected,
@@ -1579,8 +1606,8 @@ fn parse_paginated(
             request = Some(CurrentRequest {
                 event_id: Some(projected.id.clone()),
                 text: body,
-                attachments_omitted: media,
-                essential_attachment_missing: media,
+                attachments_omitted: user.media,
+                essential_attachment_missing: user.media,
             });
             continue;
         }
@@ -1698,6 +1725,7 @@ fn parse_paginated(
         .map_err(|_| CodexError::InvalidIdentity)?;
     Ok(CodexSnapshot {
         context,
+        skill_selections,
         cursor: JsonlCursor {
             kind,
             identity: FileIdentity::new(0, 0),
@@ -1877,25 +1905,80 @@ fn validate_paginated_upsert(previous: &Record, next: &Record) -> Result<(), Cod
     Ok(())
 }
 
-fn paginated_user_text(item: &Value) -> Result<(String, bool), CodexError> {
+struct PaginatedUserContent {
+    text: String,
+    media: bool,
+    skill_selections: Vec<CodexSkillSelection>,
+}
+
+fn paginated_user_content(
+    item: &Value,
+    event_id: &EventId,
+) -> Result<PaginatedUserContent, CodexError> {
     let content = item
         .get("content")
         .and_then(Value::as_array)
         .ok_or(CodexError::InvalidField)?;
     let mut parts = Vec::new();
     let mut media = false;
+    let mut skill_selections = Vec::new();
+    let mut selected_paths = BTreeSet::new();
     for part in content {
         match text(part, "type")? {
-            "text" => parts.push(text(part, "text")?),
+            "text" => parts.push(text(part, "text")?.to_owned()),
             "image" | "local_image" | "audio" | "local_audio" => media = true,
-            // A selected skill path or connector mention needs a separately
-            // authorized exact-target resolver. Do not reduce it to a possibly
-            // different same-name roster entry or follow its embedded path.
-            "skill" | "mention" => return Err(CodexError::UnsupportedRecord),
+            "skill" => {
+                if skill_selections.len() >= crate::limits::MAX_EXPLICIT_REQUESTS.max() {
+                    return Err(CodexError::LimitExceeded);
+                }
+                let name = text(part, "name")?;
+                let path = text(part, "path")?;
+                if name.len() > crate::identity::MAX_ID_BYTES
+                    || path.len() > crate::privacy::MAX_ROOT_BYTES
+                {
+                    return Err(CodexError::LimitExceeded);
+                }
+                InvocationName::new(name).map_err(|_| CodexError::InvalidField)?;
+                // Check only the lexical target. Resolving a symlink or reading
+                // the target here would turn untrusted input into authority.
+                if !path.starts_with('/')
+                    || !path.ends_with("/SKILL.md")
+                    || path.chars().any(char::is_control)
+                    || path
+                        .split('/')
+                        .skip(1)
+                        .any(|component| component.is_empty() || matches!(component, "." | ".."))
+                {
+                    return Err(CodexError::InvalidField);
+                }
+                if !selected_paths.insert(path) {
+                    return Err(CodexError::InvalidIdentity);
+                }
+                skill_selections.push(CodexSkillSelection {
+                    event_id: event_id.clone(),
+                    name: PrivateText::new(name),
+                    path: LocalPath::new(Path::new(path).to_owned()),
+                });
+                // Faithfully describe the user action, including a skill-only
+                // request, without creating a name-based directive. Exact path
+                // resolution remains mandatory and the private path never
+                // enters normalized or provider prose.
+                parts.push(format!(
+                    "Selected skill: {}",
+                    serde_json::to_string(name).expect("string encoding")
+                ));
+            }
+            // A connector/plugin mention is not a skill selection. Its own
+            // target semantics require a separate adapter contract.
+            "mention" => return Err(CodexError::UnsupportedRecord),
             _ => return Err(CodexError::UnsupportedRecord),
         }
     }
-    Ok((parts.join("\n"), media))
+    Ok(PaginatedUserContent {
+        text: parts.join("\n"),
+        media,
+        skill_selections,
+    })
 }
 
 type PaginatedEvent = (Role, EventKind, PrivateText, Option<ToolEvent>);

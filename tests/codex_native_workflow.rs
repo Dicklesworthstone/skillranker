@@ -411,7 +411,7 @@ fn exact_mcp_receipt_upgrades_one_attempted_observation_without_fabricating_gene
     assert_eq!(attempted[0].2, "attempted");
     assert!(attempted[0].1.starts_with("native:"));
     assert!(attempted[0].1.contains("codex"));
-    assert!(attempted[0].1.contains("rollout-jsonl-2"));
+    assert!(attempted[0].1.contains("rollout-jsonl-3"));
     assert!(!fixture.preview(&[])["provider_request"].is_null());
 
     // Matching output bytes alone, another tool's receipt, changed arguments,
@@ -713,6 +713,194 @@ fn paginated_base(fixture: &Fixture) -> Vec<Value> {
     rows
 }
 
+fn selected_skill(fixture: &Fixture) -> Value {
+    json!({
+        "type": "skill",
+        "name": SKILL_TOOL,
+        "path": fixture.workspace.join(format!("skills/{SKILL_TOOL}/SKILL.md"))
+    })
+}
+
+#[test]
+fn native_skill_picker_resolves_locally_without_provider_or_load_observation() {
+    let fixture = Fixture::new();
+    let mut rows = paginated_base(&fixture);
+    rows[2]["payload"]["item"]["content"] = json!([selected_skill(&fixture)]);
+    fixture.write(&rows);
+    let explicit = fixture.rank(&["--offline", "--no-persist"]);
+    assert_eq!(explicit["decision"], "explicit", "{explicit}");
+    assert_eq!(explicit["skills"].as_array().unwrap().len(), 1);
+    assert_eq!(explicit["skills"][0]["invocation_name"], SKILL_TOOL);
+    assert_eq!(explicit["skills"][0]["invocation_kind"], "agent");
+    assert!(explicit["skills"][0]["fits"].is_null());
+    assert_eq!(explicit["usage"]["http_attempts"], 0);
+    assert_eq!(fixture.counts(), (0, 0, 0));
+
+    rows.push(rows[2].clone());
+    fixture.write(&rows);
+    let duplicate = fixture.rank(&["--offline", "--no-persist", "--require-skill", SKILL_TOOL]);
+    assert_eq!(duplicate["decision"], "explicit");
+    assert_eq!(duplicate["skills"].as_array().unwrap().len(), 1);
+    assert_eq!(duplicate["event_id"], explicit["event_id"]);
+
+    fixture.observe(&[]);
+    assert!(fixture.observations().is_empty(), "selection is not a load");
+}
+
+#[test]
+fn native_skill_picker_does_not_fall_back_to_a_matching_name_or_another_file() {
+    let fixture = Fixture::new();
+    let valid = selected_skill(&fixture);
+    for variant in ["foreign-path", "wrong-name", "mixed"] {
+        let mut rows = paginated_base(&fixture);
+        let mut selected = valid.clone();
+        if variant == "wrong-name" {
+            selected["name"] = json!("other-skill");
+        } else {
+            selected["path"] = json!(fixture.root.join("PRIVATE_UNAUTHORIZED/SKILL.md"));
+        }
+        rows[2]["payload"]["item"]["content"] = if variant == "mixed" {
+            json!([valid.clone(), selected])
+        } else {
+            json!([selected])
+        };
+        fixture.write(&rows);
+        let output = fixture.run(&[
+            "rank",
+            "--transcript",
+            "rollout.jsonl",
+            "--harness",
+            "codex",
+            "--roster",
+            "codex-roster.json",
+            "--offline",
+            "--no-persist",
+            "--json",
+        ]);
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(5), "{variant}: {value}");
+        assert_eq!(value["decision"], "unavailable");
+        assert_eq!(value["error"]["kind"], "explicit-resolution");
+        assert_eq!(value["skills"], json!([]));
+        assert!(!value.to_string().contains("PRIVATE_UNAUTHORIZED"));
+        assert_eq!(fixture.counts(), (0, 0, 0));
+    }
+}
+
+#[test]
+fn native_skill_picker_respects_manual_only_and_explicit_exclusions() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.workspace.join(format!("skills/{SKILL_TOOL}/SKILL.md")),
+        format!("---\nname: {SKILL_TOOL}\ndescription: Review changes\ndisable-model-invocation: true\n---\nReview procedure.\n"),
+    ).unwrap();
+    let mut rows = paginated_base(&fixture);
+    rows[2]["payload"]["item"]["content"] = json!([selected_skill(&fixture)]);
+    fixture.write(&rows);
+    let explicit = fixture.rank(&["--offline", "--no-persist"]);
+    assert_eq!(explicit["decision"], "explicit");
+    assert_eq!(explicit["skills"][0]["manual_only"], true);
+    assert_eq!(explicit["skills"][0]["invocation_kind"], "manual-only");
+    assert!(explicit["skills"][0]["path"].is_null());
+    assert_eq!(explicit["usage"]["http_attempts"], 0);
+
+    rows[2]["payload"]["item"]["content"] = json!([
+        {"type":"text", "text":format!("Do not use skill {SKILL_TOOL}"), "text_elements":[]},
+        selected_skill(&fixture)
+    ]);
+    fixture.write(&rows);
+    let output = fixture.run(&[
+        "rank",
+        "--transcript",
+        "rollout.jsonl",
+        "--harness",
+        "codex",
+        "--roster",
+        "codex-roster.json",
+        "--offline",
+        "--no-persist",
+        "--json",
+    ]);
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(5), "{value}");
+    assert_eq!(value["error"]["kind"], "explicit-resolution");
+    assert_eq!(value["skills"], json!([]));
+    assert_eq!(fixture.counts(), (0, 0, 0));
+}
+
+#[test]
+fn unresolved_native_selections_share_the_cli_reference_limit() {
+    let fixture = Fixture::new();
+    let mut rows = paginated_base(&fixture);
+    rows[2]["payload"]["item"]["content"] = Value::Array(
+        (0..32)
+            .map(|index| {
+                json!({
+                    "type":"skill", "name":format!("missing-{index}"),
+                    "path":fixture.root.join(format!("unlisted/{index}/SKILL.md"))
+                })
+            })
+            .collect(),
+    );
+    fixture.write(&rows);
+    let output = fixture.run(&[
+        "rank",
+        "--transcript",
+        "rollout.jsonl",
+        "--harness",
+        "codex",
+        "--roster",
+        "codex-roster.json",
+        "--require-skill",
+        SKILL_TOOL,
+        "--offline",
+        "--no-persist",
+        "--json",
+    ]);
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(2), "{value}");
+    assert_eq!(value["error"]["kind"], "invalid-usage");
+    assert_eq!(fixture.counts(), (0, 0, 0));
+}
+
+#[test]
+fn native_skill_picker_follows_the_continuation_anchor_but_not_a_new_task() {
+    let fixture = Fixture::new();
+    let mut rows = paginated_base(&fixture);
+    rows[2]["payload"]["item"]["content"] = json!([
+        {"type":"text", "text":PROMPT, "text_elements":[]}, selected_skill(&fixture)
+    ]);
+    rows.push(record(
+        "event_msg",
+        json!({
+            "type":"task_started", "turn_id":"turn-2", "root_turn_id":"turn-2"
+        }),
+    ));
+    rows.push(paginated_user("turn-2", "user-2", "continue"));
+    fixture.write(&rows);
+    let continuation = fixture.rank(&["--offline", "--no-persist"]);
+    assert_eq!(continuation["decision"], "explicit", "{continuation}");
+    assert_eq!(continuation["skills"][0]["invocation_name"], SKILL_TOOL);
+    assert_eq!(continuation["usage"]["http_attempts"], 0);
+
+    rows.push(record(
+        "event_msg",
+        json!({
+            "type":"task_started", "turn_id":"turn-3", "root_turn_id":"turn-3"
+        }),
+    ));
+    rows.push(paginated_user(
+        "turn-3",
+        "user-3",
+        "Explain the release architecture.",
+    ));
+    fixture.write(&rows);
+    let preview = fixture.preview(&[]);
+    assert!(!preview["provider_request"].is_null(), "{preview}");
+    assert_ne!(preview["local_decision"]["decision"], "explicit");
+    assert_eq!(fixture.counts(), (0, 0, 0));
+}
+
 fn paginated_skill(turn: &str, status: &str, body: Option<&str>) -> Value {
     paginated_item(
         turn,
@@ -751,7 +939,12 @@ fn paginated_cli_preserves_canonical_request_assistant_evidence_and_native_capab
 
     let capability = fixture.ok(&["capabilities", "--json"]);
     let input = &capability["native_transcript_inputs"]["codex"];
-    assert_eq!(input["source_contract"], "rollout-jsonl-2");
+    assert_eq!(input["source_contract"], "rollout-jsonl-3");
+    assert_eq!(input["structured_skill_selections"]["implemented"], true);
+    assert_eq!(
+        input["structured_skill_selections"]["generic_mentions"],
+        false
+    );
     assert_eq!(input["history_modes"], json!(["legacy", "paginated"]));
     assert_eq!(input["hooks"], false);
     assert_eq!(input["installed_harness_qualified"], false);

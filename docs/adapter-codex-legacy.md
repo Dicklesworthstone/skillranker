@@ -3,7 +3,7 @@
 `--harness codex --transcript ROLLOUT.jsonl` selects an explicit, self-contained
 Codex legacy or paginated root rollout. Ranking and observation require an
 explicit file-backed roster and the independently selected workspace. This is
-the manual input contract `rollout-jsonl-2` on Unix platforms.
+the manual input contract `rollout-jsonl-3` on Unix platforms.
 
 ## Configure and supply the roster
 
@@ -81,6 +81,7 @@ or fixture text.
 | [history/src/rollout_payload.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/history/src/rollout_payload.rs) | Persisted rollout envelopes and payloads |
 | [rollout/src/policy.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/rollout/src/policy.rs) | Canonical legacy events, paginated item completions, and durable tool persistence |
 | [protocol/src/models.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/protocol/src/models.rs) and [items.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/protocol/src/items.rs) | Response items, content blocks, tool calls, and serialized outputs |
+| [protocol/src/user_input.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/protocol/src/user_input.rs) | Canonical typed skill selections with a name and exact `SKILL.md` path; distinct connector/plugin mentions |
 | [core/src/context_manager/history.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/core/src/context_manager/history.rs) and [session/rollout_reconstruction.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/core/src/session/rollout_reconstruction.rs) | Effective history and compaction reconstruction |
 | [rollback.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/thread-store/src/local/rollout_migration/rollback.rs) and [rollback_plan.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/thread-store/src/local/rollout_migration/rollback_plan.rs) | User-turn rollback boundaries and paired legacy representations |
 | [thread_history_projection.rs](https://github.com/openai/codex/blob/f7184ab8493eee998df5920d8f27d4c204e04536/codex-rs/app-server-protocol/src/protocol/thread_history_projection.rs) | Canonical paginated turn and item projection |
@@ -121,8 +122,8 @@ are refused. A separate source marker makes appended late completions visible
 to ranking identity even when their logical item belongs to an older turn.
 
 Ordinary appends preserve existing event IDs. Native session storage includes
-workspace, adapter, contract version, and source session. Version-1 rows remain
-historical; the version-2 reader uses its own observation and session namespace.
+workspace, adapter, contract version, and source session. Earlier-version rows remain
+historical; the version-3 reader uses its own observation and session namespace.
 Ranking additionally binds the current user, selected leaf, derived branch, and
 context epoch. Codex identities cannot collide with Claude or normalized imports.
 
@@ -157,6 +158,37 @@ completion from an older turn cannot revive old loaded-reference proof. A new
 turn explicitly started after the checkpoint can establish fresh tool evidence.
 
 ## Tool evidence and observation
+
+### User-selected skills
+
+A paginated `UserMessage` can contain a typed `skill` selection, including a
+message consisting only of that selection. The reader preserves its name,
+exact absolute `SKILL.md` path, and canonical user-event identity. It does not
+open or canonicalize the path. The normalized text describes the selection with
+a quoted name; private selected paths never enter provider context.
+
+Ranking resolves selections from the current request, or from its proven task
+anchor when the current request is a terse continuation. A new substantive task
+does not inherit an earlier task's picker selections. The selected file and
+invocation must both match the independently authorized supplied roster. There
+is no same-name fallback to another file. Declared aliases retain their actual
+binding restrictions after physical-file deduplication.
+
+Successful selection returns the existing local `explicit` decision without a
+Jev request, including in offline mode. Missing, mismatched, shadowed, ambiguous,
+or forbidden selections produce `unavailable / explicit-resolution` (exit 5).
+Multiple selections resolve together: one failure withholds the entire result.
+User exclusions still conflict with required selections, and manual-only skills
+remain manual-only references without actionable file paths. Current content,
+roster precedence, and restrictions are revalidated before publication.
+
+Each user item permits at most 32 distinct selected file paths; malformed paths,
+duplicate paths, and excess selections are refused before roster resolution.
+Selections are user requirements, not successful-load evidence. `observe` may
+process these transcripts but never records a load merely because a skill was
+selected. Compaction retires selections with their old user messages while
+preserving the current request's selection. Generic `mention` blocks remain
+unsupported because connector and plugin targets have separate semantics.
 
 ### Legacy response items
 
@@ -198,8 +230,8 @@ The reader retains canonical user text, agent messages, plans, command execution
 dynamic and MCP tool calls, file changes, and web-search context. Native tool
 namespaces and explicit terminal statuses determine successful versus attempted
 loads. Thinking and hook payloads are omitted, and image-only context is marked
-as omitted. Structured native user `Skill` and `Mention` selections are refused:
-their exact selected paths require their own roster-visibility contract.
+as omitted. Structured native user `Skill` selections use the exact supplied-roster
+resolution above; generic `Mention` blocks remain refused.
 
 A canonical tool result is a durable UI snapshot. It can establish successful
 execution, but its full body need not equal the bytes actually delivered into

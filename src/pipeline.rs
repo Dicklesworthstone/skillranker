@@ -62,7 +62,7 @@ use crate::replay::{
 use crate::roster::evidence::{PolicyView, RetrievalView};
 use crate::roster::explicit::{
     ExplicitResolutionRequest, ExplicitResolutionResult, ResolvedExplicitSkill,
-    resolve_explicit_requirements,
+    resolve_with_unresolved_count,
 };
 use crate::roster::resolution::{AdvisorySkill, ExactResolution, ResolvedOption, ResolvedRoster};
 use crate::roster::retrieval::{
@@ -1518,6 +1518,7 @@ async fn rank_once(
     let mut transcript_windowed = false;
     let mut transcript_gaps = false;
     let mut native_selected_leaf = None;
+    let mut native_skill_selections = Vec::new();
     let mut native_resolved_branch: Option<crate::context::ActiveBranch> = None;
     let mut normalized_context = match source_selection.target() {
         SourceTarget::NormalizedFile(path) => {
@@ -1636,6 +1637,7 @@ async fn rank_once(
             }
             transcript_gaps = snapshot.missing_tool_counterpart;
             native_selected_leaf = snapshot.cursor.last_event_id;
+            native_skill_selections = snapshot.skill_selections;
             snapshot.context
         }
         SourceTarget::ClaudeTranscript(path) => {
@@ -1999,6 +2001,19 @@ async fn rank_once(
             ));
         }
     };
+    // Native picker selections bind a specific file, not just a name. Keep
+    // them private until the supplied roster is loaded; only the actual
+    // current request and its proven continuation anchor carry this authority.
+    let selected_skill_requirements: Vec<_> = native_skill_selections
+        .iter()
+        .filter(|selection| {
+            Some(&selection.event_id) == normalized_context.current_request.event_id.as_ref()
+                || Some(&selection.event_id)
+                    == anchor_res
+                        .anchor()
+                        .and_then(|anchor| anchor.source_event_id.as_ref())
+        })
+        .collect();
     let has_history = normalized_context
         .events
         .iter()
@@ -2093,6 +2108,7 @@ async fn rank_once(
     // Local explicit resolution never needs a Git probe. The anchor already
     // parsed the full current prompt and active history before redaction.
     let needs_explicit = !explicit_directives.is_empty()
+        || !selected_skill_requirements.is_empty()
         || anchor_res.anchor().is_some_and(|anchor| {
             anchor.directives.iter().any(|directive| {
                 directive.kind == crate::context::anchor::AnchorDirectiveKind::Require
@@ -2168,22 +2184,57 @@ async fn rank_once(
     // 5. Explicit directives resolve locally, bypassing Jev and Quill. The
     // resolver runs even without a positive request: exclusions from the prompt,
     // earlier turns and configuration restrict the advisory candidates.
+    let mut selected_ids = Vec::new();
+    let mut selected_unresolved = Vec::new();
+    for selection in selected_skill_requirements {
+        use crate::roster::explicit::UnresolvedReason;
+        use crate::roster::resolution::ExactResolution;
+        let resolution = roster.exact_file(selection.path.as_path(), selection.name.as_str());
+        let reason = match resolution {
+            ExactResolution::Resolved { id, .. } => {
+                selected_ids.push(id.clone());
+                continue;
+            }
+            ExactResolution::Missing => UnresolvedReason::Missing,
+            ExactResolution::Ambiguous => UnresolvedReason::Ambiguous,
+            ExactResolution::Shadowed => UnresolvedReason::Shadowed,
+            ExactResolution::Unverified => UnresolvedReason::Unverified,
+            ExactResolution::Forbidden => UnresolvedReason::Forbidden,
+        };
+        selected_unresolved.push(crate::roster::explicit::UnresolvedRecord {
+            target: selection.name.as_str().to_owned(),
+            reason,
+            diagnostic: "The selected skill file is not an available exact roster binding".into(),
+        });
+    }
+    selected_ids.extend(normalized_context.explicit_skill_references.iter().cloned());
     let explicit_req = ExplicitResolutionRequest {
         cli_required_skills: explicit_directives
             .iter()
             .map(|id| id.as_str().to_string())
             .collect(),
         cli_excluded_skills: explicit_exclusions,
-        context_skill_references: normalized_context.explicit_skill_references.clone(),
+        context_skill_references: selected_ids,
         context_excluded_skills: Vec::new(),
         user_prompt: Some(normalized_context.current_request.text.as_str().to_string()),
     };
-    let explicit_result = resolve_explicit_requirements(&explicit_req, &roster).map_err(|e| {
-        failure(
-            ErrorKind::InvalidUsage,
-            format!("Explicit resolution error: {e}"),
-        )
-    })?;
+    let mut explicit_result =
+        resolve_with_unresolved_count(&explicit_req, &roster, selected_unresolved.len()).map_err(
+            |e| {
+                failure(
+                    ErrorKind::InvalidUsage,
+                    format!("Explicit resolution error: {e}"),
+                )
+            },
+        )?;
+    if !selected_unresolved.is_empty() {
+        if let ExplicitResolutionResult::Unavailable { unresolved } = explicit_result {
+            selected_unresolved.extend(unresolved);
+        }
+        explicit_result = ExplicitResolutionResult::Unavailable {
+            unresolved: selected_unresolved,
+        };
+    }
 
     let mut excluded_skills = BTreeSet::new();
     match explicit_result {

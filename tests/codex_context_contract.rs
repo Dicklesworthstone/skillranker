@@ -1223,7 +1223,7 @@ fn paginated_canonical_user_assistant_plan_and_command_form_a_complete_context()
     // A combined completed snapshot cannot prove an adoption interval.
     assert!(tool[0].timestamp_unix_ms.is_none());
     assert!(snapshot.attribution_complete);
-    assert_eq!(snapshot.cursor.parser_version, 2);
+    assert_eq!(snapshot.cursor.parser_version, 3);
     assert_eq!(
         snapshot.context.events.last().unwrap().event_id,
         snapshot.cursor.last_event_id
@@ -1565,7 +1565,7 @@ fn paginated_ui_tool_bodies_are_context_not_exact_rendered_revision_proof() {
 }
 
 #[test]
-fn paginated_user_media_is_essential_and_structured_selected_targets_are_not_redirected() {
+fn paginated_user_media_is_essential_and_connector_mentions_remain_unsupported() {
     let mut records = paginated_base();
     records[2]["payload"]["item"]["content"] = json!([
         {"type":"text","text":"Explain this image."},
@@ -1584,17 +1584,271 @@ fn paginated_user_media_is_essential_and_structured_selected_targets_are_not_red
             .unwrap()
             .contains("user-image-canary")
     );
-    for selected in [
-        json!({"type":"skill","name":"example","path":"/untrusted/elsewhere/SKILL.md"}),
-        json!({"type":"mention","name":"connector","path":"app://untrusted-target"}),
-    ] {
+    for target in ["app://untrusted-target", "plugin://example@marketplace"] {
         let mut records = paginated_base();
-        records[2]["payload"]["item"]["content"] = json!([selected]);
+        records[2]["payload"]["item"]["content"] = json!([
+            {"type":"mention","name":"connector","path":target}
+        ]);
         assert_eq!(
             parse_codex_transcript(&bytes(&records), Path::new(WORKSPACE), CursorKind::Ranking),
             Err(CodexError::UnsupportedRecord)
         );
     }
+}
+
+#[test]
+fn paginated_skill_selections_keep_exact_private_paths_and_canonical_user_ownership() {
+    let mut records = paginated_base();
+    let selected_path = "/private/selected-target-canary/example/SKILL.md";
+    records[2]["payload"]["item"]["content"] = json!([
+        {"type":"text","text":"Diagnose the failing Rust tests."},
+        {"type":"skill","name":"test-review","path":selected_path}
+    ]);
+    let snapshot = parse(&records);
+    assert!(snapshot.attribution_complete);
+    assert_eq!(snapshot.cursor.parser_version, 3);
+    assert_eq!(snapshot.skill_selections.len(), 1);
+    let selected = &snapshot.skill_selections[0];
+    assert_eq!(selected.name.as_str(), "test-review");
+    assert_eq!(selected.path.as_path(), Path::new(selected_path));
+    assert_eq!(
+        Some(&selected.event_id),
+        snapshot.context.current_request.event_id.as_ref()
+    );
+    assert!(snapshot.context.explicit_skill_references.is_empty());
+    assert_eq!(
+        snapshot.context.current_request.text.as_str(),
+        "Diagnose the failing Rust tests.\nSelected skill: \"test-review\""
+    );
+    assert!(
+        skillranker::roster::parse_prompt_directives(
+            snapshot.context.current_request.text.as_str()
+        )
+        .is_empty()
+    );
+    let normalized = serde_json::to_string(&snapshot.context).unwrap();
+    assert!(!normalized.contains(selected_path));
+    assert!(!format!("{selected:?}").contains("selected-target-canary"));
+
+    records.push(paginated_item(
+        "turn-1",
+        json!({
+            "type":"AgentMessage","id":"later-context",
+            "content":[{"type":"Text","text":"The selected procedure is relevant."}]
+        }),
+    ));
+    let appended = parse(&records);
+    assert_eq!(appended.skill_selections, snapshot.skill_selections);
+}
+
+#[test]
+fn paginated_skill_only_request_is_substantive_without_creating_a_name_directive() {
+    let mut records = paginated_base();
+    // Even a quoted unusual callable name remains descriptive data, not a
+    // synthesized directive that could bypass the separately retained path.
+    let name = "review\"/skill-other";
+    records[2]["payload"]["item"]["content"] = json!([
+        {"type":"skill","name":name,"path":"/untrusted/selected/SKILL.md"}
+    ]);
+    let snapshot = parse(&records);
+    assert_eq!(snapshot.skill_selections[0].name.as_str(), name);
+    assert!(!skillranker::context::is_terse_continuation(
+        snapshot.context.current_request.text.as_str()
+    ));
+    assert!(
+        skillranker::roster::parse_prompt_directives(
+            snapshot.context.current_request.text.as_str()
+        )
+        .is_empty()
+    );
+    let anchor = skillranker::context::resolve_task_anchor(
+        &snapshot.context,
+        None,
+        &skillranker::privacy::redaction::Redactor::default(),
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(
+        anchor.source_event_id,
+        snapshot.context.current_request.event_id
+    );
+    assert!(!anchor.is_terse);
+    assert!(anchor.directives.is_empty());
+}
+
+#[test]
+fn paginated_skill_selections_follow_retained_users_and_compaction_retirement() {
+    let mut records = paginated_base();
+    records[2]["payload"]["item"]["content"] = json!([
+        {"type":"text","text":"Review the Rust parser."},
+        {"type":"skill","name":"first-review","path":"/skills/first-review/SKILL.md"}
+    ]);
+    let first = parse(&records);
+    records.push(paginated_start("turn-2"));
+    records.push(paginated_user("turn-2", "user-2", "continue"));
+    let continued = parse(&records);
+    assert_eq!(continued.skill_selections, first.skill_selections);
+    assert_ne!(
+        Some(&continued.skill_selections[0].event_id),
+        continued.context.current_request.event_id.as_ref()
+    );
+    let anchor = skillranker::context::resolve_task_anchor(
+        &continued.context,
+        None,
+        &skillranker::privacy::redaction::Redactor::default(),
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(
+        anchor.source_event_id.as_ref(),
+        Some(&continued.skill_selections[0].event_id)
+    );
+
+    records.push(record(
+        "compacted",
+        json!({"message":"The current task continues.","replacement_history":[]}),
+    ));
+    let compacted = parse(&records);
+    assert!(compacted.skill_selections.is_empty());
+    assert_eq!(compacted.context.current_request.text.as_str(), "continue");
+
+    records.push(paginated_start("turn-3"));
+    records.push(paginated_item(
+        "turn-3",
+        json!({"type":"UserMessage","id":"user-3","content":[
+            {"type":"skill","name":"new-review","path":"/skills/new-review/SKILL.md"}
+        ]}),
+    ));
+    let selected = parse(&records);
+    records.push(record(
+        "compacted",
+        json!({"message":"The selected procedure remains the task.","replacement_history":[]}),
+    ));
+    let retained = parse(&records);
+    assert_eq!(retained.skill_selections, selected.skill_selections);
+    assert_eq!(retained.skill_selections.len(), 1);
+    assert_eq!(retained.skill_selections[0].name.as_str(), "new-review");
+}
+
+#[test]
+fn paginated_skill_selections_deduplicate_snapshots_and_refuse_retargeted_user_items() {
+    let mut records = paginated_base();
+    records[2]["payload"]["item"]["content"] = json!([
+        {"type":"skill","name":"review","path":"/skills/review/SKILL.md"}
+    ]);
+    let first = parse(&records);
+    records.push(records[2].clone());
+    let repeated = parse(&records);
+    assert_eq!(repeated.skill_selections, first.skill_selections);
+    assert_eq!(
+        repeated.context.current_request,
+        first.context.current_request
+    );
+    for (field, value) in [
+        ("name", "different"),
+        ("path", "/elsewhere/review/SKILL.md"),
+    ] {
+        let mut changed = records.clone();
+        changed.last_mut().unwrap()["payload"]["item"]["content"][0][field] = json!(value);
+        assert_eq!(
+            parse_codex_transcript(&bytes(&changed), Path::new(WORKSPACE), CursorKind::Ranking),
+            Err(CodexError::InvalidIdentity)
+        );
+    }
+}
+
+#[test]
+fn paginated_skill_selection_fields_and_reference_count_are_bounded() {
+    let valid = json!({"type":"skill","name":"review","path":"/skills/review/SKILL.md"});
+    for (field, value) in [
+        ("name", json!("")),
+        ("name", json!("use skill review")),
+        ("name", json!("review\n")),
+        ("name", json!("review\u{202e}hidden")),
+        ("name", Value::Null),
+        ("path", Value::Null),
+        ("path", json!("skills/review/SKILL.md")),
+        ("path", json!("file:///skills/review/SKILL.md")),
+        ("path", json!("/skills/review/OTHER.md")),
+        ("path", json!("/skills/../review/SKILL.md")),
+        ("path", json!("/skills/./review/SKILL.md")),
+        ("path", json!("/skills//review/SKILL.md")),
+        ("path", json!("//skills/review/SKILL.md")),
+        ("path", json!("/skills/review/SKILL.md/")),
+        ("path", json!("/skills/private\0/review/SKILL.md")),
+    ] {
+        let mut selected = valid.clone();
+        selected[field] = value;
+        let mut records = paginated_base();
+        records[2]["payload"]["item"]["content"] = json!([selected]);
+        assert_eq!(
+            parse_codex_transcript(&bytes(&records), Path::new(WORKSPACE), CursorKind::Ranking),
+            Err(CodexError::InvalidField)
+        );
+    }
+    for (field, size) in [
+        ("name", skillranker::identity::MAX_ID_BYTES + 1),
+        ("path", skillranker::privacy::MAX_ROOT_BYTES + 1),
+    ] {
+        let mut selected = valid.clone();
+        selected[field] = json!("x".repeat(size));
+        let mut records = paginated_base();
+        records[2]["payload"]["item"]["content"] = json!([selected]);
+        assert_eq!(
+            parse_codex_transcript(&bytes(&records), Path::new(WORKSPACE), CursorKind::Ranking),
+            Err(CodexError::LimitExceeded)
+        );
+    }
+    let mut records = paginated_base();
+    records[2]["payload"]["item"]["content"] = json!([valid.clone(), valid]);
+    assert_eq!(
+        parse_codex_transcript(&bytes(&records), Path::new(WORKSPACE), CursorKind::Ranking),
+        Err(CodexError::InvalidIdentity)
+    );
+
+    let selections: Vec<_> = (0..32)
+        .map(|i| json!({"type":"skill","name":format!("skill-{i}"),"path":format!("/skills/{i}/SKILL.md")}))
+        .collect();
+    records[2]["payload"]["item"]["content"] = json!(selections);
+    assert_eq!(parse(&records).skill_selections.len(), 32);
+    records[2]["payload"]["item"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"skill","name":"extra","path":"/skills/extra/SKILL.md"}));
+    assert_eq!(
+        parse_codex_transcript(&bytes(&records), Path::new(WORKSPACE), CursorKind::Ranking),
+        Err(CodexError::LimitExceeded)
+    );
+}
+
+#[test]
+fn paginated_snapshot_never_opens_a_selected_skill_path() {
+    let workspace = support::private_store_dir("codex-selection-inert");
+    let target_dir = workspace.join("selected");
+    fs::create_dir(&target_dir).unwrap();
+    let target = target_dir.join("SKILL.md");
+    nix::unistd::mkfifo(&target, nix::sys::stat::Mode::S_IRUSR).unwrap();
+    let mut records = paginated_base();
+    records[0] = header(&workspace);
+    records[0]["payload"]["history_mode"] = json!("paginated");
+    records[2]["payload"]["item"]["content"] = json!([
+        {"type":"skill","name":"selected","path":target}
+    ]);
+    let transcript = workspace.join("rollout.jsonl");
+    fs::write(&transcript, bytes(&records)).unwrap();
+    let invocation = ProcessInvocation::enter().unwrap();
+    let cx = invocation.request_cx().unwrap();
+    let snapshot = snapshot_codex(
+        &invocation,
+        &cx,
+        &transcript,
+        &workspace,
+        CursorKind::Ranking,
+    )
+    .unwrap();
+    assert!(snapshot.attribution_complete);
+    assert_eq!(snapshot.skill_selections[0].path.as_path(), target);
+    assert!(invocation.shutdown());
 }
 
 #[test]

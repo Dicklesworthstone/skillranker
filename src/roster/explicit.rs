@@ -502,6 +502,17 @@ pub fn resolve_explicit_requirements(
     request: &ExplicitResolutionRequest,
     roster: &ResolvedRoster,
 ) -> Result<ExplicitResolutionResult, ExplicitResolutionError> {
+    resolve_with_unresolved_count(request, roster, 0)
+}
+
+/// Native exact-file requirements that failed before name/ID resolution still
+/// consume the same invocation-wide reference budget. Their diagnostics remain
+/// with the caller; an unavailable target must not evade the input limit.
+pub(crate) fn resolve_with_unresolved_count(
+    request: &ExplicitResolutionRequest,
+    roster: &ResolvedRoster,
+    unresolved_count: usize,
+) -> Result<ExplicitResolutionResult, ExplicitResolutionError> {
     // 1. Validate prompt input bounds before parsing
     if let Some(prompt) = &request.user_prompt {
         let bytes = prompt.len();
@@ -562,9 +573,10 @@ pub fn resolve_explicit_requirements(
 
     // 5. Enforce 32-reference maximum limit BEFORE resolution
     let max_allowed = MAX_EXPLICIT_REQUESTS.max();
-    if positive_targets.len() > max_allowed {
+    let reference_count = positive_targets.len().saturating_add(unresolved_count);
+    if reference_count > max_allowed {
         return Err(ExplicitResolutionError::TooManyExplicitReferences {
-            count: positive_targets.len(),
+            count: reference_count,
             limit: max_allowed,
         });
     }

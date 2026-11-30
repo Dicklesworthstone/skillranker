@@ -129,6 +129,89 @@ fn actual_claude_roots_resolve_personal_winner_and_directory_invocation() {
     );
     assert!(runtime.shutdown());
 }
+
+#[test]
+fn exact_file_selection_cannot_substitute_a_same_name_winner_or_display_name() {
+    let root = tree();
+    let home = tree();
+    let project = write(
+        &root,
+        ".claude/skills/review/SKILL.md",
+        "---\nname: Display Review\ndescription: project\n---\nbody",
+    );
+    let personal = write(
+        &home,
+        ".claude/skills/review/SKILL.md",
+        "---\nname: Display Review\ndescription: personal\n---\nbody",
+    );
+    let (clock, runtime, cx) = invocation();
+    let plan = claude_code_plan(&root, Some(&home), verified()).unwrap();
+    let roster = resolve_claude_plan(&plan, &BTreeMap::new(), &cx, &clock).unwrap();
+    assert_eq!(
+        roster.exact_file(&project, "review"),
+        ExactResolution::Shadowed
+    );
+    assert!(matches!(
+        roster.exact_file(&personal, "review"),
+        ExactResolution::Resolved {
+            kind: InvocationKind::Agent,
+            ..
+        }
+    ));
+    for (path, name) in [
+        (personal.as_path(), "Display Review"),
+        (project.parent().unwrap(), "review"),
+        (Path::new("review/SKILL.md"), "review"),
+        (Path::new("/unread-selected-file/SKILL.md"), "review"),
+    ] {
+        assert_eq!(roster.exact_file(path, name), ExactResolution::Missing);
+    }
+    assert!(runtime.shutdown());
+}
+
+#[test]
+fn exact_file_selection_preserves_a_deduplicated_alias_and_its_restrictions() {
+    let root = tree();
+    let first = write(
+        &root,
+        ".claude/skills/first/SKILL.md",
+        "# Reference\n\nbody",
+    );
+    fs::create_dir_all(root.join(".claude/skills/second")).unwrap();
+    let second = root.join(".claude/skills/second/SKILL.md");
+    fs::hard_link(&first, &second).unwrap();
+    let (clock, runtime, cx) = invocation();
+    let plan = claude_code_plan(&root, None, verified()).unwrap();
+    let overrides = BTreeMap::from([(
+        "second".into(),
+        InvocationRestrictions {
+            agent_invocable: false,
+            user_invocable: true,
+        },
+    )]);
+    let roster = resolve_claude_plan(&plan, &overrides, &cx, &clock).unwrap();
+    assert_eq!(roster.skills().len(), 1);
+    assert!(matches!(
+        roster.exact_file(&first, "first"),
+        ExactResolution::Resolved {
+            kind: InvocationKind::Agent,
+            ..
+        }
+    ));
+    assert!(matches!(
+        roster.exact_file(&second, "second"),
+        ExactResolution::Resolved {
+            kind: InvocationKind::ManualOnly,
+            ..
+        }
+    ));
+    assert_eq!(
+        roster.exact_file(&root.join("unlisted/SKILL.md"), "first"),
+        ExactResolution::Missing
+    );
+    assert!(runtime.shutdown());
+}
+
 #[test]
 fn collision_requires_comparable_known_unique_precedence() {
     let root = tree();
