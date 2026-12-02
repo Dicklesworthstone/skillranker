@@ -1,10 +1,13 @@
-//! Optional FrankenTUI inspection of recorded ranking evidence.
+//! Optional FrankenTUI inspection and live ranking.
 //!
 //! The controlling terminal owns all input and rendering. Stdout is untouched
 //! until the caller publishes the returned historical reference. Refreshes are
 //! synchronous bounded local reads supplied by the caller: there is one active
 //! refresh, no detached work, no provider requests, and no three-second limit on
-//! the user's time spent inspecting the display.
+//! the user's time spent inspecting the display. Explicit live sources use the
+//! separately owned, cancellable ranking coordinator in [`live`].
+
+pub mod live;
 
 use crate::experiments::{ExperimentError, MIN_WATCH_INTERVAL_MS, TuiState, tui_session_document};
 use asupersync::runtime::{RootDrainOutcome, RuntimeBuilder};
@@ -187,13 +190,19 @@ fn display_lines(state: &TuiState, max_rows: usize, rows: usize) -> Vec<String> 
 
 /// FTUI's display-cell widths and grapheme pool preserve complete combining
 /// sequences and wide glyphs; no byte or scalar truncation can split a glyph.
+#[cfg(test)]
 fn frame(state: &TuiState, max_rows: usize, width: u16, rows: u16) -> (Buffer, GraphemePool) {
+    frame_lines(
+        &display_lines(state, max_rows, usize::from(rows)),
+        width,
+        rows,
+    )
+}
+
+fn frame_lines(lines: &[String], width: u16, rows: u16) -> (Buffer, GraphemePool) {
     let mut buffer = Buffer::new(width.max(1), rows.max(1));
     let mut pool = GraphemePool::new();
-    for (y, line) in display_lines(state, max_rows, usize::from(rows))
-        .iter()
-        .enumerate()
-    {
+    for (y, line) in lines.iter().take(usize::from(rows)).enumerate() {
         let safe = crate::output::table::sanitize_terminal_text(line);
         let mut x = 0_usize;
         for grapheme in safe.graphemes(true) {
@@ -223,12 +232,29 @@ fn render(
     max_rows: usize,
     size: (u16, u16),
 ) -> Result<(), ExperimentError> {
+    let rows = (max_rows.clamp(3, 9) as u16).min(size.1.saturating_sub(1).max(1));
+    render_lines(
+        terminal,
+        cx,
+        &display_lines(state, max_rows, usize::from(rows)),
+        max_rows,
+        size,
+    )
+}
+
+fn render_lines(
+    terminal: &mut TerminalGuard,
+    cx: &Cx,
+    lines: &[String],
+    max_rows: usize,
+    size: (u16, u16),
+) -> Result<(), ExperimentError> {
     let (columns, height) = size;
     // Leave the last column untouched so even terminals with unusual autowrap
     // rules cannot scroll a nine-row pane into the surrounding scrollback.
     let width = columns.saturating_sub(1).max(1);
     let rows = (max_rows.clamp(3, 9) as u16).min(height.saturating_sub(1).max(1));
-    let (buffer, pool) = frame(state, max_rows, width, rows);
+    let (buffer, pool) = frame_lines(lines, width, rows);
     let mut writer = TerminalWriter {
         file: &mut terminal.file,
         cx,

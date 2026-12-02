@@ -549,3 +549,48 @@ will survive the next maintenance pass are different facts.
 `retained` reports what retention still holds, and `by_skill` appears only with
 `--by-skill`. Per-skill output reports appearances, loads and labels, and deliberately
 no rate: one transcript cannot say what the agent would have done unprompted.
+
+## TUI session receipts
+
+`sr tui` emits the bounded `sr.tui.v1` session receipt after terminal restoration.
+Historical mode keeps `historical: true` and `actionable: false`; headless scripts
+do not change terminal state and report `terminal_state_restored: null`.
+
+Explicit `sr tui --live` uses `mode: "interactive-live"` and `historical: false`.
+Its default outcome has `selected_skill: null` and `actionable: false`.
+`actionable: true` and `selection_revalidated: true` require fresh local explicit
+resolution of the selected skill's exact ID, invocation name, and revision under
+the current pinned source identity and policy. Selection makes zero provider
+requests and does not execute a loader. It reports the fresh explicit decision,
+with null model score, fit, and confidence; old model estimates are not attached
+to a manual choice. A same-session new turn can preserve an otherwise valid
+local choice; a different session, agent, branch, or explicit exclusion cannot.
+
+`decision`, `reason`, `phase`, `needs_skill`, `choice_confidence`,
+`context_complete`, `freshness`, and `candidates` describe the current displayed
+generation. Missing measurements remain null. Optional `distribution` contains
+the known none probability, omitted rank mass, and wide/rerank probabilities for
+at most five displayed candidates; it does not claim a complete full-roster
+distribution. Refresh, unavailable results, and explicit selection discard stale
+advice and distribution evidence.
+
+`active_generation`, `refreshes_started`, `refreshes_completed`, and
+`discarded_generations` make refresh handling explicit. Repeated requests
+coalesce; starts remain at least 5,000 ms apart, and watch waits at least that
+interval after a completed refresh. Local selection checks are excluded from
+the ranking-refresh counts. The viewer has a user-controlled lifetime while
+each rank and selection operation gets a fresh bounded invocation deadline.
+
+`usage` sums observed `requests`, `http_attempts`, `input_tokens`,
+`output_tokens`, and `unknown_usage_attempts` across every settled ranking,
+including a discarded generation. `missing_receipts` counts absent or incomplete
+worker receipts. These totals are lower bounds whenever `complete: false`;
+missing observations are not zero-cost evaluations. Selection has network and
+persistent stores disabled and adds no model usage.
+
+`termination_reason` distinguishes selection, quit, interruption, terminal
+failure, and runtime-cleanup timeout. `terminal_state_restored` and
+`runtime_drained` report observed cleanup separately. A failed cleanup clears the
+selection and withholds actionability. `loader_executed` is always false. Live
+ranking ledger rows use channel `tui`; screen display and manual selection do
+not mark those rows as injected into an agent.

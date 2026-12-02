@@ -362,7 +362,7 @@ schemas, and optional features available in the installed build.
 | `sr doctor --json` | Inspect local configuration and readiness | `sr doctor --json` |
 | `sr doctor --config` | Explain effective non-secret values and their sources | `sr doctor --config` |
 | `sr capabilities --json` | Describe commands, schemas, features, limits, and exits | `sr capabilities --json` |
-| `sr tui` | Inspect retained historical rankings | `sr tui --keys eq --json` |
+| `sr tui` | Inspect history or rank an explicit live session with refresh/watch | `sr tui --live --context context.json --allow-network --json` |
 
 ### Hooks, feedback, and analysis
 
@@ -2321,11 +2321,69 @@ a post-turn notification is not interchangeable with a pre-turn recommendation h
 
 ## Inline TUI
 
-Inspect retained ranking evidence in an inline terminal viewer:
+Rank an explicitly selected live session or inspect retained evidence in an
+inline terminal viewer. Enable optional terminal support when building:
 
 ```bash
-# Enable optional terminal support when building from this checkout.
 cargo install --path . --locked --features tui
+sr tui --live --transcript /path/to/session.jsonl --harness claude_code --allow-network --json
+sr tui --live --context /path/to/context.json --offline --json
+```
+
+Live mode uses the same ranking pipeline, provider credentials, trusted network
+consent, cache, allowance, and privacy controls as `sr rank`. Fresh Jev requests
+require the selected provider's credential and trusted network consent; the
+offline example needs a usable local cache or an explicit skill request. Use
+`--roster`, `--require-skill`, `--no-tools`, ranking configuration flags, or
+`--no-cache` / `--no-ledger` / `--no-persist` as needed.
+
+`--live` requires a repeatable normalized context file or an explicitly named
+native Claude, Pi, or Codex transcript. The parsed source must identify a session.
+The viewer pins its workspace, producer, harness, session, agent, and branch;
+advancing turns are allowed, but a replacement session is refused before another
+provider request. Stdin, implicit source discovery, `--latest`, and Cass session
+selection are unavailable in live mode. Use a dedicated terminal or pane so the
+viewer owns its input.
+
+| Key | Live action |
+|---|---|
+| `1`–`5` | Revalidate the selected skill against the current source, roster, and explicit restrictions, then return a local reference |
+| `r` | Queue a fresh ranking and immediately invalidate old selectable rows |
+| `w` | Toggle automatic bounded refreshes |
+| `e` | Show wide/rerank probabilities, none probability, omitted mass, fit, phase, and context completeness |
+| `q` / Escape | Exit the viewer |
+
+Each ranking has a fresh invocation deadline. There is one active evaluation at a
+time; repeated refresh keys coalesce, and ranking starts stay at least five
+seconds apart. Watch waits at least five seconds after the previous evaluation
+settles. Each refresh may incur new provider usage; watch does not share a single
+one-shot request budget. The viewer itself stays open until you select or quit.
+A newer generation
+can never publish a result from an older, cancelled evaluation.
+
+Selection performs local explicit resolution with network and persistence
+disabled. It checks the exact skill ID, invocation name, and content revision
+against current policy and emits `historical: false`, `actionable: true`, and
+`selection_revalidated: true` only for a valid choice. This is a manual local
+reference; its model score and fit are null, and it never invokes a skill loader
+or shell. If the skill changed or current restrictions reject it, the viewer
+clears the old candidates and reports the reason. Quitting without a choice
+returns `selected_skill: null` and `actionable: false`.
+
+Rendering and input use the controlling terminal; the resulting JSON goes to
+stdout after terminal restoration. Quit and interruption restore terminal modes
+before cancelling and draining active work. Already started filesystem calls
+follow the same bounded local filesystem contract as `sr rank`; a failed runtime
+drain withholds any selection and is reported explicitly. The session receipt
+retains observed usage from completed and discarded refreshes. Missing receipts
+and unknown provider usage are counted, so cancellation never implies free
+requests. Screen display and selection do not mark an agent injection as delivered.
+
+### Historical inspection
+
+Without `--live`, the viewer reads retained evidence:
+
+```bash
 sr tui
 sr tui --dir /path/to/ledger --event EVENT_ID
 ```
@@ -2352,9 +2410,9 @@ ledger must contain one unambiguous retained scope. Refreshes stay in that scope
 even when other sessions become newer. Each read has a fresh bounded deadline;
 the ranking deadline does not limit how long you can inspect the viewer.
 
-Selection emits a historical reference with `historical: true` and
+Historical selection emits a reference with `historical: true` and
 `actionable: false`. It does not establish current roster membership or
-loadability. The command never executes a loader or shell, makes provider calls,
+loadability. Historical inspection never executes a loader or shell, makes provider calls,
 or marks a suggestion as delivered. Terminal rendering stays separate from
 stdout, so you can pipe the resulting JSON. The viewer restores terminal modes
 before publishing its result, including when interrupted.

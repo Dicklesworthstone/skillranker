@@ -180,7 +180,7 @@ fn all_p9_contracts_verified() {
     assert_eq!(
         tui["disposition"],
         if cfg!(all(feature = "tui", unix)) {
-            "interactive-historical-inspection"
+            "interactive-history-and-live-ranking"
         } else {
             "headless-historical-inspection"
         }

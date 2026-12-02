@@ -13,7 +13,7 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--json] [--limit N] [--cursor TOKEN]\n       sr roster --snapshot FILE | --diff FILE\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S]] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
+const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--json] [--limit N] [--cursor TOKEN]\n       sr roster --snapshot FILE | --diff FILE\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S]] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr tui --live (--context FILE | --transcript FILE --harness NAME) [--offline | --allow-network] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
 
 const EVAL_HELP: &str = "sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S]] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--json | --table]\n\nEvaluate recorded or synthetic replay batches against local or comparison policies with bounded runtime and explicit accounting.\nWith --labels, score a labeled case frame against independent judgments, optionally over a stratified sample frozen before labels are joined.\nWith --description-overlay FILE, compare digest-bound description edits against untouched files on the same judged cases, using fresh requests and the shared budget. Requires --online --allow-network --max-requests; no source files or production defaults are changed.\nWith --ranking-experiment multiview|passages, pair the default policy with bounded multi-view overflow retrieval or heading-selected rerank body excerpts. Requires --online --allow-network --max-requests. Failed attempts remain in the fixed judged cohort; incomplete pairs have no full-cohort loss delta. This evaluates one intervention without promoting it.\nWith --save-replay-evidence FILE, retain canonical primary live cases as private frozen replay JSONL at a new path. This opt-in export contains redacted request and skill prose; the report identifies missing evidence and the archive digest. Variants are excluded.\nWith --replay-evidence and --calibration-output, join independently judged labels to frozen replay evidence and publish a private schema-4 calibration artifact. The destination must not exist. Preparation uses no provider, applies no policy, and does not evaluate holdout quality; preview the artifact with sr calibrate --evaluation FILE.\n";
 
@@ -23,13 +23,130 @@ const STATS_HELP: &str = "sr stats [--since DURATION] [--by-skill] [--dir DIR] [
 
 const GAPS_HELP: &str = "sr gaps [--dir DIR] [--input FILE] [--json | --table]\n\nReport suspected coverage or retrieval gaps from retained evidence. High-need/low-fit signals require measured estimates and complete context; unknown context and prospective proposals are reported separately.\n";
 
-const TUI_HELP: &str = "sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n\nInspect retained historical rankings in the optional interactive viewer, or use --keys for a headless script. Use --event when history contains multiple sessions or branches. Keys: 1-5 select a snapshot-bound historical reference, e shows recorded evidence, q exits; the interactive viewer also supports r to reread history and w to watch at intervals of at least five seconds. Unknown measurements remain null; selection never executes a skill.\n";
+const TUI_HELP: &str = "sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr tui --live (--context FILE | --transcript FILE --harness NAME) [--roster FILE] [--require-skill ID] [--offline | --allow-network] [--no-cache] [--no-ledger] [--no-persist] [--timeout-ms MS] [--rows N] [--json]\n\nInspect retained historical rankings, or explicitly rank one session file with --live. Live mode uses the ordinary provider and trusted network-consent gates, pins the selected session and branch, and requires optional --features tui support with its own controlling terminal. Live r/watch refreshes have fresh bounded deadlines and starts at least five seconds apart. Number keys revalidate the exact current local target without another provider call; no skill is executed. Historical selection remains non-actionable. Keys: 1-5 select, r refresh, w watch, e evidence, q/Escape quit. --keys is historical-only. Terminal output and machine-readable stdout remain separate.\n";
 
 const BUDGET_HELP: &str = "sr budget [--max-attempts N --window 1h [--apply]] [--json]\n\nInspect the optional shared HTTP-attempt allowance and its accounting health, or preview and, with --apply, configure it: 1 to 10,000 admissions per fixed one-hour UTC window for each endpoint origin, across this user's local sr processes. No network request is made.\n";
 const SNOOZE_HELP: &str = "sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n\nPreview, then with --apply write, a temporary advisory snooze in the recorded event's workspace, session and agent branch. DURATION is 1m to 24h (e.g. 30m, 2h). Explicit skill requests still resolve; a snooze is not a usefulness label.\n";
 const FEEDBACK_HELP: &str = "sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n\nRecord explicit feedback or paired corrective labels for a historical ranking event.\n";
 
 const OBSERVE_HELP: &str = "sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n\nIngest session tool events, record loaded skill observations, attribute to recent emissions, and advance observation watermark.\n";
+
+fn tui_parser() -> Command {
+    let mut command = Command::new("tui")
+        .disable_help_flag(true)
+        .arg(
+            Arg::new("help")
+                .long("help")
+                .short('h')
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("live")
+                .long("live")
+                .conflicts_with_all(["dir", "event", "keys"])
+                .help("Rank an explicitly selected session file with live refresh and watch")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("dir")
+                .long("dir")
+                .value_name("DIR")
+                .help("Ledger directory containing historical ranking evidence")
+                .action(ArgAction::Set),
+        )
+        .arg(
+            Arg::new("event")
+                .long("event")
+                .value_name("EVENT_ID")
+                .help("Inspect this retained historical event")
+                .action(ArgAction::Set),
+        )
+        .arg(
+            Arg::new("keys")
+                .long("keys")
+                .value_name("KEYS")
+                .help("Headless historical inspection keys: 1-5, e, q")
+                .action(ArgAction::Set),
+        )
+        .arg(
+            Arg::new("rows")
+                .long("rows")
+                .value_name("N")
+                .help("Maximum inline row height (3 to 9, default 9)")
+                .action(ArgAction::Set),
+        )
+        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue))
+        .arg(
+            Arg::new("context")
+                .long("context")
+                .value_name("FILE")
+                .requires("live")
+                .conflicts_with("transcript")
+                .action(ArgAction::Set),
+        )
+        .arg(
+            Arg::new("transcript")
+                .long("transcript")
+                .value_name("FILE")
+                .requires_all(["live", "harness"])
+                .conflicts_with("context")
+                .action(ArgAction::Set),
+        )
+        .arg(
+            Arg::new("harness")
+                .long("harness")
+                .requires("transcript")
+                .action(ArgAction::Set),
+        )
+        .arg(
+            Arg::new("roster")
+                .long("roster")
+                .value_name("FILE")
+                .requires("live")
+                .action(ArgAction::Set),
+        )
+        .arg(
+            Arg::new("require-skill")
+                .long("require-skill")
+                .value_name("ID")
+                .requires("live")
+                .action(ArgAction::Append),
+        )
+        .arg(
+            Arg::new("offline")
+                .long("offline")
+                .requires("live")
+                .conflicts_with("allow-network")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("allow-network")
+                .long("allow-network")
+                .requires("live")
+                .conflicts_with("offline")
+                .action(ArgAction::SetTrue),
+        );
+    for flag in ["no-cache", "no-ledger", "no-persist"] {
+        command = command.arg(
+            Arg::new(flag)
+                .long(flag)
+                .requires("live")
+                .action(ArgAction::SetTrue),
+        );
+    }
+    for key in SettingKey::ALL {
+        if let Some(flag) = key.spec().cli_flag {
+            let name = flag.trim_start_matches('-');
+            let action = if matches!(name, "shadow" | "no-tools") {
+                ArgAction::SetTrue
+            } else {
+                ArgAction::Set
+            };
+            command = command.arg(Arg::new(name).long(name).requires("live").action(action));
+        }
+    }
+    command
+}
 
 fn command() -> Command {
     let mut doctor = Command::new("doctor")
@@ -1086,45 +1203,7 @@ fn command() -> Command {
                 )
                 .arg(Arg::new("table").long("table").action(ArgAction::SetTrue)),
         )
-        .subcommand(
-            Command::new("tui")
-                .disable_help_flag(true)
-                .arg(
-                    Arg::new("help")
-                        .long("help")
-                        .short('h')
-                        .action(ArgAction::SetTrue),
-                )
-                .arg(
-                    Arg::new("dir")
-                        .long("dir")
-                        .value_name("DIR")
-                        .help("Ledger directory containing historical ranking evidence")
-                        .action(ArgAction::Set),
-                )
-                .arg(
-                    Arg::new("event")
-                        .long("event")
-                        .value_name("EVENT_ID")
-                        .help("Inspect this retained event instead of requiring an unambiguous session")
-                        .action(ArgAction::Set),
-                )
-                .arg(
-                    Arg::new("keys")
-                        .long("keys")
-                        .value_name("KEYS")
-                        .help("Headless historical inspection keys: 1-5, e, q (e.g. 'eq')")
-                        .action(ArgAction::Set),
-                )
-                .arg(
-                    Arg::new("rows")
-                        .long("rows")
-                        .value_name("N")
-                        .help("Maximum inline row height (3 to 9, default 9)")
-                        .action(ArgAction::Set),
-                )
-                .arg(Arg::new("json").long("json").action(ArgAction::SetTrue)),
-        );
+        .subcommand(tui_parser());
     for planned in crate::capabilities::PLANNED_FLAGS {
         app = app.mut_subcommand(planned.command, |command| {
             command.arg(Arg::new(planned.flag).long(planned.flag).hide(true).action(
@@ -1365,7 +1444,7 @@ fn finish_invocation<T>(
 /// Drain the owned runtime before publication, retaining the accounting from a
 /// completed ranking even when cleanup exceeds its deadline. A bounded failure
 /// receipt may still be emitted; a late successful decision must lose its advice.
-fn finish_rank_invocation(
+pub(crate) fn finish_rank_invocation(
     invocation: crate::runtime::ProcessInvocation,
     outcome: Result<OutputDocument, Failure>,
     ledger_recorded: bool,
@@ -1380,7 +1459,7 @@ fn finish_rank_invocation(
     }
 }
 
-fn rank_failure_receipt(
+pub(crate) fn rank_failure_receipt(
     mut document: OutputDocument,
     failure: Failure,
     elapsed_ms: u64,
@@ -1455,7 +1534,7 @@ fn rank_failure_receipt(
 /// cleanup can replace successful advice with a timeout while retaining usage.
 /// In particular, a follower can spend its work budget waiting for its leader;
 /// do not replace that unavailable document and its usage with a preflight error.
-fn validate_rank_completion(
+pub(crate) fn validate_rank_completion(
     completed_in_time: Result<(), Failure>,
     document: &OutputDocument,
 ) -> Result<(), Failure> {
@@ -1493,7 +1572,7 @@ fn timely(clock: &EntryClock) -> Result<(), Failure> {
         .map_err(|_| (6, "timeout", "Local inspection deadline exceeded".into()))
 }
 
-fn rank_work_completed(
+pub(crate) fn rank_work_completed(
     clock: &EntryClock,
     completed_at: crate::limits::MonotonicMillis,
 ) -> Result<(), Failure> {
@@ -1994,6 +2073,121 @@ fn load_tui_state_from_ledger(
     }
 }
 
+#[cfg(all(feature = "tui", unix))]
+fn live_tui_args(matches: &clap::ArgMatches) -> Result<crate::pipeline::RankArgs, Failure> {
+    let gate = crate::effects::EffectGate::new(
+        crate::privacy::EffectFlags {
+            offline: matches.get_flag("offline"),
+            allow_network: matches.get_flag("allow-network"),
+            no_cache: matches.get_flag("no-cache"),
+            no_ledger: matches.get_flag("no-ledger"),
+            no_persist: matches.get_flag("no-persist"),
+            ..Default::default()
+        },
+        crate::effects::Scope::Rank,
+    )
+    .map_err(|conflicts| (2, "invalid-usage", conflicts[0].to_string()))?;
+    let context = matches
+        .get_one::<String>("context")
+        .map(|path| crate::roster::LocalPath::new(PathBuf::from(path)));
+    let transcript = matches
+        .get_one::<String>("transcript")
+        .map(|path| crate::roster::LocalPath::new(PathBuf::from(path)));
+    let harness = matches
+        .get_one::<String>("harness")
+        .map(|name| {
+            crate::identity::HarnessId::new(name)
+                .map_err(|_| (2, "invalid-usage", "Invalid live source harness".into()))
+        })
+        .transpose()?;
+    let require_skills = matches
+        .get_many::<String>("require-skill")
+        .into_iter()
+        .flatten()
+        .map(|id| {
+            crate::identity::SkillId::new(id).map_err(|_| {
+                (
+                    5,
+                    "unresolved-explicit",
+                    "Invalid required skill identity".into(),
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, Failure>>()?;
+    Ok(crate::pipeline::RankArgs {
+        workspace: std::env::current_dir().map_err(|_| invalid("Workspace is unavailable"))?,
+        user_config_root: user_config_root()?,
+        home: std::env::var_os("HOME")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from),
+        cache_dir: user_cache_root()?,
+        ledger_dir: None,
+        sources: rank_config_sources(Some(matches))?,
+        gate,
+        source_options: crate::context::source::SourceOptions {
+            // File selection is explicit; neither stdin nor a terminal chooser
+            // may retarget this long-lived viewer.
+            context,
+            transcript,
+            harness,
+            ..Default::default()
+        },
+        require_skills,
+        shortlist_ids: Vec::new(),
+        roster_file: matches.get_one::<String>("roster").map(PathBuf::from),
+        explain: false,
+        why_not: None,
+        cursor: None,
+        output_json: true,
+        output_table: false,
+        dry_run: false,
+        save_case: None,
+    })
+}
+
+fn live_tui_command(matches: &clap::ArgMatches, max_rows: usize) -> Result<String, Failure> {
+    let context = matches.get_one::<String>("context");
+    let transcript = matches.get_one::<String>("transcript");
+    if usize::from(context.is_some()) + usize::from(transcript.is_some()) != 1
+        || context
+            .into_iter()
+            .chain(transcript)
+            .any(|path| path.is_empty() || path == "-")
+    {
+        return Err((2, "invalid-usage",
+            "--live requires --context FILE or --transcript FILE --harness NAME; stdin and implicit session selection are unavailable".into()));
+    }
+    #[cfg(all(feature = "tui", unix))]
+    {
+        let map_error = |error: crate::experiments::ExperimentError| {
+            let kind = error.kind();
+            (kind.exit_code() as u8, kind.as_str(), error.to_string())
+        };
+        let args = live_tui_args(matches)?;
+        crate::tui::validate_terminal().map_err(map_error)?;
+        let value = crate::tui::live::run(args, max_rows).map_err(map_error)?;
+        let bytes = crate::output::encode(&value).map_err(|_| {
+            (
+                7,
+                "output-limit",
+                "Live TUI result exceeds the output limit".into(),
+            )
+        })?;
+        String::from_utf8(bytes)
+            .map_err(|_| (7, "output-limit", "Cannot encode live TUI result".into()))
+    }
+    #[cfg(not(all(feature = "tui", unix)))]
+    {
+        let _ = max_rows;
+        Err((
+            2,
+            "invalid-usage",
+            "Live ranking requires a build with --features tui and its own controlling terminal"
+                .into(),
+        ))
+    }
+}
+
 fn tui_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<String, Failure> {
     use crate::storage::ledger::inspection::InspectionQuery;
     timely(clock)?;
@@ -2014,6 +2208,9 @@ fn tui_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<String,
             "invalid-usage",
             "--rows must be an integer from 3 to 9".into(),
         ));
+    }
+    if matches.get_flag("live") {
+        return live_tui_command(matches, max_rows);
     }
     let map_error = |error: crate::experiments::ExperimentError| {
         let kind = error.kind();
@@ -6004,6 +6201,45 @@ fn environment_sources(sources: &mut ConfigSources) -> Result<(), Failure> {
     Ok(())
 }
 
+fn rank_config_sources(rank_matches: Option<&clap::ArgMatches>) -> Result<ConfigSources, Failure> {
+    let mut sources = ConfigSources::default();
+    if let Some(m) = rank_matches {
+        for key in SettingKey::ALL {
+            let Some(flag) = key.spec().cli_flag else {
+                continue;
+            };
+            let name = flag.trim_start_matches('-');
+            let value = match name {
+                "shadow" if m.get_flag(name) => Some(RawValue::String("shadow".into())),
+                "no-tools" if m.get_flag(name) => Some(RawValue::Bool(true)),
+                "shadow" | "no-tools" => None,
+                _ => m
+                    .get_one::<String>(name)
+                    .map(|text| match key.spec().kind {
+                        crate::config::ValueKind::Count { .. }
+                        | crate::config::ValueKind::Millis { .. } => text
+                            .parse()
+                            .map(RawValue::Integer)
+                            .map_err(|_| invalid("CLI count must be an integer")),
+                        crate::config::ValueKind::Unit { .. } => text
+                            .parse()
+                            .map(RawValue::Float)
+                            .map_err(|_| invalid("CLI threshold must be numeric")),
+                        _ => Ok(RawValue::String(text.clone())),
+                    })
+                    .transpose()?,
+            };
+            if let Some(value) = value {
+                sources.cli.push((key.path().into(), value));
+            }
+        }
+    }
+
+    environment_sources(&mut sources)?;
+
+    Ok(sources)
+}
+
 fn rank_command(
     clock: &EntryClock,
     rank_matches: Option<&clap::ArgMatches>,
@@ -6043,40 +6279,7 @@ fn rank_command(
         },
     )?;
 
-    let mut sources = ConfigSources::default();
-    if let Some(m) = rank_matches {
-        for key in SettingKey::ALL {
-            let Some(flag) = key.spec().cli_flag else {
-                continue;
-            };
-            let name = flag.trim_start_matches('-');
-            let value = match name {
-                "shadow" if m.get_flag(name) => Some(RawValue::String("shadow".into())),
-                "no-tools" if m.get_flag(name) => Some(RawValue::Bool(true)),
-                "shadow" | "no-tools" => None,
-                _ => m
-                    .get_one::<String>(name)
-                    .map(|text| match key.spec().kind {
-                        crate::config::ValueKind::Count { .. }
-                        | crate::config::ValueKind::Millis { .. } => text
-                            .parse()
-                            .map(RawValue::Integer)
-                            .map_err(|_| invalid("CLI count must be an integer")),
-                        crate::config::ValueKind::Unit { .. } => text
-                            .parse()
-                            .map(RawValue::Float)
-                            .map_err(|_| invalid("CLI threshold must be numeric")),
-                        _ => Ok(RawValue::String(text.clone())),
-                    })
-                    .transpose()?,
-            };
-            if let Some(value) = value {
-                sources.cli.push((key.path().into(), value));
-            }
-        }
-    }
-
-    environment_sources(&mut sources)?;
+    let sources = rank_config_sources(rank_matches)?;
 
     let workspace = std::env::current_dir().map_err(|_| invalid("Workspace is unavailable"))?;
     let user_root = user_config_root()?;

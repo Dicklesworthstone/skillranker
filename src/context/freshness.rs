@@ -1,10 +1,12 @@
-//! Publication fencing for a native transcript's captured generation.
+//! Publication fencing for a selected local context's captured generation.
 //!
 //! The witness hashes exactly the bounded complete-record bytes the adapter
 //! read. It is private, transient state, never provider input or a persisted
 //! context hash. Revalidation shares the invocation deadline and reads only
 //! those ranges plus at most one bounded appended record. An unfinished tail
 //! is not a new event; a completed append, rewrite, or replaced file is.
+//! Live normalized files instead bind every consumed byte and the exact file
+//! length: JSON objects have no deferred, unfinished-record exception.
 
 use super::jsonl::FileIdentity;
 use super::overlay::{OverlayError, PromptEcho, open_transcript};
@@ -24,13 +26,14 @@ struct CapturedRange {
     digest: [u8; 32],
 }
 
-/// Identity and bounded complete bytes captured by a native reader. Pure
+/// Identity and bounded bytes captured by an authorized local reader. Pure
 /// parsers have no filesystem witness and must not manufacture one.
 #[derive(Clone, Eq, PartialEq)]
 pub struct SourceVersion {
     identity: Option<FileIdentity>,
     ranges: Vec<CapturedRange>,
     complete_end: u64,
+    exact_file: bool,
 }
 
 impl std::fmt::Debug for SourceVersion {
@@ -45,6 +48,7 @@ impl SourceVersion {
             identity: None,
             ranges: Vec::new(),
             complete_end: 0,
+            exact_file: false,
         }
     }
 
@@ -71,6 +75,23 @@ impl SourceVersion {
             identity: Some(identity),
             ranges,
             complete_end,
+            exact_file: false,
+        }
+    }
+
+    /// Whole-object input is bound to the exact bytes and identity returned by
+    /// one authorized descriptor read, including a final line without '\n'.
+    fn captured_exact(read: &crate::authorized_read::BoundedRead) -> Self {
+        let identity = read.identity();
+        Self {
+            identity: Some(FileIdentity::new(identity.device(), identity.inode())),
+            ranges: vec![CapturedRange {
+                start: 0,
+                len: read.len(),
+                digest: *blake3::hash(read.bytes()).as_bytes(),
+            }],
+            complete_end: read.len() as u64,
+            exact_file: true,
         }
     }
 
@@ -93,6 +114,7 @@ impl SourceVersion {
         let identity = FileIdentity::from_metadata(&before);
         if self.identity.is_some_and(|expected| expected != identity)
             || before.len() < self.complete_end
+            || (self.exact_file && before.len() != self.complete_end)
         {
             return Err(FreshnessError::Changed);
         }
@@ -198,6 +220,13 @@ impl SourceFence {
             version,
             echo,
         }
+    }
+
+    /// Bind a live normalized source to the same authorized bytes the parser
+    /// consumes. Keep the caller-selected path, so retargeting a safe symlink
+    /// or replacing its file cannot be hidden by retaining the old target path.
+    pub(crate) fn exact_file(path: PathBuf, read: &crate::authorized_read::BoundedRead) -> Self {
+        Self::new(path, SourceVersion::captured_exact(read), None)
     }
 
     pub(crate) fn validate(

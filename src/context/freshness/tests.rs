@@ -75,6 +75,82 @@ fn capture(path: &Path, invocation: &ProcessInvocation) -> SourceVersion {
 }
 
 #[test]
+fn whole_file_fences_cover_unterminated_json_and_bind_the_consumed_bytes() {
+    use crate::authorized_read::{AuthorizedRoot, AuthorizedRoots};
+    for mutation in ["rewrite-before-fence", "append", "replace"] {
+        let root = directory();
+        let path = root.join("context.json");
+        let original = br#"{"task":"repair"}"#;
+        fs::write(&path, original).unwrap();
+        let read = AuthorizedRoots::single(AuthorizedRoot::open_absolute(&root).unwrap())
+            .read_bounded(
+                0,
+                Path::new("context.json"),
+                crate::limits::NORMALIZED_CONTEXT_JSON_BYTES,
+            )
+            .unwrap();
+        if mutation == "rewrite-before-fence" {
+            // Capture must attest to what the parser consumed, never whatever
+            // a second read would happen to return after a concurrent rewrite.
+            fs::write(&path, br#"{"task":"review"}"#).unwrap();
+        }
+        let fence = SourceFence::exact_file(path.clone(), &read);
+        let invocation = ProcessInvocation::from_clock(clock()).unwrap();
+        let cx = invocation.request_cx().unwrap();
+        if mutation != "rewrite-before-fence" {
+            assert_eq!(fence.validate(&invocation, &cx), Ok(()));
+        }
+        match mutation {
+            "append" => append(&path, b" "),
+            "replace" => {
+                let replacement = root.join("replacement.json");
+                fs::write(&replacement, original).unwrap();
+                fs::rename(replacement, &path).unwrap();
+            }
+            "rewrite-before-fence" => {}
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            fence.validate(&invocation, &cx),
+            Err(FreshnessError::Changed),
+            "{mutation}"
+        );
+        assert!(invocation.shutdown());
+    }
+}
+
+#[test]
+fn whole_file_fences_preserve_safe_symlink_reads_but_reject_retargeting() {
+    use crate::authorized_read::{AuthorizedRoot, AuthorizedRoots};
+    use std::os::unix::fs::symlink;
+    let root = directory();
+    let path = root.join("selected.json");
+    for target in ["original.json", "different.json"] {
+        fs::write(root.join(target), br#"{"task":"repair"}"#).unwrap();
+    }
+    symlink("original.json", &path).unwrap();
+    let read = AuthorizedRoots::single(AuthorizedRoot::open_absolute(&root).unwrap())
+        .read_bounded(
+            0,
+            Path::new("selected.json"),
+            crate::limits::NORMALIZED_CONTEXT_JSON_BYTES,
+        )
+        .unwrap();
+    let fence = SourceFence::exact_file(path.clone(), &read);
+    let invocation = ProcessInvocation::from_clock(clock()).unwrap();
+    let cx = invocation.request_cx().unwrap();
+    assert_eq!(fence.validate(&invocation, &cx), Ok(()));
+    let replacement = root.join("replacement-link.json");
+    symlink("different.json", &replacement).unwrap();
+    fs::rename(replacement, &path).unwrap();
+    assert_eq!(
+        fence.validate(&invocation, &cx),
+        Err(FreshnessError::Changed)
+    );
+    assert!(invocation.shutdown());
+}
+
+#[test]
 fn an_exhausted_publication_budget_is_a_deadline_failure() {
     let path = directory().join("session.jsonl");
     let clock = EntryClock::capture_with(

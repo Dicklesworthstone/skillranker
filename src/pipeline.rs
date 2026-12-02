@@ -200,6 +200,14 @@ pub(crate) fn read_input_file(
     path: &Path,
     limit: crate::limits::ResourceLimit,
 ) -> Result<Vec<u8>, PipelineFailure> {
+    read_input_file_snapshot(workspace, path, limit).map(|read| read.bytes().to_vec())
+}
+
+fn read_input_file_snapshot(
+    workspace: &Path,
+    path: &Path,
+    limit: crate::limits::ResourceLimit,
+) -> Result<crate::authorized_read::BoundedRead, PipelineFailure> {
     use crate::authorized_read::{AuthorizedRoot, AuthorizedRoots, ReadError};
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -218,7 +226,6 @@ pub(crate) fn read_input_file(
     let root = AuthorizedRoot::open_absolute(parent).map_err(|_| unsupported())?;
     AuthorizedRoots::single(root)
         .read_bounded(0, Path::new(name), limit)
-        .map(|read| read.bytes().to_vec())
         .map_err(|error| match error {
             ReadError::TooLarge { .. } => failure(
                 ErrorKind::OversizedInput,
@@ -244,6 +251,9 @@ struct CaseCapture {
 struct Progress {
     /// Only the ordinary CLI may resolve discovery ambiguity through its terminal.
     interactive_source_selection: bool,
+    caller: PipelineCaller,
+    /// Private scope established before a live terminal may send any request.
+    tui_scope: Option<TuiScope>,
     description_overlays: Option<crate::experiments::DescriptionOverlays>,
     ranking_experiment: Option<RankingExperiment>,
     wire_variant: crate::jev::codec::WireVariant,
@@ -465,6 +475,55 @@ pub(crate) struct PipelineOutcome {
     pub(crate) document: OutputDocument,
     pub(crate) ledger_recorded: bool,
     pub(crate) completed_at: crate::limits::MonotonicMillis,
+    #[cfg_attr(not(all(feature = "tui", unix)), allow(dead_code))]
+    pub(crate) tui_scope: Option<TuiScope>,
+}
+
+/// A terminal keeps this opaque identity in memory between refreshes. Raw
+/// workspace/session/producer identifiers never become part of its output.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TuiScope(String);
+
+/// One live terminal owns one binding for its whole lifetime. The first parsed
+/// source fixes it even if that refresh later fails or its result is discarded.
+#[derive(Clone, Default)]
+pub(crate) struct TuiScopeBinding(Arc<Mutex<Option<TuiScope>>>);
+
+impl TuiScopeBinding {
+    #[cfg_attr(not(all(feature = "tui", unix)), allow(dead_code))]
+    pub(crate) fn snapshot(&self) -> Option<TuiScope> {
+        self.0.lock().ok().and_then(|scope| scope.clone())
+    }
+
+    fn bind(&self, observed: &TuiScope) -> Result<(), PipelineFailure> {
+        let mut scope = self.0.lock().map_err(|_| {
+            failure(
+                ErrorKind::Superseded,
+                "The live TUI session binding is unavailable",
+            )
+        })?;
+        if let Some(expected) = scope.as_ref() {
+            if expected != observed {
+                return Err(failure(
+                    ErrorKind::Superseded,
+                    "The live TUI source changed workspace, session, producer, agent, or branch",
+                ));
+            }
+        } else {
+            *scope = Some(observed.clone());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+enum PipelineCaller {
+    #[default]
+    Ordinary,
+    TerminalSelection,
+    LiveTui {
+        binding: TuiScopeBinding,
+    },
 }
 
 pub(crate) async fn execute_pipeline_with_recording(
@@ -474,7 +533,15 @@ pub(crate) async fn execute_pipeline_with_recording(
     transport: Option<&dyn JevTransport>,
 ) -> Result<PipelineOutcome, PipelineFailure> {
     execute_pipeline_supplied(
-        invocation, cx, args, transport, None, None, None, false, None,
+        invocation,
+        cx,
+        args,
+        transport,
+        None,
+        None,
+        None,
+        PipelineCaller::Ordinary,
+        None,
     )
     .await
 }
@@ -488,7 +555,60 @@ pub(crate) async fn execute_pipeline_with_terminal_selection(
     transport: Option<&dyn JevTransport>,
 ) -> Result<PipelineOutcome, PipelineFailure> {
     execute_pipeline_supplied(
-        invocation, cx, args, transport, None, None, None, true, None,
+        invocation,
+        cx,
+        args,
+        transport,
+        None,
+        None,
+        None,
+        PipelineCaller::TerminalSelection,
+        None,
+    )
+    .await
+}
+
+/// Rank a repeatable, explicitly named source for the live terminal. Every
+/// refresh keeps the ordinary provider/effect/deadline boundaries and binds its
+/// source identity before admission. A local choice invokes this with an
+/// explicit skill and ledger effects disabled, so it creates no second event.
+#[cfg_attr(not(all(feature = "tui", unix)), allow(dead_code))]
+pub(crate) async fn execute_pipeline_for_tui(
+    invocation: &ProcessInvocation,
+    cx: &Cx,
+    args: RankArgs,
+    transport: Option<&dyn JevTransport>,
+    binding: &TuiScopeBinding,
+) -> Result<PipelineOutcome, PipelineFailure> {
+    let source = &args.source_options;
+    if source.claude_hook
+        || source.stdin_supplied
+        || source.cass_session.is_some()
+        || source.latest
+        || (source.context.is_none() && source.transcript.is_none())
+        || source
+            .context
+            .as_ref()
+            .is_some_and(|path| path.as_path() == Path::new("-"))
+        || args.save_case.is_some()
+    {
+        return Err(failure(
+            ErrorKind::InvalidUsage,
+            "Live TUI ranking requires an explicit repeatable context or transcript file",
+        ));
+    }
+    execute_pipeline_supplied(
+        invocation,
+        cx,
+        args,
+        transport,
+        None,
+        None,
+        None,
+        PipelineCaller::LiveTui {
+            binding: binding.clone(),
+        },
+        None,
     )
     .await
 }
@@ -561,7 +681,7 @@ pub async fn execute_pipeline_with_context(
         Some(context.into()),
         Some(evidence),
         expected_wide_digest,
-        false,
+        PipelineCaller::Ordinary,
         None,
     )
     .await
@@ -599,7 +719,7 @@ pub async fn execute_pipeline_with_context_and_capture(
         Some(context.into()),
         Some(evidence),
         expected_wide_digest,
-        false,
+        PipelineCaller::Ordinary,
         Some(capture),
     )
     .await
@@ -832,14 +952,14 @@ async fn execute_pipeline_supplied(
     supplied_context: Option<EvaluationInput>,
     evidence: Option<&mut StageEvidence>,
     expected_wide_digest: Option<WidePreview>,
-    interactive_source_selection: bool,
+    caller: PipelineCaller,
     mut replay_capture: Option<&mut EvaluationReplayCapture>,
 ) -> Result<PipelineOutcome, PipelineFailure> {
     if let Some(capture) = replay_capture.as_deref_mut() {
         *capture = EvaluationReplayCapture::default();
     }
     let clock = &invocation.clock();
-    let interactive_source_selection = interactive_source_selection
+    let interactive_source_selection = matches!(caller, PipelineCaller::TerminalSelection)
         && !args.source_options.claude_hook
         && evidence.is_none()
         && supplied_context.is_none();
@@ -923,6 +1043,7 @@ async fn execute_pipeline_supplied(
         .map(|overlays| overlays.digest().to_owned());
     let mut progress = Progress {
         interactive_source_selection,
+        caller,
         supplied_context,
         wire_variant,
         description_overlays,
@@ -1178,6 +1299,7 @@ async fn execute_pipeline_supplied(
     result.map(|document| PipelineOutcome {
         document,
         ledger_recorded: progress.evaluated.ledger_recorded,
+        tui_scope: progress.tui_scope,
         // All pipeline work, including optional persistence, must finish before
         // the work cutoff. The caller may resume later in the cleanup reserve.
         completed_at: clock.now(),
@@ -1615,6 +1737,8 @@ async fn rank_once(
             crate::config::HookMode::Shadow => "shadow",
             crate::config::HookMode::Advisory => "advisory-hook",
         }
+    } else if matches!(progress.caller, PipelineCaller::LiveTui { .. }) {
+        "tui"
     } else {
         "cli"
     };
@@ -1757,6 +1881,22 @@ async fn rank_once(
                     ));
                 }
                 Some(bytes) => bytes,
+                None if matches!(progress.caller, PipelineCaller::LiveTui { .. }) => {
+                    let read = read_input_file_snapshot(
+                        &args.workspace,
+                        path.as_path(),
+                        crate::limits::NORMALIZED_CONTEXT_JSON_BYTES,
+                    )?;
+                    let selected_path = if path.as_path().is_absolute() {
+                        path.as_path().to_path_buf()
+                    } else {
+                        args.workspace.join(path.as_path())
+                    };
+                    progress.source_fence = Some(
+                        crate::context::freshness::SourceFence::exact_file(selected_path, &read),
+                    );
+                    read.bytes().to_vec()
+                }
                 None => read_input_file(
                     &args.workspace,
                     path.as_path(),
@@ -2159,12 +2299,23 @@ async fn rank_once(
         }
     };
 
+    if let PipelineCaller::LiveTui { binding } = &progress.caller {
+        let scope = TuiScope::from_context(
+            &normalized_context,
+            source_selection.target(),
+            &args.workspace,
+        )?;
+        binding.bind(&scope)?;
+        progress.tui_scope = Some(scope);
+    }
+
     let record_identity = RankingRecordIdentity::new(
         &normalized_context,
         source_selection.target(),
         &args.workspace,
         clock,
-    );
+    )
+    .with_channel(mode_channel);
 
     if normalized_context.current_request.event_id.is_none() {
         let derived = derive_request_event_id(&normalized_context);
@@ -6095,6 +6246,53 @@ fn declared_phase_mass(phases: &[PrivateText], distribution: &BTreeMap<String, f
         .clamp(0.0, 1.0)
 }
 
+impl TuiScope {
+    fn from_context(
+        context: &NormalizedContext,
+        source: &SourceTarget,
+        workspace: &Path,
+    ) -> Result<Self, PipelineFailure> {
+        let source_kind = match source {
+            SourceTarget::NormalizedFile(_) => "normalized",
+            SourceTarget::ClaudeTranscript(_) => "claude",
+            SourceTarget::PiTranscript(_) => "pi",
+            SourceTarget::CodexTranscript(_) => "codex",
+            _ => {
+                return Err(failure(
+                    ErrorKind::InvalidUsage,
+                    "Live TUI ranking requires a repeatable source file",
+                ));
+            }
+        };
+        if context.session_id.is_none() {
+            return Err(failure(
+                ErrorKind::InsufficientContext,
+                "Live TUI ranking requires an explicit session identity",
+            ));
+        }
+        // Request IDs and compaction epochs may advance within this pinned
+        // session. Producer/agent/source namespaces and branches may not.
+        let identity = serde_json::to_vec(&json!([
+            "skillranker.live-tui-scope.v1",
+            workspace.to_string_lossy(),
+            context.workspace_root.as_str(),
+            source_kind,
+            context.harness.as_str(),
+            context.producer_id,
+            context.session_id,
+            context.agent_id,
+            context.branch_id,
+        ]))
+        .map_err(|_| {
+            failure(
+                ErrorKind::MalformedInput,
+                "The live TUI source identity could not be established",
+            )
+        })?;
+        Ok(Self(blake3::hash(&identity).to_hex().to_string()))
+    }
+}
+
 /// Ledger and public decision identity are separate from transcript event IDs.
 /// Normalized imports cannot merge turns, costs or snoozes by using the same
 /// opaque session/event IDs. Native IDs and historical rows remain unchanged;
@@ -6106,6 +6304,20 @@ struct RankingRecordIdentity {
 }
 
 impl RankingRecordIdentity {
+    fn with_channel(mut self, channel: &str) -> Self {
+        if channel == "tui" {
+            // The ledger preserves a completed turn's first channel. A live
+            // terminal must not reuse a CLI/hook row and relabel its evidence.
+            // Keep this turn's existing stability (or deliberate invocation
+            // locality for incomplete imports), session and branch unchanged.
+            let mut digest = blake3::Hasher::new();
+            digest.update(b"skillranker.live-tui-event.v1\n");
+            digest.update(self.event_id.as_bytes());
+            self.event_id = format!("tui-event-v1-{}", digest.finalize().to_hex());
+        }
+        self
+    }
+
     fn new(
         context: &NormalizedContext,
         source: &SourceTarget,
@@ -7550,6 +7762,214 @@ fn frozen_members(roster: &ResolvedRoster, admitted: &BTreeSet<&SkillId>) -> Vec
 }
 
 #[cfg(test)]
+mod live_tui_scope_tests {
+    use super::*;
+
+    #[test]
+    fn tui_event_namespace_is_stable_and_preserves_ordinary_identity() {
+        let identity = || RankingRecordIdentity {
+            workspace_root: "/synthetic/workspace".into(),
+            event_id: "original-source-event".into(),
+            session_id: "existing-session-namespace".into(),
+        };
+        for channel in ["cli", "shadow", "advisory-hook"] {
+            let ordinary = identity().with_channel(channel);
+            assert_eq!(ordinary.event_id, "original-source-event");
+            assert_eq!(ordinary.workspace_root, "/synthetic/workspace");
+            assert_eq!(ordinary.session_id, "existing-session-namespace");
+        }
+        let first = identity().with_channel("tui");
+        let repeated = identity().with_channel("tui");
+        assert_eq!(first.event_id, repeated.event_id);
+        assert_ne!(first.event_id, identity().event_id);
+        assert!(first.event_id.starts_with("tui-event-v1-"));
+        assert_eq!(first.workspace_root, identity().workspace_root);
+        assert_eq!(first.session_id, identity().session_id);
+        let mut different = identity();
+        different.event_id = "another-source-event".into();
+        assert_ne!(first.event_id, different.with_channel("tui").event_id);
+    }
+
+    fn context_value() -> Value {
+        serde_json::from_str(include_str!("../tests/fixtures/normalized-context.v1.json")).unwrap()
+    }
+
+    fn context(value: &Value) -> NormalizedContext {
+        parse_normalized_context(&serde_json::to_vec(value).unwrap()).unwrap()
+    }
+
+    fn source() -> SourceTarget {
+        SourceTarget::NormalizedFile(crate::roster::LocalPath::new("context.json"))
+    }
+
+    #[test]
+    fn scope_pins_private_attribution_but_allows_requests_and_compaction_to_advance() {
+        let value = context_value();
+        let workspace = Path::new("/synthetic/workspace");
+        let original = TuiScope::from_context(&context(&value), &source(), workspace).unwrap();
+        for field in [
+            "workspace_root",
+            "harness",
+            "producer_id",
+            "session_id",
+            "agent_id",
+            "branch_id",
+        ] {
+            let mut changed = value.clone();
+            changed[field] = json!("different-attribution");
+            assert_ne!(
+                original,
+                TuiScope::from_context(&context(&changed), &source(), workspace).unwrap(),
+                "changing {field} must leave the pinned scope"
+            );
+        }
+        assert_ne!(
+            original,
+            TuiScope::from_context(&context(&value), &source(), Path::new("/other/workspace"))
+                .unwrap()
+        );
+        assert_ne!(
+            original,
+            TuiScope::from_context(
+                &context(&value),
+                &SourceTarget::PiTranscript(crate::roster::LocalPath::new("context.json")),
+                workspace
+            )
+            .unwrap()
+        );
+        let mut next_turn = value;
+        next_turn["current_request"]["event_id"] = json!("request-next");
+        next_turn["current_request"]["text"] = json!("Inspect the next failing test.");
+        next_turn["context_epoch"] = json!("compacted-next");
+        assert_eq!(
+            original,
+            TuiScope::from_context(&context(&next_turn), &source(), workspace).unwrap()
+        );
+    }
+
+    #[test]
+    fn unidentified_sessions_and_nonrepeatable_sources_cannot_create_a_scope() {
+        let mut value = context_value();
+        value["session_id"] = Value::Null;
+        assert_eq!(
+            TuiScope::from_context(&context(&value), &source(), Path::new("/workspace"))
+                .unwrap_err()
+                .1,
+            "insufficient-context"
+        );
+        assert_eq!(
+            TuiScope::from_context(
+                &context(&context_value()),
+                &SourceTarget::NormalizedStdin,
+                Path::new("/workspace")
+            )
+            .unwrap_err()
+            .1,
+            "invalid-usage"
+        );
+    }
+
+    #[test]
+    fn first_scope_survives_pre_admission_failure_and_rejects_later_source_drift() {
+        use crate::effects::Scope;
+        use crate::limits::DurationMillis;
+        use crate::privacy::EffectFlags;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "sr-live-scope-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let source_path = root.join("context.json");
+        let mut value = context_value();
+        value["workspace_root"] = json!(root.to_string_lossy());
+        let expected = TuiScope::from_context(&context(&value), &source(), &root).unwrap();
+        std::fs::write(&source_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let binding = TuiScopeBinding::default();
+        let clock = EntryClock::capture_with(
+            DurationMillis::new("test", 10_000, 30_000).unwrap(),
+            DurationMillis::new("cleanup", 500, 30_000).unwrap(),
+        )
+        .unwrap();
+        let invocation = ProcessInvocation::from_clock(clock).unwrap();
+        let cx = invocation.request_cx().unwrap();
+        let args = RankArgs {
+            workspace: root.clone(),
+            user_config_root: None,
+            home: None,
+            cache_dir: None,
+            ledger_dir: None,
+            sources: ConfigSources::default(),
+            gate: EffectGate::new(
+                EffectFlags {
+                    offline: true,
+                    no_cache: true,
+                    no_ledger: true,
+                    no_persist: true,
+                    ..EffectFlags::default()
+                },
+                Scope::Rank,
+            )
+            .unwrap(),
+            source_options: SourceOptions {
+                context: Some(crate::roster::LocalPath::new(source_path.clone())),
+                ..SourceOptions::default()
+            },
+            require_skills: Vec::new(),
+            shortlist_ids: Vec::new(),
+            // A roster failure follows source parsing but precedes the full
+            // admission snapshot: it returns Err without a PipelineOutcome.
+            roster_file: Some(root.join("must-not-read-roster.json")),
+            explain: false,
+            why_not: None,
+            cursor: None,
+            output_json: true,
+            output_table: false,
+            dry_run: false,
+            save_case: None,
+        };
+        let first = invocation.runtime().block_on(execute_pipeline_for_tui(
+            &invocation,
+            &cx,
+            args.clone(),
+            None,
+            &binding,
+        ));
+        assert!(invocation.shutdown());
+        assert!(first.is_err());
+        assert_eq!(binding.snapshot(), Some(expected));
+
+        // The first result never reached the coordinator, but the binding
+        // still prevents a later refresh from sending a different session.
+        value["session_id"] = json!("foreign-session");
+        std::fs::write(&source_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let clock = EntryClock::capture_with(
+            DurationMillis::new("test", 10_000, 30_000).unwrap(),
+            DurationMillis::new("cleanup", 500, 30_000).unwrap(),
+        )
+        .unwrap();
+        let invocation = ProcessInvocation::from_clock(clock).unwrap();
+        let cx = invocation.request_cx().unwrap();
+        let failure = invocation
+            .runtime()
+            .block_on(execute_pipeline_for_tui(
+                &invocation,
+                &cx,
+                args,
+                None,
+                &binding,
+            ))
+            .err()
+            .expect("a foreign source must not be admitted");
+        assert!(invocation.shutdown());
+        assert_eq!(failure.1, "superseded");
+        assert!(!failure.2.contains("foreign-session"));
+    }
+}
+
+#[cfg(test)]
 mod roster_load_evidence_tests {
     use super::{
         RosterSkillResolver, SimpleSkillResolver, SkillEvidenceResolver, SkillMatch,
@@ -7872,3 +8292,6 @@ mod breaker_outcome_tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod coordination_refresh_tests;
+
+#[cfg(test)]
+mod live_tui_freshness_tests;

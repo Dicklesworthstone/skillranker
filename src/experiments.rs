@@ -6,7 +6,7 @@
 //! 4. Roster description quality diagnostics (`sr doctor --descriptions`) and
 //!    suspected coverage-gap analysis (`sr gaps`);
 //! 5. Historical inspection with explicit headless keys and an optional
-//!    controlling-terminal viewer (`p9_frankentui`);
+//!    controlling-terminal viewer with explicit live ranking (`p9_frankentui`);
 //! 6. Explicit per-feature P9 gate dispositions (`p9_acceptance_gate`).
 
 use crate::limits::{RERANK_BODY_EXCERPT_SCALARS, RERANK_DESCRIPTION_SCALARS};
@@ -1636,14 +1636,15 @@ pub fn p9_experiment_dispositions() -> Value {
                 "id": "p9_frankentui",
                 "bead": "sr-roadmap-l1i.10.7",
                 "disposition": if cfg!(all(feature = "tui", unix)) {
-                    "interactive-historical-inspection"
+                    "interactive-history-and-live-ranking"
                 } else {
                     "headless-historical-inspection"
                 },
                 "interactive_tui_available": cfg!(all(feature = "tui", unix)),
+                "budget_scope": "same-as-rank-per-refresh; watch refreshes may incur additional provider usage",
                 "default_production_selector_changed": false,
                 "budget_neutral": true,
-                "summary": "Explicit --keys inspects recorded history. Optional tui builds provide controlling-terminal refresh/watch and measured cleanup. All selections are snapshot-bound historical references."
+                "summary": "Explicit --keys inspects recorded history. Optional tui builds add explicit-file live ranking with pinned session scope, paced refresh/watch, owned cancellation, and local selection revalidation without another provider request. Historical references remain non-actionable."
             }
         ]
     })
