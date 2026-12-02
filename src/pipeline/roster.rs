@@ -483,7 +483,7 @@ mod tests {
         };
         let cx = f.invocation.request_cx().unwrap();
         let roster = source.load(&cx, &f.clock).unwrap();
-        assert_eq!(source.plan(&f.clock).unwrap().harness(), &f.harness);
+        assert_eq!(source.plan(&cx, &f.clock).unwrap().harness(), &f.harness);
         assert_eq!(roster.skills().len(), 1);
         assert!(
             roster.is_partial(),

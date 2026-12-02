@@ -313,7 +313,10 @@ pub(crate) fn resolve_task_anchor_with_branch(
     let mut negative_skills: HashSet<String> = HashSet::new();
 
     let mut check_directive = |d: &ParsedDirective| -> Result<(), AnchorResolution> {
-        let key = d.target.to_lowercase();
+        // Invocation names and opaque IDs resolve exactly. Folding only this
+        // early check would manufacture conflicts between distinct bindings
+        // (for example, `Build` and `build`) before the roster can resolve them.
+        let key = d.target.clone();
         match d.kind {
             DirectiveKind::Require => {
                 if negative_skills.contains(&key) {

@@ -87,6 +87,29 @@ fn a_real_active_conflict_is_not_discarded_with_siblings() {
 }
 
 #[test]
+fn directive_conflicts_preserve_exact_target_identity_across_turns() {
+    for (required, excluded) in [("Build", "build"), ("Review", "review")] {
+        let input = context(
+            vec![event("prior", None, &format!("Use skill {required}"))],
+            &format!("Do not use skill {excluded}"),
+        );
+        let resolved = resolve(&input);
+        let anchor = resolved
+            .anchor()
+            .expect("distinct exact names must reach roster resolution");
+        assert_eq!(anchor.directives.len(), 2);
+        assert_eq!(anchor.directives[0].target, required);
+        assert_eq!(anchor.directives[1].target, excluded);
+
+        let conflict = context(input.events.clone(), &format!("Do not use skill {required}"));
+        assert!(matches!(
+            resolve(&conflict),
+            AnchorResolution::ConflictingDirectives { .. }
+        ));
+    }
+}
+
+#[test]
 fn parent_order_not_input_order_selects_the_continuation_antecedent() {
     let mut old = event("old", None, "Review the old implementation");
     old.timestamp_unix_ms = Some(900);
@@ -396,7 +419,7 @@ fn offline_cli_only_resolves_directives_from_the_active_task_lineage() {
             "/exclude-skill alpha",
             5,
             "unavailable",
-            Some("explicit-resolution"),
+            Some("unresolved-explicit"),
         ),
     ] {
         let mut events = vec![

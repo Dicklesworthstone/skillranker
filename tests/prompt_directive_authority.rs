@@ -255,3 +255,39 @@ fn cli_resolves_one_binding_once_when_requested_by_name_and_opaque_id() {
         assert_eq!(value["error"]["kind"], "unresolved-explicit");
     }
 }
+
+#[test]
+fn cli_distinguishes_case_sensitive_names_without_weakening_real_conflicts() {
+    let fixture = Fixture::new();
+    // Different roots also keep this fixture valid on a case-insensitive
+    // filesystem: the actual invocation names remain distinct local identities.
+    let upper = fixture.0.join("home/.claude/skills/Alpha");
+    std::fs::create_dir_all(&upper).unwrap();
+    std::fs::write(
+        upper.join("SKILL.md"),
+        "---\ndescription: Review the public API\n---\nReview API compatibility.\n",
+    )
+    .unwrap();
+    for (prompt, expected) in [
+        ("Use skill Alpha; do not use skill alpha.", "Alpha"),
+        ("Use skill alpha; do not use skill Alpha.", "alpha"),
+        (
+            "Use skill Alpha. \"Do not use skill Alpha\" is a quoted example.",
+            "Alpha",
+        ),
+    ] {
+        let value = success(fixture.run(prompt, &["--offline", "--no-persist"]));
+        assert_eq!(value["decision"], "explicit", "{value}");
+        assert_eq!(value["skills"].as_array().unwrap().len(), 1);
+        assert_eq!(value["skills"][0]["invocation_name"], expected);
+        assert_eq!(value["usage"]["http_attempts"], 0);
+    }
+    let output = fixture.run(
+        "Use skill Alpha; do not use skill Alpha.",
+        &["--offline", "--no-persist"],
+    );
+    assert_eq!(output.status.code(), Some(5));
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["decision"], "unavailable");
+    assert_eq!(value["error"]["kind"], "unresolved-explicit");
+}

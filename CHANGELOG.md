@@ -102,6 +102,11 @@
 
 ### Fixed
 
+- Explicit skill directives preserve case-sensitive invocation names and opaque
+  IDs when checking conflicts, including instructions inherited from the active
+  task. Distinct names such as `Build` and `build` no longer block one another;
+  contradictory instructions for the same exact binding still fail locally.
+
 - Corrective feedback now uses event-specific exclusions, snoozes, and proven
   reusable loads from the full historical roster. Snapshot identities include
   eligibility, and aliases preserve their individual invocation restrictions
