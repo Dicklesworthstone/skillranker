@@ -20,7 +20,8 @@ use skillranker::pipeline::{JevTransport, RankArgs, execute_pipeline};
 use skillranker::privacy::{EffectFlags, NetworkConsent};
 use skillranker::roster::LocalPath;
 use skillranker::runtime::{EntryClock, ProcessInvocation};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -838,6 +839,8 @@ enum PublicationMutation {
     Leaf,
     Prompt,
     Selection,
+    IncompleteTurn,
+    CompleteTurn,
     HeaderFormat,
     Missing,
     Replaced,
@@ -873,12 +876,26 @@ impl PublicationProvider {
         let original = fs::read_to_string(&self.path).unwrap();
         match self.mutation {
             PublicationMutation::None => {}
+            PublicationMutation::IncompleteTurn | PublicationMutation::CompleteTurn => {
+                let mut appended = user(
+                    "leaf-next",
+                    Some("leaf-a"),
+                    "Assess the Rust error handling changes.",
+                )
+                .to_string();
+                if matches!(self.mutation, PublicationMutation::CompleteTurn) {
+                    appended.push('\n');
+                }
+                OpenOptions::new()
+                    .append(true)
+                    .open(&self.path)
+                    .unwrap()
+                    .write_all(appended.as_bytes())
+                    .unwrap();
+            }
             PublicationMutation::Leaf => {
-                let changed = original.replacen(
-                    "\"leafId\":\"leaf-a\"",
-                    "\"leafId\":\"leaf-b\"",
-                    1,
-                );
+                let changed =
+                    original.replacen("\"leafId\":\"leaf-a\"", "\"leafId\":\"leaf-b\"", 1);
                 assert_ne!(changed, original);
                 assert_eq!(changed.len(), original.len(), "same-length header rewrite");
                 fs::write(&self.path, changed).unwrap();
@@ -1023,7 +1040,11 @@ fn publication_forks(fixture: &Fixture) {
         Some("leaf-a"),
         &[
             user("root", None, "Review the current Rust changes."),
-            user("leaf-a", Some("root"), "Assess the Rust code change for defects"),
+            user(
+                "leaf-a",
+                Some("root"),
+                "Assess the Rust code change for defects",
+            ),
             user("leaf-b", Some("root"), "Assess the release documentation"),
         ],
     );
@@ -1031,7 +1052,11 @@ fn publication_forks(fixture: &Fixture) {
 
 fn assert_superseded(value: &Value, calls: usize) {
     assert_eq!(value["decision"], "unavailable", "{value}");
-    assert_eq!(value["error"]["kind"], ErrorKind::Superseded.as_str(), "{value}");
+    assert_eq!(
+        value["error"]["kind"],
+        ErrorKind::Superseded.as_str(),
+        "{value}"
+    );
     assert!(value["skills"].as_array().unwrap().is_empty());
     assert_eq!(value["usage"]["requests"], calls);
     assert_eq!(value["usage"]["http_attempts"], calls);
@@ -1042,7 +1067,8 @@ fn assert_superseded(value: &Value, calls: usize) {
 #[test]
 fn a_pi_leaf_switch_during_inference_withholds_advice_and_preserves_paid_usage() {
     for (low_need, choose_none, mutate_call, calls) in [
-        (false, false, 1, 2),
+        // A source switch after wide stops the rerank before another charge.
+        (false, false, 1, 1),
         (false, false, 2, 2),
         (true, false, 1, 1),
         (false, true, 2, 2),
@@ -1088,6 +1114,38 @@ fn unchanged_pi_context_remains_publishable() {
     assert_eq!(value["decision"], "ranked", "{value}");
     assert_eq!(value["skills"][0]["invocation_name"], "rust-review");
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn only_a_completed_pi_append_supersedes_the_in_flight_ranking() {
+    for (mutation, completed) in [
+        (PublicationMutation::IncompleteTurn, false),
+        (PublicationMutation::CompleteTurn, true),
+    ] {
+        let fixture = Fixture::new();
+        fixture.transcript(
+            None,
+            &[user(
+                "leaf-a",
+                None,
+                "Assess the Rust code change for defects",
+            )],
+        );
+        let provider = PublicationProvider::new(&fixture, mutation);
+        let value = fixture.rank_with_provider(&provider, false);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2, "{value}");
+        if completed {
+            assert_superseded(&value, 2);
+        } else {
+            assert_eq!(value["decision"], "ranked", "{value}");
+            assert_eq!(value["skills"][0]["invocation_name"], "rust-review");
+            assert_eq!(value["usage"]["requests"], 2);
+            assert_eq!(value["usage"]["http_attempts"], 2);
+            assert_eq!(value["usage"]["input_tokens"], 20);
+            assert_eq!(value["usage"]["output_tokens"], 10);
+        }
+        assert_eq!(fixture.counts(), (0, 0, 0));
+    }
 }
 
 #[test]
