@@ -630,6 +630,8 @@ pub struct CalibrationCandidateInput {
 #[serde(deny_unknown_fields)]
 pub struct CalibrationCaseInput {
     pub case_id: String,
+    /// One prespecified primary case represents each independent task family.
+    /// Related variants cannot supply additional cohort units or loss weight.
     pub family_id: String,
     pub split: CalibrationSplit,
     pub timestamp_unix_ms: u64,
@@ -1284,13 +1286,20 @@ fn validate_calibration_inputs(
                 case.case_id
             )));
         }
-        if let Some(&prev_split) = family_splits.get(case.family_id.as_str())
-            && prev_split != case.split
-        {
-            return Err(LearningError::SplitContamination(format!(
-                "family {} appears in both {:?} and {:?}",
-                case.family_id, prev_split, case.split
-            )));
+        if let Some(&prev_split) = family_splits.get(case.family_id.as_str()) {
+            if prev_split != case.split {
+                return Err(LearningError::SplitContamination(format!(
+                    "family {} appears in both {:?} and {:?}",
+                    case.family_id, prev_split, case.split
+                )));
+            }
+            // Split separation alone does not establish independent cases.
+            // Reject correlated replicas before counting the cohort, fitting
+            // priors, or scoring either validation or holdout. This matches
+            // the evaluation export's one-primary-case-per-family contract.
+            return Err(LearningError::MalformedInput(
+                "calibration requires one prespecified primary case per independent family; repeated family cases cannot increase cohort size or loss weight".into(),
+            ));
         }
         family_splits.insert(case.family_id.as_str(), case.split);
     }
