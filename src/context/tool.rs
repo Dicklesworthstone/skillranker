@@ -408,7 +408,7 @@ fn associate_tool_event_iter<'a>(
                     })
                     .unwrap_or((None, Vec::new()));
 
-                let (matched_idx, ambiguous) = if let Some(cid) = &tool.call_id {
+                let (matched_idx, mut ambiguous) = if let Some(cid) = &tool.call_id {
                     association::take(&mut pending_by_call_id, &(scope, cid), &mut associated)
                 } else {
                     association::take(
@@ -417,6 +417,24 @@ fn associate_tool_event_iter<'a>(
                         &mut associated,
                     )
                 };
+
+                let matched_idx = matched_idx.filter(|&index| {
+                    // Some native result formats carry only the call ID. An
+                    // absent name is compatible with that unique invocation;
+                    // an explicit, different name is conflicting evidence.
+                    // Keep both sides unknown instead of crediting either tool.
+                    // The consumed association remains terminal, so a later
+                    // receipt cannot repair this ambiguous call ID.
+                    if !tool_name_str.is_empty()
+                        && tool_name_str != associated[index].tool_name.as_str()
+                    {
+                        associated[index].status = ToolStatus::Unknown;
+                        ambiguous = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
 
                 if let Some(idx) = matched_idx {
                     let call = &mut associated[idx];

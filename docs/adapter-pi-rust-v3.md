@@ -184,6 +184,10 @@ Assistant `toolCall` blocks retain their call IDs, names, and object arguments.
 Each call becomes a separate invocation. Tool results preserve `toolCallId`,
 `toolName`, textual content, and `isError`, enabling successful reads to be
 associated with their actual invocation while failed reads remain failures.
+An explicit result tool name must exactly match its invocation. Conflicting
+names retain unknown evidence and report a missing counterpart; neither tool
+receives successful-load or reusable-reference credit. Empty native result
+names are invalid. A later receipt cannot repair a conflicting call identity.
 Deterministic fragment IDs expand a multi-block record into one chain; its final
 fragment retains the native entry ID so child records continue to name the
 native parent. Duplicate normalized IDs remain an error. Tool results lacking a

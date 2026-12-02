@@ -501,19 +501,21 @@ fn parse_window(
         attachments_omitted: current_attachment.is_some(),
         essential_attachment_missing: current_attachment.copied().unwrap_or(false),
     };
-    let mut pending = BTreeSet::new();
+    let mut pending = BTreeMap::new();
     let mut missing_tool_counterpart = false;
     for event in &events {
         if event.kind == EventKind::Compaction {
             pending.clear();
         }
-        if let Some(call) = event.tool.as_ref().and_then(|tool| tool.call_id.as_ref()) {
+        if let Some(tool) = &event.tool
+            && let Some(call) = &tool.call_id
+        {
             match event.kind {
                 EventKind::ToolInvocation => {
-                    pending.insert(call.clone());
+                    missing_tool_counterpart |= pending.insert(call, tool.name.as_str()).is_some();
                 }
                 EventKind::ToolResult => {
-                    missing_tool_counterpart |= !pending.remove(call);
+                    missing_tool_counterpart |= pending.remove(call) != Some(tool.name.as_str());
                 }
                 _ => {}
             }
@@ -699,6 +701,10 @@ fn normalize_entry(entry: &Entry) -> Result<ExpandedEntry, PiError> {
                     calls = tool_calls;
                     if event.role == Role::Tool {
                         event.kind = EventKind::ToolResult;
+                        let name = field(message, "toolName")?;
+                        if name.trim().is_empty() {
+                            return Err(PiError::InvalidField);
+                        }
                         let failed = match message.get("isError") {
                             None => false,
                             Some(value) => value.as_bool().ok_or(PiError::InvalidField)?,
@@ -708,7 +714,7 @@ fn normalize_entry(entry: &Entry) -> Result<ExpandedEntry, PiError> {
                                 ToolCallId::new(field(message, "toolCallId")?)
                                     .map_err(|_| PiError::InvalidField)?,
                             ),
-                            name: PrivateText::new(field(message, "toolName")?),
+                            name: PrivateText::new(name),
                             status: if failed {
                                 ToolStatus::Failed
                             } else {

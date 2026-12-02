@@ -1427,7 +1427,7 @@ fn parse_native_content(
             });
         } else {
             // ToolResult
-            let name = name.unwrap_or("tool");
+            let name = name.unwrap_or("");
             let status = match object.get("is_error").and_then(Value::as_bool) {
                 Some(true) => ToolStatus::Failed,
                 Some(false) => ToolStatus::Succeeded,
@@ -1593,7 +1593,7 @@ fn parse_blocks(
                 } else {
                     None
                 };
-                let name = string_field(block_obj, &["name", "tool_name"]).unwrap_or("tool");
+                let name = string_field(block_obj, &["name", "tool_name"]).unwrap_or("");
                 tool_event = Some(ToolEvent {
                     call_id,
                     name: PrivateText::new(name),

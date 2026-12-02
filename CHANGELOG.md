@@ -102,6 +102,14 @@
 
 ### Fixed
 
+- Evaluation metrics now retain operationally unavailable cases in their
+  independently judged advisory cohorts. Positive/no-match membership no longer
+  depends on provider success; explicit and unjudged cases keep their separate
+  denominators, and failed requests cannot inflate positive suggestion rates.
+- Tool completions with an explicit name must match the invocation associated
+  with their call ID. Conflicting receipts retain unknown status and cannot
+  establish skill loads or reusable-reference availability. Genuine unnamed
+  Claude results remain supported; Pi rejects missing or conflicting tool names.
 - Ranking requests now include proven loaded-reference summaries and resolved
   active-task/configuration exclusions through the existing bounded, redacted
   session renderer. Native, supplied, and unknown load evidence keep their

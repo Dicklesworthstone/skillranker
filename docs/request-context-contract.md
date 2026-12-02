@@ -50,7 +50,7 @@ SkillRanker captures and normalizes session history into an internal, privacy-pr
 - **User content is never stripped:** If a user quotes or refers to an advisory marker (e.g. `Why did you suggest "Suggested skill for the next step: rust-cargo-basics"?`), the quote is preserved intact as ordinary user instructions.
 
 ### Invariant 8: Tool Summaries and `--no-tools` Isolation
-- Tool events are rendered as structured summaries containing tool name, allowlisted arguments (`command`, `path`, `file_path`, `query`, `skill`, etc.), exit/error status, and head/tail excerpts (default 200 chars) with error lines preserved.
+- Tool events are rendered as structured summaries containing tool name, allowlisted arguments (`command`, `path`, `file_path`, `query`, `skill`, etc.), exit/error status, and head/tail excerpts (default 200 chars) with error lines preserved. Explicit invocation/result names must agree exactly, including case and namespace, before a shared call ID can certify a load. Conflicting receipts remain unknown and cannot be repaired by a later result on that ID. Formats without result names preserve an empty name and can still join a unique invocation by call ID; the literal names `tool` and `unknown` are not wildcards.
 - The `--no-tools` flag removes tool arguments and results from remote context.
 - Local load evidence and observations are extracted before remote filtering, ensuring local learning and suppression remain intact even when remote tool context is disabled.
 
