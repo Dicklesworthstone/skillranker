@@ -186,6 +186,7 @@ fn live_summary_agrees_with_its_blend_baseline_when_nine_of_ten_cases_fail() {
                 key: CaseKey::new("frame", format!("family-{index}"), &id, 0, "baseline"),
                 split: EvaluationSplit::Holdout,
                 context: json!({"request": id}),
+                near_miss: None,
             }
         })
         .collect();

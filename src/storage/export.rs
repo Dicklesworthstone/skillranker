@@ -151,32 +151,8 @@ pub fn export_private_atomic(
             max: config.max_bytes,
         });
     }
-    if target_path.as_os_str().len() > 4096 {
-        return Err(ExportError::InvalidDirectory(
-            "destination path exceeds bounds".into(),
-        ));
-    }
-    let name = target_path
-        .file_name()
-        .ok_or_else(|| ExportError::InvalidDirectory("invalid target filename".into()))?;
-    let parent = target_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let parent_path = if parent.is_absolute() {
-        parent.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(ExportError::Io)?
-            .join(parent)
-    };
-    let parent_path = super::platform::storage_path(parent_path);
-    let directory = open_destination_directory(&parent_path)?;
-    match fstatat(&directory, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
-        Ok(_) => return Err(ExportError::TargetAlreadyExists(target_path.to_owned())),
-        Err(Errno::ENOENT) => {}
-        Err(error) => return Err(io_error(error)),
-    }
+    let (directory, name, parent_path) = checked_export_destination(target_path)?;
+    let name = name.as_os_str();
 
     // Do not copy the target filename: even a valid NAME_MAX-length target
     // needs a short temporary name. Exclusive creation is the collision guard.
@@ -215,6 +191,46 @@ pub fn export_private_atomic(
     sync_directory(&directory)?;
     revalidate_directory(&directory, &parent_path)?;
     Ok(())
+}
+
+/// Check an explicitly requested destination before expensive work, without
+/// creating a file. Atomic publication repeats these checks and still refuses
+/// a destination created between preflight and publication.
+pub fn validate_private_export_destination(target_path: &Path) -> Result<(), ExportError> {
+    checked_export_destination(target_path).map(|_| ())
+}
+
+fn checked_export_destination(
+    target_path: &Path,
+) -> Result<(File, std::ffi::OsString, PathBuf), ExportError> {
+    if target_path.as_os_str().len() > 4096 {
+        return Err(ExportError::InvalidDirectory(
+            "destination path exceeds bounds".into(),
+        ));
+    }
+    let name = target_path
+        .file_name()
+        .ok_or_else(|| ExportError::InvalidDirectory("invalid target filename".into()))?;
+    let parent = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_path = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(ExportError::Io)?
+            .join(parent)
+    };
+    let parent_path = super::platform::storage_path(parent_path);
+    let directory = open_destination_directory(&parent_path)?;
+    match fstatat(&directory, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(_) => return Err(ExportError::TargetAlreadyExists(target_path.to_owned())),
+        Err(Errno::ENOENT) => {}
+        Err(error) => return Err(io_error(error)),
+    }
+
+    Ok((directory, name.to_os_string(), parent_path))
 }
 
 fn validate_directory(stat: &FileStat, leaf: bool) -> Result<(), ExportError> {

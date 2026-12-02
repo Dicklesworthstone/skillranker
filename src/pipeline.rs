@@ -473,7 +473,10 @@ pub(crate) async fn execute_pipeline_with_recording(
     args: RankArgs,
     transport: Option<&dyn JevTransport>,
 ) -> Result<PipelineOutcome, PipelineFailure> {
-    execute_pipeline_supplied(invocation, cx, args, transport, None, None, None, false).await
+    execute_pipeline_supplied(
+        invocation, cx, args, transport, None, None, None, false, None,
+    )
+    .await
 }
 
 /// Ordinary CLI source choice. Library, evaluation, and hook entry points
@@ -484,7 +487,10 @@ pub(crate) async fn execute_pipeline_with_terminal_selection(
     args: RankArgs,
     transport: Option<&dyn JevTransport>,
 ) -> Result<PipelineOutcome, PipelineFailure> {
-    execute_pipeline_supplied(invocation, cx, args, transport, None, None, None, true).await
+    execute_pipeline_supplied(
+        invocation, cx, args, transport, None, None, None, true, None,
+    )
+    .await
 }
 
 /// Owned normalized input; wire perturbations are set only by the evaluation
@@ -556,6 +562,45 @@ pub async fn execute_pipeline_with_context(
         Some(evidence),
         expected_wide_digest,
         false,
+        None,
+    )
+    .await
+    .map(|outcome| outcome.document)
+}
+
+/// Explicit in-memory replay capture for an isolated live evaluation. A failed
+/// capture never erases the ranking's observed outcome or provider accounting.
+/// Callers must report `error` or an absent replay instead of inventing evidence.
+#[derive(Default)]
+pub struct EvaluationReplayCapture {
+    pub replay: Option<ReplayCase>,
+    pub error: Option<PipelineFailure>,
+}
+
+/// Retain the canonical baseline's frozen evidence only when explicitly asked.
+/// This performs no file export; the evaluation boundary owns private, bounded
+/// publication after all requested cases settle. It never captures variants.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_pipeline_with_context_and_capture(
+    invocation: &ProcessInvocation,
+    cx: &Cx,
+    args: RankArgs,
+    transport: Option<&dyn JevTransport>,
+    context: impl Into<EvaluationInput>,
+    evidence: &mut StageEvidence,
+    expected_wide_digest: Option<WidePreview>,
+    capture: &mut EvaluationReplayCapture,
+) -> Result<OutputDocument, PipelineFailure> {
+    execute_pipeline_supplied(
+        invocation,
+        cx,
+        args,
+        transport,
+        Some(context.into()),
+        Some(evidence),
+        expected_wide_digest,
+        false,
+        Some(capture),
     )
     .await
     .map(|outcome| outcome.document)
@@ -788,7 +833,11 @@ async fn execute_pipeline_supplied(
     evidence: Option<&mut StageEvidence>,
     expected_wide_digest: Option<WidePreview>,
     interactive_source_selection: bool,
+    mut replay_capture: Option<&mut EvaluationReplayCapture>,
 ) -> Result<PipelineOutcome, PipelineFailure> {
+    if let Some(capture) = replay_capture.as_deref_mut() {
+        *capture = EvaluationReplayCapture::default();
+    }
     let clock = &invocation.clock();
     let interactive_source_selection = interactive_source_selection
         && !args.source_options.claude_hook
@@ -834,6 +883,23 @@ async fn execute_pipeline_supplied(
                 )
             },
         );
+    if replay_capture.is_some()
+        && (supplied_context.is_none()
+            || evidence.is_none()
+            || preview
+            || args.source_options.claude_hook
+            || args.save_case.is_some()
+            || description_overlays.is_some()
+            || ranking_experiment.is_some()
+            || wire_variant != crate::jev::codec::WireVariant::Canonical
+            || !args.gate.policy().flags().no_cache
+            || !args.gate.policy().flags().no_ledger)
+    {
+        return Err(failure(
+            ErrorKind::InvalidUsage,
+            "Evaluation replay capture requires an isolated canonical live baseline",
+        ));
+    }
     if description_overlays.is_some() && ranking_experiment.is_some() {
         return Err(failure(
             ErrorKind::InvalidUsage,
@@ -867,6 +933,7 @@ async fn execute_pipeline_supplied(
             ..StageEvidence::default()
         }),
         expected_wide_digest,
+        capture: (save_case.is_some() || replay_capture.is_some()).then(CaseCapture::default),
         ..Progress::default()
     };
     let result = rank_once(invocation, clock, cx, args, transport, &mut progress).await;
@@ -942,64 +1009,7 @@ async fn execute_pipeline_supplied(
         if let Some(save_path) = &save_case
             && let Some(capture) = progress.capture.take()
         {
-            let manifest = capture.manifest.unwrap_or_else(|| ReplayManifest {
-                evidence_origin: "recorded".to_string(),
-                adapter: progress
-                    .admitted
-                    .as_ref()
-                    .map(|a| a.harness.clone())
-                    .unwrap_or_else(|| "unknown".to_string()),
-                model: None,
-                stages_recorded: Vec::new(),
-                prompt_summary: None,
-            });
-            let captured_request = capture.captured_request.unwrap_or_else(|| CapturedRequest {
-                context_text: None,
-                current_constraints: Vec::new(),
-                candidate_options: Vec::new(),
-            });
-            let local_evidence = capture
-                .local_evidence
-                .unwrap_or_else(|| CapturedLocalEvidence {
-                    as_of_unix_ms: wall_clock_ms(),
-                    active_snoozes: Vec::new(),
-                    loaded_references: Vec::new(),
-                    scoring_profile: CapturedScoringProfile {
-                        gate_threshold: 0.30,
-                        fit_threshold: 0.30,
-                        w_fit: 1.0,
-                        w_prior: 0.0,
-                        w_phase: 0.0,
-                        top_k: 5,
-                        shortlist_m: None,
-                    },
-                });
-            let case_id = progress
-                .admitted
-                .as_ref()
-                .map(|a| format!("case-{}", a.event_id))
-                .unwrap_or_else(|| format!("case-{}", clock.now().as_millis()));
-            let mut case = ReplayCase {
-                frozen_inputs: capture.frozen_inputs,
-                schema_version: crate::replay::REPLAY_CASE_SCHEMA_VERSION,
-                case_id,
-                created_at_unix_ms: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64,
-                manifest,
-                captured_request,
-                recorded_responses: capture.recorded_responses,
-                local_evidence,
-                historical_decision: doc.as_value().clone(),
-            };
-            FrozenReplayInputs::redact_history(&mut case)
-                .map_err(|err| failure(err.kind(), format!("Replay privacy failed: {err}")))?;
-            FrozenReplayInputs::seal(&mut case)
-                .map_err(|err| failure(err.kind(), format!("Replay digest failed: {err}")))?;
-            case.validate().map_err(|err| {
-                failure(err.kind(), format!("Replay case validation failed: {err}"))
-            })?;
+            let case = finish_replay_capture(capture, progress.admitted.as_ref(), &doc, clock)?;
             // Serialization and durable export consume the same invocation
             // deadline. The leaf drains even when late; its completed file may
             // remain, but a late completion cannot become a successful result.
@@ -1153,6 +1163,18 @@ async fn execute_pipeline_supplied(
         },
         result => result,
     };
+    if let Some(sink) = replay_capture {
+        match (&result, progress.capture.take()) {
+            (Ok(doc), Some(capture)) => {
+                match finish_replay_capture(capture, progress.admitted.as_ref(), doc, clock) {
+                    Ok(case) => sink.replay = Some(case),
+                    Err(error) => sink.error = Some(error),
+                }
+            }
+            (Err(error), _) => sink.error = Some(error.clone()),
+            _ => {}
+        }
+    }
     result.map(|document| PipelineOutcome {
         document,
         ledger_recorded: progress.evaluated.ledger_recorded,
@@ -1160,6 +1182,70 @@ async fn execute_pipeline_supplied(
         // the work cutoff. The caller may resume later in the cleanup reserve.
         completed_at: clock.now(),
     })
+}
+
+/// Assemble both file captures and explicitly requested evaluation captures
+/// through the same privacy, artifact-digest, and replay validation boundary.
+fn finish_replay_capture(
+    capture: CaseCapture,
+    admitted: Option<&Admitted>,
+    doc: &OutputDocument,
+    clock: &EntryClock,
+) -> Result<ReplayCase, PipelineFailure> {
+    let manifest = capture.manifest.unwrap_or_else(|| ReplayManifest {
+        evidence_origin: "recorded".to_string(),
+        adapter: admitted
+            .map(|a| a.harness.clone())
+            .unwrap_or_else(|| "unknown".to_string()),
+        model: None,
+        stages_recorded: Vec::new(),
+        prompt_summary: None,
+    });
+    let captured_request = capture.captured_request.unwrap_or_else(|| CapturedRequest {
+        context_text: None,
+        current_constraints: Vec::new(),
+        candidate_options: Vec::new(),
+    });
+    let local_evidence = capture
+        .local_evidence
+        .unwrap_or_else(|| CapturedLocalEvidence {
+            as_of_unix_ms: wall_clock_ms(),
+            active_snoozes: Vec::new(),
+            loaded_references: Vec::new(),
+            scoring_profile: CapturedScoringProfile {
+                gate_threshold: 0.30,
+                fit_threshold: 0.30,
+                w_fit: 1.0,
+                w_prior: 0.0,
+                w_phase: 0.0,
+                top_k: 5,
+                shortlist_m: None,
+            },
+        });
+    let case_id = admitted
+        .map(|a| format!("case-{}", a.event_id))
+        .unwrap_or_else(|| format!("case-{}", clock.now().as_millis()));
+    let mut case = ReplayCase {
+        frozen_inputs: capture.frozen_inputs,
+        schema_version: crate::replay::REPLAY_CASE_SCHEMA_VERSION,
+        case_id,
+        created_at_unix_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
+        manifest,
+        captured_request,
+        recorded_responses: capture.recorded_responses,
+        local_evidence,
+        historical_decision: doc.as_value().clone(),
+    };
+    FrozenReplayInputs::redact_history(&mut case)
+        .map_err(|err| failure(err.kind(), format!("Replay privacy failed: {err}")))?;
+    FrozenReplayInputs::seal(&mut case)
+        .map_err(|err| failure(err.kind(), format!("Replay digest failed: {err}")))?;
+    case.validate()
+        .map_err(|err| failure(err.kind(), format!("Replay case validation failed: {err}")))?;
+    Ok(case)
 }
 
 fn with_storage_warnings(
@@ -1510,10 +1596,6 @@ async fn rank_once(
     let gate = args.gate;
     let dry_run = gate.policy().flags().dry_run;
     progress.evaluated.ledger_disabled = matches!(gate.ledger(), StoreAccess::Disabled(_));
-    if args.save_case.is_some() {
-        progress.capture = Some(CaseCapture::default());
-    }
-
     // 1. Initial configuration loading and policy receipt capture
     let config_files = ConfigFiles::new(args.workspace.clone(), args.user_config_root.clone());
     // The trusted request allowance lives under the user configuration root;

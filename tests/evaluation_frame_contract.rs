@@ -443,6 +443,7 @@ fn streaming_imports_reject_escaped_duplicate_keys() {
         key: CaseKey::new("frame", "family", "case", 0, "default"),
         split: EvaluationSplit::Train,
         context: serde_json::json!({"schema_version": 1, "messages": []}),
+        near_miss: None,
     })
     .unwrap();
     for json in [&case, &label, &live] {
@@ -469,6 +470,7 @@ fn streaming_live_cases_reject_non_json_edge_whitespace() {
         key: CaseKey::new("frame", "family", "case", 0, "default"),
         split: EvaluationSplit::Train,
         context: serde_json::json!({"text": "Unicode 🚀 and escaped controls \u{000b}\u{000c}"}),
+        near_miss: None,
     };
     let json = serde_json::to_string(&case).unwrap();
     let good = format!(" \t\r\n \t{json}\r\n");

@@ -268,6 +268,9 @@ pub struct EvaluationBatchReport {
     /// A live batch's process memory and projected token use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_usage: Option<ResourceUsage>,
+    /// Present only when the caller explicitly requests private replay output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_archive: Option<super::replay_archive::ReplayArchiveReceipt>,
     pub cases: Vec<BatchCaseReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ReportError>,
@@ -529,6 +532,7 @@ pub fn execute_evaluation_batch<R: BufRead>(
         baselines: None,
         explanation: None,
         resource_usage: None,
+        replay_archive: None,
         cases: reports,
         error,
     };
@@ -798,6 +802,7 @@ fn score_frame(
         baselines,
         explanation: None,
         resource_usage: run.resource_usage,
+        replay_archive: None,
         cases: reports,
         error: if complete { None } else { run.error },
     };
@@ -819,6 +824,10 @@ pub struct LiveEvaluationCase {
     pub key: CaseKey,
     pub split: EvaluationSplit,
     pub context: Value,
+    /// Prespecified independent corpus annotation, required for calibration.
+    /// It never comes from the evaluated model's scores or outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub near_miss: Option<bool>,
 }
 
 /// Stream live cases with the dataset's size, record and depth bounds.

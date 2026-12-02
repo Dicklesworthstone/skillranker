@@ -197,6 +197,11 @@ pub struct FrozenReplayInputs {
     /// captures omit it and remain replayable from their frozen numeric inputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_snapshot: Option<SerializedPriorSnapshot>,
+    /// Digest of the prespecified canonical live evaluation row, including
+    /// its complete key, split, near-miss annotation and context. The artifact
+    /// seal includes this binding; older ordinary captures omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluation_frame_digest: Option<String>,
     pub stages: Vec<FrozenStage>,
     pub artifact_digest: String,
 }
@@ -214,6 +219,7 @@ impl FrozenReplayInputs {
             visible_roster: Vec::new(),
             numeric_inputs: Vec::new(),
             prior_snapshot: None,
+            evaluation_frame_digest: None,
             stages: Vec::new(),
             artifact_digest: String::new(),
         }
@@ -276,6 +282,9 @@ impl FrozenReplayInputs {
             || self.stages.len() > 2
         {
             return Err(invalid("frozen collection exceeds its bound"));
+        }
+        if let Some(binding) = &self.evaluation_frame_digest {
+            valid_digest(binding)?;
         }
         // Bound the added evidence before cloning or digesting the entire case.
         let prior_snapshot = self.checked_prior_snapshot(case)?;
