@@ -63,9 +63,10 @@ SkillRanker captures and normalizes session history into an internal, privacy-pr
 - The reference list is a bounded subset of proven availability, never an exhaustive inventory of the agent's context. A source gap can leave a valid individual reference in the list while the aggregate provenance remains unknown.
 - `--no-tools` and the minimal profile continue to remove raw tool context while retaining this bounded local session projection. The serialized evidence participates in the existing provider request fingerprint and causes no additional provider calls.
 
-### Invariant 10: Native Source Publication Freshness
+### Invariant 10: Native Source Admission and Publication Freshness
 
 - Filesystem-backed Claude, Codex, and Pi readers capture a transient witness for the selected file identity and the exact bounded complete-record ranges they consumed, including native headers where applicable. Pure parsers and normalized imports do not manufacture filesystem proof.
+- Every provider attempt, including rerank and retries, revalidates that witness before breaker admission or shared allowance debit. A superseded turn incurs no further provider attempts; earlier known usage and unknown-cost attempts remain attached to its failed outcome.
 - Ranked decisions, abstentions, explicit results, and cache hits revalidate that witness under the original invocation deadline after lease completion and any required replay export, before settling a successful ledger outcome.
 - Replacement, truncation, changed captured bytes, new completed events, and native branch or rollback changes invalidate stale output as `unavailable / superseded`. Exhausting the check's deadline remains a timeout. Incurred provider usage stays attached to the failed outcome.
 - A bounded unfinished tail does not become a new event merely because bytes were appended. A Claude hook may accept one flushed copy of its pending prompt only when exact event/prompt identity, session, parent, and text prove the match; contradictory or reused identifiers and additional activity are refused.

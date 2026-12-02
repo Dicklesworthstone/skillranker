@@ -3871,7 +3871,9 @@ async fn rank_once(
                 &mut current_receipt,
                 &gate,
                 allowance_paths.as_ref(),
+                progress.source_fence.as_ref(),
                 &mut progress.metrics,
+                invocation,
                 cx,
                 clock,
             )
@@ -4179,7 +4181,9 @@ async fn rank_once(
                 &mut current_receipt,
                 &gate,
                 allowance_paths.as_ref(),
+                progress.source_fence.as_ref(),
                 &mut progress.metrics,
+                invocation,
                 cx,
                 clock,
             )
@@ -5489,9 +5493,11 @@ fn debit_allowance(
 }
 
 /// Run one logical stage through the invocation's retry session. Policy is
-/// re-authorized before every attempt, retries included. Usage comes from the
-/// allowance's receipt, so unknown usage from attempts that returned nothing
-/// is kept, never counted as zero.
+/// re-authorized and native context revalidated before every attempt, retries
+/// included. A source change stops spend before breaker admission or allowance
+/// debit; the final publication fence still checks changes during a response.
+/// Usage comes from the allowance's receipt, so unknown usage from attempts
+/// that returned nothing is kept, never counted as zero.
 #[allow(clippy::too_many_arguments)]
 async fn provider_stage(
     session: &mut RetrySession<'_>,
@@ -5502,7 +5508,9 @@ async fn provider_stage(
     receipt: &mut PolicyReceipt,
     gate: &EffectGate,
     allowance: Option<&crate::allowance::AllowancePaths>,
+    source: Option<&crate::context::freshness::SourceFence>,
     metrics: &mut ExecutionMetrics,
+    invocation: &ProcessInvocation,
     cx: &Cx,
     clock: &EntryClock,
 ) -> Result<Response, PipelineFailure> {
@@ -5528,6 +5536,22 @@ async fn provider_stage(
             || {
                 authorize_send(clock, config_files, resolved_config, receipt, gate, stage)
                     .and_then(|consent| {
+                        // A final publication check prevents stale advice, but
+                        // cannot recover an unnecessary paid rerank or retry.
+                        // Reuse the same private witness and hook-prompt echo
+                        // allowance before admitting each provider attempt.
+                        if let Some(source) = source {
+                            source.validate(invocation, cx).map_err(|error| match error {
+                                crate::context::freshness::FreshnessError::Changed => failure(
+                                    ErrorKind::Superseded,
+                                    "The selected transcript changed before the provider attempt; capture the current turn again",
+                                ),
+                                crate::context::freshness::FreshnessError::Deadline => failure(
+                                    ErrorKind::Timeout,
+                                    "The transcript admission check exceeded the invocation deadline",
+                                ),
+                            })?;
+                        }
                         // The breaker refuses before the allowance charges: a
                         // cooldown refusal costs nothing.
                         let lease = clock.remaining_before_cleanup().as_millis();
