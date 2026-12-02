@@ -14,15 +14,15 @@
 
 use crate::config::HookMode;
 use crate::identity::ContentHash;
-use crate::limits::CONFIG_FILE_BYTES;
-use crate::output::JsonSeed;
+use crate::limits::{CONFIG_FILE_BYTES, CONFIG_FILE_DEPTH};
 use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
@@ -100,21 +100,30 @@ pub fn installed_hook_budget_ms(
     let entries = settings.get("hooks")?.get("UserPromptSubmit")?.as_array()?;
     let binary_path = resolve_binary_path(binary_path_override).ok()?;
     let command = make_command_string(&binary_path);
+    let mut budget = None;
     for item in entries {
         let Some(hooks) = item.get("hooks").and_then(Value::as_array) else {
             continue;
         };
-        let Some(hook) = hooks.iter().find(|h| {
-            h.get("command")
+        if !hooks.iter().any(|hook| {
+            hook.get("command")
                 .and_then(Value::as_str)
-                .is_some_and(|cmd| cmd == command)
-        }) else {
+                .is_some_and(is_sr_hook_command)
+        }) {
             continue;
-        };
-        let timeout_secs = hook.get("timeout").and_then(Value::as_u64)?;
-        return Some(timeout_secs.saturating_sub(u64::from(HOOK_STARTUP_RESERVE_SECS)) * 1_000);
+        }
+        // A customized or duplicate invocation does not establish which outer
+        // budget owns this process. Use the same whole-entry match as install
+        // and uninstall, and refuse malformed/overflowing timeout values.
+        let timeout_secs = u32::try_from(hooks.first()?.get("timeout")?.as_u64()?).ok()?;
+        if budget.is_some() || !is_exact_managed_entry(item, &command, timeout_secs) {
+            return None;
+        }
+        budget = Some(
+            u64::from(timeout_secs.checked_sub(HOOK_STARTUP_RESERVE_SECS)?).checked_mul(1_000)?,
+        );
     }
-    None
+    budget
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -250,21 +259,24 @@ pub fn resolve_settings_file(
 
 /// Resolves the trusted absolute path to the `sr` binary.
 pub fn resolve_binary_path(override_path: Option<PathBuf>) -> Result<PathBuf, InstallerError> {
-    if let Some(path) = override_path {
-        if !path.is_absolute() {
-            return Err(InstallerError::InvalidUsage(
-                "provided binary path must be absolute".into(),
-            ));
-        }
-        return Ok(path);
-    }
-    let exe = std::env::current_exe().map_err(InstallerError::Io)?;
-    if !exe.is_absolute() {
+    let path = match override_path {
+        Some(path) => path,
+        None => std::env::current_exe().map_err(InstallerError::Io)?,
+    };
+    if !path.is_absolute() {
         return Err(InstallerError::InvalidUsage(
-            "current executable path is not absolute".into(),
+            "binary path must be absolute".into(),
         ));
     }
-    Ok(exe)
+    let text = path
+        .to_str()
+        .ok_or_else(|| InstallerError::InvalidUsage("binary path must be valid UTF-8".into()))?;
+    if text.chars().any(char::is_control) {
+        return Err(InstallerError::InvalidUsage(
+            "binary path must not contain control characters".into(),
+        ));
+    }
+    Ok(path)
 }
 
 /// Resolves the private state directory used for owner-only backups.
@@ -306,17 +318,12 @@ pub fn write_backup(
     );
     let backup_path = backup_dir.join(filename);
 
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&backup_path)?;
-
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
     #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600));
-    }
+    options.mode(0o600);
+    let mut file = options.open(&backup_path)?;
 
-    use std::io::Write;
     file.write_all(original_bytes)?;
     file.sync_all()?;
     Ok(backup_path)
@@ -325,10 +332,21 @@ pub fn write_backup(
 /// Formats the managed hook command invocation string.
 pub fn make_command_string(binary_path: &Path) -> String {
     let path_str = binary_path.to_string_lossy();
-    if path_str.contains(' ') {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/_-.,:@%+=".contains(&byte);
+    if path_str.bytes().all(plain) {
+        // Keep ordinary existing managed commands byte-for-byte compatible.
+        format!("{path_str} hook claude")
+    } else if path_str.bytes().all(|byte| plain(byte) || byte == b' ') {
+        // Also preserve the previous representation for paths with only spaces.
+        // Double quotes are safe here because substitutions, escapes and quotes
+        // have already been ruled out by the allowlist.
         format!("\"{path_str}\" hook claude")
     } else {
-        format!("{path_str} hook claude")
+        // Claude command hooks run through a shell. Single-quote the complete
+        // executable word; an embedded quote is closed, quoted, and reopened.
+        // Nothing in a valid pathname may become expansion or shell syntax.
+        let quoted = path_str.replace('\'', "'\"'\"'");
+        format!("'{quoted}' hook claude")
     }
 }
 
@@ -359,12 +377,17 @@ enum MatcherEntryClassification {
     None,
 }
 
+fn is_exact_managed_entry(entry: &Value, command: &str, timeout: u32) -> bool {
+    entry == &make_managed_entry(command, timeout)
+}
+
 /// Classifies any existing SkillRanker entry in `UserPromptSubmit`.
 fn classify_existing_entry(
     user_prompt_submit: &[Value],
     expected_command: &str,
     expected_timeout: u32,
 ) -> MatcherEntryClassification {
+    let mut matched = None;
     for (idx, item) in user_prompt_submit.iter().enumerate() {
         let Some(matcher_obj) = item.as_object() else {
             continue;
@@ -384,33 +407,25 @@ fn classify_existing_entry(
             continue;
         }
 
-        // Found a candidate. Does it match exactly?
-        if hooks_arr.len() == 1 {
-            let h = &hooks_arr[0];
-            let cmd = h.get("command").and_then(Value::as_str).unwrap_or("");
-            let timeout = h.get("timeout").and_then(Value::as_u64).unwrap_or(0) as u32;
-            let matcher = matcher_obj
-                .get("matcher")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-
-            if matcher.is_empty() && cmd == expected_command && timeout == expected_timeout {
-                return MatcherEntryClassification::ExactMatch(idx);
-            }
+        // Custom matcher/hook fields, changed types, and multiple entries must
+        // not be deleted or mistaken for an idempotent managed installation.
+        if !is_exact_managed_entry(item, expected_command, expected_timeout) {
             return MatcherEntryClassification::Conflict(
                 idx,
-                format!(
-                    "found command '{cmd}' (timeout {timeout}s), expected '{expected_command}' (timeout {expected_timeout}s)"
-                ),
+                "managed command, timeout, matcher, type, or additional fields differ from the expected entry".into(),
             );
-        } else {
+        }
+        if matched.replace(idx).is_some() {
             return MatcherEntryClassification::Conflict(
                 idx,
-                "matcher entry contains multiple hooks alongside sr hook".to_string(),
+                "multiple SkillRanker hook entries require explicit reconciliation".into(),
             );
         }
     }
-    MatcherEntryClassification::None
+    matched.map_or(
+        MatcherEntryClassification::None,
+        MatcherEntryClassification::ExactMatch,
+    )
 }
 
 /// Generates a unified diff preview for adding the managed hook entry.
@@ -445,28 +460,14 @@ type ParsedSettings = (Value, Option<Vec<u8>>, Option<ContentHash>);
 
 /// Reads and validates `settings.json`, enforcing bounded size and duplicate-key rejection.
 fn read_and_parse_settings(path: &Path) -> Result<ParsedSettings, InstallerError> {
-    if !path.exists() {
+    let Some(bytes) = read_settings_bytes(path)? else {
         return Ok((Value::Object(Map::new()), None, None));
-    }
-
-    let bytes = fs::read(path)?;
-    if bytes.len() > CONFIG_FILE_BYTES.max() {
-        return Err(InstallerError::MalformedSettings(format!(
-            "settings file exceeds maximum size bound of {} bytes",
-            CONFIG_FILE_BYTES.max()
-        )));
-    }
-
-    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-        let hash = ContentHash::from_bytes(&bytes);
-        return Ok((Value::Object(Map::new()), Some(bytes), Some(hash)));
-    }
-
-    let mut decoder = serde_json::Deserializer::from_slice(&bytes);
-    use serde::de::DeserializeSeed;
-    let val = JsonSeed(0)
-        .deserialize(&mut decoder)
-        .map_err(|e| InstallerError::MalformedSettings(format!("invalid JSON: {e}")))?;
+    };
+    let val = crate::evaluation::parse_bounded_json(&bytes, CONFIG_FILE_DEPTH.max())
+        .map_err(|_| InstallerError::MalformedSettings(format!(
+            "settings must contain exactly one valid JSON object with unique keys and at most {} levels of nesting",
+            CONFIG_FILE_DEPTH.max()
+        )))?;
 
     if !val.is_object() {
         return Err(InstallerError::MalformedSettings(
@@ -476,6 +477,77 @@ fn read_and_parse_settings(path: &Path) -> Result<ParsedSettings, InstallerError
 
     let hash = ContentHash::from_bytes(&bytes);
     Ok((val, Some(bytes), Some(hash)))
+}
+
+/// Bound allocation before reading and reject devices/FIFOs without waiting for
+/// a producer. The descriptor checked as regular is the descriptor read; a
+/// symlink swap cannot redirect it. Both initial and publication reads use this.
+fn read_settings_bytes(path: &Path) -> Result<Option<Vec<u8>>, InstallerError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(nix::libc::ELOOP) => {
+            return Err(InstallerError::MalformedSettings(
+                "settings target must be a regular file, not a symlink".into(),
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(InstallerError::MalformedSettings(
+            "settings target must be a regular file".into(),
+        ));
+    }
+    let max = CONFIG_FILE_BYTES.max();
+    let oversized = || {
+        InstallerError::MalformedSettings(format!(
+            "settings file exceeds maximum size bound of {max} bytes"
+        ))
+    };
+    if metadata.len() > max as u64 {
+        return Err(oversized());
+    }
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(oversized());
+    }
+    Ok(Some(bytes))
+}
+
+/// A readable input must not become an oversized settings file after adding a
+/// hook or pretty-printing. Prepare the bounded replacement before any backup
+/// or mutation; never allocate an unbounded formatted copy of unrelated data.
+fn encode_settings(settings: &Value) -> Result<Vec<u8>, InstallerError> {
+    struct BoundedSettings(Vec<u8>);
+    impl Write for BoundedSettings {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > CONFIG_FILE_BYTES.max().saturating_sub(self.0.len()) {
+                return Err(std::io::Error::other("settings size bound exceeded"));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut buffer = BoundedSettings(Vec::new());
+    let oversized = || {
+        InstallerError::MalformedSettings(format!(
+            "updated settings would exceed maximum size bound of {} bytes",
+            CONFIG_FILE_BYTES.max()
+        ))
+    };
+    serde_json::to_writer_pretty(&mut buffer, settings).map_err(|_| oversized())?;
+    buffer.write_all(b"\n").map_err(|_| oversized())?;
+    Ok(buffer.0)
 }
 
 /// RAII lock guard that serializes cooperating installers using `flock`.
@@ -507,15 +579,11 @@ impl SettingsLockGuard {
     }
 }
 
-/// Publishes modified settings JSON to `settings_file` atomically via temporary file and rename.
-fn publish_settings_atomically(
+fn check_settings_unchanged(
     settings_file: &Path,
-    new_value: &Value,
     expected_base_hash: Option<ContentHash>,
 ) -> Result<(), InstallerError> {
-    // Check if target was modified externally during our work
-    if settings_file.exists() {
-        let current_bytes = fs::read(settings_file)?;
+    if let Some(current_bytes) = read_settings_bytes(settings_file)? {
         let current_hash = ContentHash::from_bytes(&current_bytes);
         if expected_base_hash != Some(current_hash) {
             return Err(InstallerError::ExternalModificationDetected(
@@ -527,6 +595,16 @@ fn publish_settings_atomically(
             "settings file was removed externally during installation; aborting".into(),
         ));
     }
+    Ok(())
+}
+
+/// Publishes prepared bounded settings JSON atomically via temporary file and rename.
+fn publish_settings_atomically(
+    settings_file: &Path,
+    new_bytes: &[u8],
+    expected_base_hash: Option<ContentHash>,
+) -> Result<(), InstallerError> {
+    check_settings_unchanged(settings_file, expected_base_hash.clone())?;
 
     let parent = settings_file.parent().ok_or_else(|| {
         InstallerError::InvalidUsage("settings file has no parent directory".into())
@@ -547,14 +625,12 @@ fn publish_settings_atomically(
         TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
 
-    let pretty_bytes = serde_json::to_vec_pretty(new_value)
-        .map_err(|e| InstallerError::MalformedSettings(e.to_string()))?;
-
     {
-        let mut tmp_file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut tmp_file = options.open(&tmp_path)?;
 
         #[cfg(unix)]
         {
@@ -566,15 +642,16 @@ fn publish_settings_atomically(
             } else {
                 0o600
             };
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode));
+            tmp_file.set_permissions(fs::Permissions::from_mode(mode))?;
         }
 
-        use std::io::Write;
-        tmp_file.write_all(&pretty_bytes)?;
-        tmp_file.write_all(b"\n")?;
+        tmp_file.write_all(new_bytes)?;
         tmp_file.sync_all()?;
     }
 
+    // Recheck after formatting/writing too. External editors still do not
+    // participate in our lock, so this is conflict detection, not filesystem CAS.
+    check_settings_unchanged(settings_file, expected_base_hash)?;
     fs::rename(&tmp_path, settings_file).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         InstallerError::Io(e)
@@ -649,6 +726,11 @@ pub fn install_hook(options: &InstallOptions) -> Result<InstallOutcome, Installe
         }),
         MatcherEntryClassification::None => {
             let diff = generate_install_diff(&settings_path, &managed_entry);
+            user_prompt_submit
+                .as_array_mut()
+                .unwrap()
+                .push(managed_entry);
+            let new_bytes = encode_settings(&settings)?;
             if !options.apply {
                 return Ok(InstallOutcome::Preview {
                     diff,
@@ -669,13 +751,7 @@ pub fn install_hook(options: &InstallOptions) -> Result<InstallOutcome, Installe
                 write_backup(&settings_path, b"{}")?
             };
 
-            // Add new entry
-            user_prompt_submit
-                .as_array_mut()
-                .unwrap()
-                .push(managed_entry);
-
-            publish_settings_atomically(&settings_path, &settings, base_hash)?;
+            publish_settings_atomically(&settings_path, &new_bytes, base_hash)?;
 
             Ok(InstallOutcome::Applied {
                 backup_path,
@@ -704,15 +780,6 @@ pub fn uninstall_hook(
     }
 
     let settings_path = resolve_settings_file(harness, settings_file)?;
-    if !settings_path.exists() {
-        return Ok(UninstallOutcome::NotInstalled {
-            message: format!(
-                "Settings file {} does not exist; no hook installed.",
-                settings_path.display()
-            ),
-        });
-    }
-
     let binary_path = resolve_binary_path(binary_path)?;
     let command_str = make_command_string(&binary_path);
     let (mut settings, original_bytes, base_hash) = read_and_parse_settings(&settings_path)?;
@@ -725,6 +792,11 @@ pub fn uninstall_hook(
             ),
         });
     };
+    if !hooks_obj.is_object() {
+        return Err(InstallerError::MalformedSettings(
+            "existing 'hooks' property in settings must be a JSON object".into(),
+        ));
+    }
 
     let Some(user_prompt_submit) = hooks_obj.get_mut("UserPromptSubmit") else {
         return Ok(UninstallOutcome::NotInstalled {
@@ -759,6 +831,19 @@ pub fn uninstall_hook(
         MatcherEntryClassification::ExactMatch(idx) => {
             let removed_entry = arr[idx].clone();
             let diff = generate_uninstall_diff(&settings_path, &removed_entry);
+            arr.remove(idx);
+
+            // Clean up only the containers emptied by removing our exact entry.
+            if arr.is_empty() {
+                hooks_obj
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("UserPromptSubmit");
+            }
+            if hooks_obj.as_object().is_some_and(|h| h.is_empty()) {
+                settings.as_object_mut().unwrap().remove("hooks");
+            }
+            let new_bytes = encode_settings(&settings)?;
 
             if !apply {
                 return Ok(UninstallOutcome::Preview {
@@ -779,20 +864,7 @@ pub fn uninstall_hook(
                 write_backup(&settings_path, b"{}")?
             };
 
-            arr.remove(idx);
-
-            // Clean up empty UserPromptSubmit or hooks if no hooks remain
-            if arr.is_empty() {
-                hooks_obj
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("UserPromptSubmit");
-            }
-            if hooks_obj.as_object().is_some_and(|h| h.is_empty()) {
-                settings.as_object_mut().unwrap().remove("hooks");
-            }
-
-            publish_settings_atomically(&settings_path, &settings, base_hash)?;
+            publish_settings_atomically(&settings_path, &new_bytes, base_hash)?;
 
             Ok(UninstallOutcome::Applied {
                 backup_path,
