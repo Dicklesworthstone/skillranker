@@ -58,6 +58,8 @@ pub struct PiSkillSelection {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PiSnapshot {
     pub context: NormalizedContext,
+    /// Publication witness from the same bounded header and tail read.
+    pub source_version: Option<super::freshness::SourceVersion>,
     /// Explicit native expansions on retained user events. These are user
     /// requirements, never successful-load or rendered-version evidence.
     pub skill_selections: Vec<PiSkillSelection>,
@@ -221,6 +223,10 @@ fn read_snapshot(path: &Path, workspace: &Path, kind: CursorKind) -> Result<PiSn
     let mut snapshot = parse_window(&header, &bytes, workspace, kind, start > header_len)?;
     snapshot.cursor.identity = identity;
     snapshot.cursor.byte_offset = start + complete_prefix_len(&bytes) as u64;
+    snapshot.source_version = Some(super::freshness::SourceVersion::captured(
+        identity,
+        &[(0, &header), (start, &bytes)],
+    ));
     Ok(snapshot)
 }
 
@@ -550,6 +556,7 @@ fn parse_window(
     Ok(PiSnapshot {
         context,
         skill_selections,
+        source_version: None,
         cursor: JsonlCursor {
             kind,
             identity: FileIdentity::new(0, 0),

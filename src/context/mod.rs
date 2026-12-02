@@ -11,6 +11,7 @@ pub mod claude;
 pub mod codex;
 #[cfg(unix)]
 pub mod discovery;
+pub mod freshness;
 pub mod jsonl;
 pub mod overlay;
 #[cfg(unix)]

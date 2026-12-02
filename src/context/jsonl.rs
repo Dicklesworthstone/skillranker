@@ -124,6 +124,8 @@ pub struct SkippedRecord {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JsonlSnapshot {
     pub cursor: JsonlCursor,
+    /// Publication witness from the same bounded descriptor read.
+    pub source_version: Option<super::freshness::SourceVersion>,
     pub events: Vec<NormalizedEvent>,
     pub incomplete_tail: bool,
     pub truncated_history: bool,
@@ -421,7 +423,7 @@ fn read_window(
             window.kind.record_cap() / 2,
         )?;
     }
-    parse_window(
+    let mut snapshot = parse_window(
         &buf[offset..],
         window.start + offset as u64,
         offset == 0 && window.align_to_record,
@@ -434,7 +436,12 @@ fn read_window(
             unread_backlog,
             rebuilt: window.rebuilt,
         },
-    )
+    )?;
+    snapshot.source_version = Some(super::freshness::SourceVersion::captured(
+        window.identity,
+        &[(window.start, &buf)],
+    ));
+    Ok(snapshot)
 }
 
 /// Keep complete source records nearest the watermark. The most recent one
@@ -528,6 +535,7 @@ fn parse_window(
             Some(i) => offset = i + 1,
             None => {
                 return Ok(JsonlSnapshot {
+                    source_version: None,
                     cursor: JsonlCursor {
                         kind,
                         identity,
@@ -670,6 +678,7 @@ fn parse_window(
     let incomplete_tail = offset < buf.len() && !hit_record_cap;
     let missing_tool_counterpart = results.iter().any(|id| !invocations.contains(id.as_str()));
     Ok(JsonlSnapshot {
+        source_version: None,
         cursor: JsonlCursor {
             kind,
             identity,

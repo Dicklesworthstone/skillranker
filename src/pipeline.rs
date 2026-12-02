@@ -271,6 +271,8 @@ struct Progress {
     expected_wide_digest: Option<WidePreview>,
     /// The advisory snoozes this decision applied, for its provenance.
     snooze_provenance: Option<Value>,
+    /// Exact source generation captured by a native transcript reader.
+    source_fence: Option<crate::context::freshness::SourceFence>,
 }
 
 /// Identity and cost carried out of a failing run, so an unavailable event can
@@ -1029,6 +1031,32 @@ async fn execute_pipeline_supplied(
         }
         result => result,
     };
+    // Revalidate the same bounded native bytes after provider work, lease
+    // completion and any required export. This shared boundary also covers
+    // cache hits, wide-only abstention and explicit zero-provider decisions.
+    let result = result.and_then(|doc| {
+        if matches!(
+            doc.kind(),
+            OutputKind::Decision(
+                crate::output::Decision::Ranked
+                    | crate::output::Decision::Abstain
+                    | crate::output::Decision::Explicit
+            )
+        ) && let Some(source) = progress.source_fence.as_ref()
+        {
+            source.validate(invocation, cx).map_err(|error| match error {
+                crate::context::freshness::FreshnessError::Changed => failure(
+                    ErrorKind::Superseded,
+                    "The selected transcript changed before publication; capture the current turn again",
+                ),
+                crate::context::freshness::FreshnessError::Deadline => failure(
+                    ErrorKind::Timeout,
+                    "The transcript publication check exceeded the invocation deadline",
+                ),
+            })?;
+        }
+        Ok(doc)
+    });
     // Lease completion, privacy checks and required export can still fail after
     // rank_once returns. Settle those failures before committing prepared success.
     finalize_failed_recording(invocation, &mut progress, result.as_ref().err());
@@ -1705,6 +1733,9 @@ async fn rank_once(
                     "Pi ranking requires a complete transcript with verified active-branch ancestry",
                 ));
             }
+            progress.source_fence = snapshot.source_version.clone().map(|version| {
+                crate::context::freshness::SourceFence::new(transcript_path, version, None)
+            });
             transcript_gaps = snapshot.missing_tool_counterpart;
             native_selected_leaf = snapshot.cursor.last_event_id;
             native_skill_selections = snapshot
@@ -1742,6 +1773,9 @@ async fn rank_once(
                     "Codex ranking requires a complete transcript with verified active history",
                 ));
             }
+            progress.source_fence = snapshot.source_version.clone().map(|version| {
+                crate::context::freshness::SourceFence::new(transcript_path, version, None)
+            });
             transcript_gaps = snapshot.missing_tool_counterpart;
             native_selected_leaf = snapshot.cursor.last_event_id;
             native_skill_selections = snapshot
@@ -1796,6 +1830,9 @@ async fn rank_once(
                         )
                     })?;
 
+            progress.source_fence = snapshot.source_version.clone().map(|version| {
+                crate::context::freshness::SourceFence::new(transcript_path, version, None)
+            });
             transcript_windowed = snapshot.truncated_history;
             transcript_gaps = snapshot.incomplete_tail
                 || snapshot.unread_backlog
@@ -1969,6 +2006,16 @@ async fn rank_once(
                     format!("Claude prompt overlay failed: {e}"),
                 ),
             })?;
+            if let (Some(path), Some(version)) = (
+                overlay_request.hook_input.transcript_path.as_ref(),
+                overlay.source_version.as_ref(),
+            ) {
+                progress.source_fence = Some(crate::context::freshness::SourceFence::new(
+                    PathBuf::from(path.as_str()),
+                    version.clone(),
+                    crate::context::overlay::PromptEcho::from_overlay(&overlay_request, &overlay),
+                ));
+            }
             transcript_gaps = overlay.context_quality == crate::output::ContextQuality::Partial;
             transcript_windowed = overlay
                 .active_branch

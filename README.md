@@ -783,6 +783,16 @@ truncation, compaction, and incomplete final lines are handled explicitly. An
 empty first transcript can still yield prompt-only context; malformed existing
 history is a different condition.
 
+Before publishing a native transcript decision, `sr` rechecks the exact file
+identity and bounded complete-record bytes used for that request. New completed
+events, rewrites, replacement, truncation, or a changed native branch/rollback
+invalidate the result as `unavailable / superseded`, including cached decisions
+and abstentions. Bounded unfinished writes can remain pending. A Claude hook's
+own prompt may flush once when its exact identity, session, parent, and text
+prove it is the captured request. This check shares the original deadline and
+retains incurred provider usage when a result becomes stale; its private file
+witness never enters provider input or persisted context.
+
 Manual Claude transcript ranking selects the main conversation from parent links
 and assistant response identities before choosing its current user request.
 Completed parallel tool results remain available to task anchoring, load evidence,

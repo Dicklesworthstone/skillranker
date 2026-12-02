@@ -109,6 +109,100 @@ pub struct ClaudeOverlayResult {
     pub context_quality: ContextQuality,
     pub prompt_overlaid: bool,
     pub deduplicated_by_event_id: bool,
+    /// Private publication witness from the exact authorized transcript read.
+    pub source_version: Option<super::freshness::SourceVersion>,
+    /// Includes sidechains and inactive branches for echo identity validation.
+    pub(crate) source_event_ids: BTreeSet<EventId>,
+}
+
+/// One pending prompt may be flushed while its hook ranks. Only matching
+/// event identity, parentage, session and complete user text prove that this
+/// append is the already captured request rather than a newer turn.
+#[derive(Clone)]
+pub(crate) struct PromptEcho {
+    id: EventId,
+    session: Option<SessionId>,
+    parent: Option<EventId>,
+    text: PrivateText,
+    source_event_ids: BTreeSet<EventId>,
+}
+
+impl PromptEcho {
+    pub(crate) fn from_overlay(
+        request: &ClaudeOverlayRequest,
+        result: &ClaudeOverlayResult,
+    ) -> Option<Self> {
+        if !result.prompt_overlaid || result.deduplicated_by_event_id {
+            return None;
+        }
+        let id = request.hook_input.prompt_id.as_ref()?;
+        let event = result.events.iter().find(|event| {
+            event.event_id.as_ref() == Some(id)
+                && event.kind == EventKind::Message
+                && event.role == Role::User
+        })?;
+        Some(Self {
+            id: id.clone(),
+            session: result.session_id.clone(),
+            parent: event.parent_id.clone(),
+            text: event.text.clone(),
+            source_event_ids: result.source_event_ids.clone(),
+        })
+    }
+
+    pub(crate) fn accepts(&self, appended: &[u8]) -> bool {
+        let mut matched = false;
+        for line in appended.split(|byte| *byte == b'\n') {
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let Ok(record) = project_overlay_record(line) else {
+                return false;
+            };
+            if record.metadata.sidechain
+                || record.metadata.attachments_omitted
+                || record.metadata.content_omitted
+                || record
+                    .metadata
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|id| Some(id) != self.session.as_ref())
+            {
+                return false;
+            }
+            // A bookkeeping row with no graph node cannot add another turn.
+            if record.events.is_empty() && record.metadata.placeholder.is_none() {
+                continue;
+            }
+            if matched || record.events.len() != 1 {
+                return false;
+            }
+            let event = &record.events[0];
+            let Some(event_id) = event.event_id.as_ref() else {
+                return false;
+            };
+            if self.source_event_ids.contains(event_id)
+                || (event_id == &self.id
+                    && record
+                        .recorded_prompt
+                        .as_ref()
+                        .is_some_and(|id| id != &self.id))
+                || record.metadata.session_id != self.session
+                || event.kind != EventKind::Message
+                || event.role != Role::User
+                || event.tool.is_some()
+                || event.parent_id != self.parent
+                || event.text != self.text
+                || event.agent_id.is_some()
+                || event.branch_id.is_some()
+                || (event_id != &self.id && record.recorded_prompt.as_ref() != Some(&self.id))
+            {
+                return false;
+            }
+            matched = true;
+        }
+        matched
+    }
 }
 
 /// Apply authoritative Claude `UserPromptSubmit` prompt overlay.
@@ -175,6 +269,8 @@ pub fn apply_claude_prompt_overlay_before(
             context_quality: ContextQuality::PromptOnly,
             prompt_overlaid: true,
             deduplicated_by_event_id: false,
+            source_version: None,
+            source_event_ids: BTreeSet::new(),
         });
     };
 
@@ -210,6 +306,8 @@ pub fn apply_claude_prompt_overlay_before(
             context_quality: ContextQuality::PromptOnly,
             prompt_overlaid: true,
             deduplicated_by_event_id: false,
+            source_version: Some(super::freshness::SourceVersion::missing()),
+            source_event_ids: BTreeSet::new(),
         });
     }
 
@@ -234,6 +332,10 @@ pub fn apply_claude_prompt_overlay_before(
     {
         return Err(malformed("transcript changed during read"));
     }
+    let source_version = super::freshness::SourceVersion::captured(
+        super::jsonl::FileIdentity::from_metadata(&before),
+        &[(start, &file_bytes)],
+    );
     checkpoint(clock)?;
     let mut partial = start > 0 || (!file_bytes.is_empty() && !file_bytes.ends_with(b"\n"));
     let aligned = if start == 0 {
@@ -545,6 +647,8 @@ pub fn apply_claude_prompt_overlay_before(
         },
         prompt_overlaid: true,
         deduplicated_by_event_id: matched_index.is_some(),
+        source_version: Some(source_version),
+        source_event_ids: event_ids,
     })
 }
 
@@ -647,7 +751,7 @@ fn malformed(detail: &str) -> OverlayError {
     OverlayError::MalformedTranscript(detail.to_owned())
 }
 
-fn open_transcript(
+pub(crate) fn open_transcript(
     path: &Path,
     root: Option<&Path>,
     clock: &EntryClock,

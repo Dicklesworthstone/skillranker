@@ -65,6 +65,8 @@ pub struct CodexSkillSelection {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CodexSnapshot {
     pub context: NormalizedContext,
+    /// Publication witness from the same bounded header and tail read.
+    pub source_version: Option<super::freshness::SourceVersion>,
     /// Selected targets belonging to retained canonical user events. Callers
     /// must select the current request or its proven task anchor before local
     /// roster resolution; older selections are not global requirements.
@@ -230,6 +232,10 @@ fn read_snapshot(
     }
     let mut snapshot = parse_window(&header, &bytes, workspace, kind, start, start > header_len)?;
     snapshot.cursor.identity = identity;
+    snapshot.source_version = Some(super::freshness::SourceVersion::captured(
+        identity,
+        &[(0, &header), (start, &bytes)],
+    ));
     Ok(snapshot)
 }
 
@@ -780,6 +786,7 @@ fn parse_window(
     Ok(CodexSnapshot {
         context,
         skill_selections: Vec::new(),
+        source_version: None,
         cursor: JsonlCursor {
             kind,
             identity: FileIdentity::new(0, 0),
@@ -1729,6 +1736,7 @@ fn parse_paginated(
     Ok(CodexSnapshot {
         context,
         skill_selections,
+        source_version: None,
         cursor: JsonlCursor {
             kind,
             identity: FileIdentity::new(0, 0),

@@ -1,0 +1,349 @@
+use super::{FreshnessError, SourceFence, SourceVersion};
+use crate::adapter::{ClaudeUserPromptSubmit, UnknownFieldPolicy};
+use crate::context::CursorKind;
+use crate::context::jsonl::snapshot_jsonl;
+use crate::context::overlay::{
+    ClaudeOverlayRequest, PromptEcho, apply_claude_prompt_overlay_before,
+};
+use crate::limits::DurationMillis;
+use crate::runtime::{EntryClock, ProcessInvocation};
+use serde_json::{Value, json};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const STAMP: &str = "2026-11-30T12:00:00Z";
+
+fn clock() -> EntryClock {
+    EntryClock::capture_with(
+        DurationMillis::new("test", 10_000, 30_000).unwrap(),
+        DurationMillis::new("cleanup", 500, 30_000).unwrap(),
+    )
+    .unwrap()
+}
+
+// Retained, following the repository's no-automatic-deletion policy.
+fn directory() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "sr-source-generation-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    root
+}
+
+fn lines(records: &[Value]) -> Vec<u8> {
+    records
+        .iter()
+        .flat_map(|record| format!("{record}\n").into_bytes())
+        .collect()
+}
+
+fn append(path: &Path, bytes: &[u8]) {
+    OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
+fn user(id: &str, parent: Option<&str>, text: &str) -> Value {
+    json!({"type":"user","uuid":id,"parentUuid":parent,"sessionId":"session-1",
+        "message":{"role":"user","content":text}})
+}
+
+fn capture(path: &Path, invocation: &ProcessInvocation) -> SourceVersion {
+    snapshot_jsonl(
+        invocation,
+        &invocation.request_cx().unwrap(),
+        path,
+        None,
+        CursorKind::Ranking,
+    )
+    .unwrap()
+    .source_version
+    .expect("the real reader must capture its exact source generation")
+}
+
+#[test]
+fn an_exhausted_publication_budget_is_a_deadline_failure() {
+    let path = directory().join("session.jsonl");
+    let clock = EntryClock::capture_with(
+        DurationMillis::new("test", 2, 30_000).unwrap(),
+        DurationMillis::new("cleanup", 1, 30_000).unwrap(),
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    assert_eq!(
+        SourceVersion::missing().validate(&path, &clock, None),
+        Err(FreshnessError::Deadline)
+    );
+}
+
+#[test]
+fn captured_complete_records_survive_an_unfinished_append_but_not_its_completion() {
+    let path = directory().join("session.jsonl");
+    fs::write(&path, lines(&[user("u1", None, "Repair tests")])).unwrap();
+    let invocation = ProcessInvocation::from_clock(clock()).unwrap();
+    let version = capture(&path, &invocation);
+    let cx = invocation.request_cx().unwrap();
+    let fence = SourceFence::new(path.clone(), version.clone(), None);
+    assert_eq!(fence.validate(&invocation, &cx), Ok(()));
+
+    // An incomplete record was not consumed by the adapter and cannot yet
+    // change its represented request. The newline makes the new turn real.
+    append(
+        &path,
+        user("u2", Some("u1"), "Different task")
+            .to_string()
+            .as_bytes(),
+    );
+    assert_eq!(fence.validate(&invocation, &cx), Ok(()));
+    append(&path, b"\n");
+    assert_eq!(
+        fence.validate(&invocation, &cx),
+        Err(FreshnessError::Changed)
+    );
+
+    let fresh = capture(&path, &invocation);
+    assert_eq!(fresh.validate(&path, &invocation.clock(), None), Ok(()));
+    assert_ne!(version, fresh);
+    let _ = invocation.shutdown();
+}
+
+#[test]
+fn rewrite_compaction_and_same_bytes_replacement_invalidate_the_captured_generation() {
+    for mutation in ["rewrite", "compact", "replace"] {
+        let root = directory();
+        let path = root.join("session.jsonl");
+        let original = lines(&[
+            user("u1", None, "Repair tests"),
+            user("u2", Some("u1"), "Review tests"),
+        ]);
+        fs::write(&path, &original).unwrap();
+        let invocation = ProcessInvocation::from_clock(clock()).unwrap();
+        let version = capture(&path, &invocation);
+        match mutation {
+            "rewrite" => {
+                // Same length, same inode: length and identity alone are not
+                // a generation fence.
+                let changed = String::from_utf8(original.clone())
+                    .unwrap()
+                    .replace("Review tests", "Change tests");
+                assert_eq!(changed.len(), original.len());
+                fs::write(&path, changed).unwrap();
+            }
+            "compact" => fs::write(&path, lines(&[user("u2", None, "Review tests")])).unwrap(),
+            "replace" => {
+                let replacement = root.join("replacement.jsonl");
+                fs::write(&replacement, &original).unwrap();
+                fs::rename(replacement, &path).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            version.validate(&path, &invocation.clock(), None),
+            Err(FreshnessError::Changed),
+            "{mutation}"
+        );
+        let _ = invocation.shutdown();
+    }
+}
+
+fn overlay(
+    root: &Path,
+    missing: bool,
+    prompt_id: Option<&str>,
+) -> (PathBuf, SourceVersion, Option<PromptEcho>) {
+    let path = root.join("session.jsonl");
+    if !missing {
+        fs::write(&path, lines(&[user("history", None, "Previous turn")])).unwrap();
+    }
+    let mut hook = json!({"hook_event_name":"UserPromptSubmit","session_id":"session-1",
+        "prompt":"Repair tests","transcript_path":path});
+    if let Some(id) = prompt_id {
+        hook["prompt_id"] = json!(id);
+    }
+    let request = ClaudeOverlayRequest {
+        hook_input: ClaudeUserPromptSubmit::from_json(
+            &serde_json::to_vec(&hook).unwrap(),
+            UnknownFieldPolicy::RetainAdditive,
+        )
+        .unwrap(),
+        transcript_path: Some(path.clone()),
+        authorized_root: Some(root.to_path_buf()),
+    };
+    let result = apply_claude_prompt_overlay_before(&request, &clock()).unwrap();
+    let echo = PromptEcho::from_overlay(&request, &result);
+    (path, result.source_version.unwrap(), echo)
+}
+
+#[test]
+fn pending_hook_prompt_can_be_flushed_with_its_own_identity_and_parentage() {
+    for missing in [false, true] {
+        for different_uuid in [false, true] {
+            let root = directory();
+            let (path, version, echo) = overlay(&root, missing, Some("pending"));
+            let parent = if missing { None } else { Some("history") };
+            let mut flushed = user("pending", parent, "Repair tests");
+            if different_uuid {
+                flushed["uuid"] = json!("native-uuid");
+                flushed["promptId"] = json!("pending");
+            }
+            let bytes = lines(&[flushed]);
+            if missing {
+                fs::write(&path, bytes).unwrap();
+            } else {
+                append(&path, &bytes);
+            }
+            assert_eq!(version.validate(&path, &clock(), echo.as_ref()), Ok(()));
+            append(
+                &path,
+                &lines(&[user("next", Some("pending"), "Repair tests")]),
+            );
+            assert_eq!(
+                version.validate(&path, &clock(), echo.as_ref()),
+                Err(FreshnessError::Changed),
+                "a repeated identical prompt is still a new turn"
+            );
+        }
+    }
+}
+
+#[test]
+fn prompt_echo_requires_identity_session_parent_and_text_without_extra_activity() {
+    for mismatch in [
+        "identity",
+        "conflicting-prompt-id",
+        "reused-event-id",
+        "missing-event-id",
+        "session",
+        "missing-session",
+        "parent",
+        "text",
+        "assistant",
+        "no-hook-id",
+    ] {
+        let root = directory();
+        let prompt_id = (mismatch != "no-hook-id").then_some("pending");
+        let (path, version, echo) = overlay(&root, false, prompt_id);
+        let mut flushed = user("pending", Some("history"), "Repair tests");
+        match mismatch {
+            "identity" => flushed["uuid"] = json!("next"),
+            "conflicting-prompt-id" => flushed["promptId"] = json!("another-prompt"),
+            "reused-event-id" => {
+                flushed["uuid"] = json!("history");
+                flushed["promptId"] = json!("pending");
+            }
+            "missing-event-id" => {
+                flushed.as_object_mut().unwrap().remove("uuid");
+                flushed["promptId"] = json!("pending");
+            }
+            "session" => flushed["sessionId"] = json!("foreign-session"),
+            "missing-session" => {
+                flushed.as_object_mut().unwrap().remove("sessionId");
+            }
+            "parent" => flushed["parentUuid"] = json!("foreign-parent"),
+            "text" => flushed["message"]["content"] = json!("Delete tests"),
+            "assistant" => {
+                flushed["type"] = json!("assistant");
+                flushed["message"]["role"] = json!("assistant");
+            }
+            "no-hook-id" => {}
+            _ => unreachable!(),
+        }
+        append(&path, &lines(&[flushed]));
+        assert_eq!(
+            version.validate(&path, &clock(), echo.as_ref()),
+            Err(FreshnessError::Changed),
+            "{mismatch}"
+        );
+    }
+}
+
+#[test]
+fn pi_selected_leaf_rewrite_is_fenced_even_when_the_transcript_length_is_unchanged() {
+    let root = directory();
+    let path = root.join("session.jsonl");
+    let records = [
+        json!({"type":"session","version":3,"id":"pi-session","cwd":root,"timestamp":STAMP,"leafId":"left"}),
+        json!({"type":"message","id":"root","parentId":null,"timestamp":STAMP,
+            "message":{"role":"user","content":"Original request","timestamp":1}}),
+        json!({"type":"message","id":"left","parentId":"root","timestamp":STAMP,
+            "message":{"role":"user","content":"Repair tests","timestamp":2}}),
+        json!({"type":"message","id":"next","parentId":"root","timestamp":STAMP,
+            "message":{"role":"user","content":"Review code","timestamp":3}}),
+    ];
+    let bytes = lines(&records);
+    fs::write(&path, &bytes).unwrap();
+    let invocation = ProcessInvocation::from_clock(clock()).unwrap();
+    let snapshot = crate::context::pi::snapshot_pi(
+        &invocation,
+        &invocation.request_cx().unwrap(),
+        &path,
+        &root,
+        CursorKind::Ranking,
+    )
+    .unwrap();
+    let version = snapshot.source_version.unwrap();
+    assert_eq!(version.validate(&path, &invocation.clock(), None), Ok(()));
+    let changed = String::from_utf8(bytes.clone()).unwrap().replacen(
+        "\"leafId\":\"left\"",
+        "\"leafId\":\"next\"",
+        1,
+    );
+    assert_ne!(changed.as_bytes(), bytes);
+    assert_eq!(changed.len(), bytes.len());
+    fs::write(&path, changed).unwrap();
+    assert_eq!(
+        version.validate(&path, &invocation.clock(), None),
+        Err(FreshnessError::Changed)
+    );
+    let _ = invocation.shutdown();
+}
+
+#[test]
+fn codex_rollback_after_capture_invalidates_the_current_turn() {
+    let root = directory();
+    let path = root.join("rollout.jsonl");
+    let record = |kind, payload| json!({"timestamp":STAMP,"type":kind,"payload":payload});
+    fs::write(&path, lines(&[
+        record("session_meta", json!({"id":"thread-1","session_id":"thread-1","cwd":root,
+            "timestamp":STAMP,"originator":"codex_cli_rs","cli_version":"fixture","source":"cli",
+            "history_mode":"legacy","history_base":null})),
+        record("event_msg", json!({"type":"task_started","turn_id":"turn-1"})),
+        record("event_msg", json!({"type":"user_message","message":"Repair tests","images":[],"local_images":[]})),
+    ])).unwrap();
+    let invocation = ProcessInvocation::from_clock(clock()).unwrap();
+    let snapshot = crate::context::codex::snapshot_codex(
+        &invocation,
+        &invocation.request_cx().unwrap(),
+        &path,
+        &root,
+        CursorKind::Ranking,
+    )
+    .unwrap();
+    let version = snapshot.source_version.unwrap();
+    assert_eq!(version.validate(&path, &invocation.clock(), None), Ok(()));
+    append(
+        &path,
+        &lines(&[record(
+            "event_msg",
+            json!({"type":"thread_rolled_back","num_turns":1}),
+        )]),
+    );
+    assert_eq!(
+        version.validate(&path, &invocation.clock(), None),
+        Err(FreshnessError::Changed)
+    );
+    let _ = invocation.shutdown();
+}

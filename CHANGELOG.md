@@ -106,6 +106,13 @@
 
 ### Fixed
 
+- Native Claude, Codex, and Pi ranking now revalidates its captured transcript
+  generation before publishing a decision. New completed activity, rewritten or
+  replaced input, compaction, and changed native branch/rollback state supersede
+  stale ranked, abstained, explicit, and cached results while retaining provider
+  usage. Bounded unfinished writes and one identity-proven Claude hook prompt
+  flush remain supported under the original deadline; private source witnesses
+  never enter provider input or persisted context.
 - Evaluation metrics now retain operationally unavailable cases in their
   independently judged advisory cohorts. Positive/no-match membership no longer
   depends on provider success; explicit and unjudged cases keep their separate
