@@ -256,8 +256,11 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
             w_phase: profile.w_phase,
             top_k: u32::try_from(profile.top_k)
                 .map_err(|_| invalid("captured top_k exceeds the calibration policy bounds"))?,
-            // The replay converter verifies the offered M=8 shortlist.
-            shortlist_m: ManagedRankingPolicy::BASELINE.shortlist_m,
+            // The replay converter verifies the actual offered top min(M, N)
+            // set and upgrades legacy compatible evidence to explicit M=8.
+            shortlist_m: case
+                .shortlist_m
+                .ok_or_else(|| invalid("captured calibration shortlist is absent"))?,
         };
         policy
             .validate()

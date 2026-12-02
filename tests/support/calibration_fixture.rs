@@ -66,8 +66,14 @@ fn stage(name: &str, options: Vec<FrozenOption>) -> (FrozenStage, Response) {
             answers.insert(key.into(), json!({"type":"noul", "noul":value}));
         }
         let phases = [
-            "conversing", "debugging", "implementing", "other", "planning",
-            "releasing", "reviewing", "testing",
+            "conversing",
+            "debugging",
+            "implementing",
+            "other",
+            "planning",
+            "releasing",
+            "reviewing",
+            "testing",
         ];
         questions.push((
             wide::PHASE.into(),
@@ -100,7 +106,7 @@ fn stage(name: &str, options: Vec<FrozenOption>) -> (FrozenStage, Response) {
             ));
             answers.insert(
                 key,
-                json!({"type":"noul", "noul":0.9 - index as f64 * 0.05}),
+                json!({"type":"noul", "noul":(0.9 - index as f64 * 0.05).max(0.05)}),
             );
         }
     }
@@ -209,7 +215,10 @@ pub fn fixture(
     let (wide_stage, wide_answer) = stage("wide", options.clone());
     let (rerank_stage, rerank_answer) = stage(
         "rerank",
-        offered.iter().map(|&index| options[index].clone()).collect(),
+        offered
+            .iter()
+            .map(|&index| options[index].clone())
+            .collect(),
     );
     let (wide_choice, wide_probability, wide_distribution) =
         projected_distribution(&wide_stage, &wide_answer);
@@ -219,8 +228,8 @@ pub fn fixture(
         .options
         .iter()
         .map(|option| {
-            let Answer::Noul(fit) = rerank_answer.answers
-                [&format!("{}{}", rerank::FIT_PREFIX, option.option_id)]
+            let Answer::Noul(fit) =
+                rerank_answer.answers[&format!("{}{}", rerank::FIT_PREFIX, option.option_id)]
             else {
                 panic!("fit fixture")
             };
@@ -330,6 +339,7 @@ pub fn fixture(
                 w_prior: 0.0,
                 w_phase: 0.0,
                 top_k: 1,
+                shortlist_m: None,
             },
         },
         historical_decision: history,
@@ -378,11 +388,7 @@ pub fn reseal(replay: &mut ReplayCase) {
     replay.validate().expect("valid frozen replay fixture");
 }
 
-pub fn unavailable(
-    record: &mut EvaluationCaseRecord,
-    replay: &mut ReplayCase,
-    retain_wide: bool,
-) {
+pub fn unavailable(record: &mut EvaluationCaseRecord, replay: &mut ReplayCase, retain_wide: bool) {
     replay.recorded_responses.rerank = None;
     let frozen = replay.frozen_inputs.as_mut().unwrap();
     if retain_wide {

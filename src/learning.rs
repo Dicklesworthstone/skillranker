@@ -29,7 +29,7 @@ fn strict_json(text: &str) -> Result<Value, LearningError> {
 }
 
 pub const CALIBRATION_SCHEMA: &str = "sr.calibration.v1";
-pub const CALIBRATION_INPUT_SCHEMA_VERSION: u32 = 3;
+pub const CALIBRATION_INPUT_SCHEMA_VERSION: u32 = 4;
 pub const MONITOR_SCHEMA: &str = "sr.monitor.v1";
 pub const BOUND_MONITOR_SCHEMA: &str = "sr.monitor.v2";
 pub const MONITOR_BATCH_SCHEMA_VERSION: u32 = 2;
@@ -44,8 +44,7 @@ pub const CURRENT_PRIOR_POLICY_VERSION: &str = "v1";
 pub const MAX_CALIBRATION_POLICIES: usize = 128;
 
 /// At most one judgment per source case and captured candidate revision.
-pub const MAX_CALIBRATION_TRAINING_JUDGMENTS: usize =
-    EVALUATION_CASE_RECORDS.max() * ManagedRankingPolicy::BASELINE.shortlist_m as usize;
+pub const MAX_CALIBRATION_TRAINING_JUDGMENTS: usize = EVALUATION_CASE_RECORDS.max() * MAX_TOP_K;
 
 /// Minimum judged evaluations required before a phase-specific prior cell can be
 /// used instead of backing off to the pooled skill-revision estimate.
@@ -644,6 +643,11 @@ pub struct CalibrationCaseInput {
     #[serde(default)]
     pub none_probability: Option<f64>,
     pub stage2_present: bool,
+    /// Configured shortlist size that produced these responses. Schema 4
+    /// requires this evidence even when the wide gate skipped rerank. Earlier
+    /// schemas describe only the original M=8 policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortlist_m: Option<u32>,
     #[serde(default)]
     pub operationally_unavailable: bool,
     #[serde(default)]
@@ -755,10 +759,23 @@ pub struct CalibrationReport {
 }
 
 impl CalibrationCaseInput {
-    /// Schemas v1 and v2 record the complete rerank set from the frozen baseline
-    /// shortlist policy (M=8, clamped to the admitted candidates). It cannot
-    /// establish the answers to a different Choice candidate set.
+    /// A missing configured size has the legacy M=8 meaning. It does not infer
+    /// M from the observed set, which may have been clamped to a small roster.
+    fn captured_shortlist_m(&self) -> u32 {
+        self.shortlist_m
+            .unwrap_or(ManagedRankingPolicy::BASELINE.shortlist_m)
+    }
+
+    /// Every case records the complete rerank set from its frozen shortlist
+    /// policy, clamped to admitted candidates. It cannot establish the answers
+    /// to a different Choice candidate set.
     fn validate_evidence(&self) -> Result<Option<f64>, LearningError> {
+        let shortlist_m = self.captured_shortlist_m();
+        if shortlist_m == 0 || shortlist_m as usize > MAX_TOP_K {
+            return Err(LearningError::MalformedInput(
+                "captured shortlist_m must be in 1..=32".into(),
+            ));
+        }
         let probability = |value: f64| value.is_finite() && (0.0..=1.0).contains(&value);
         if self
             .needs_skill_gate
@@ -792,12 +809,9 @@ impl CalibrationCaseInput {
                 "a recorded rerank requires measured gate and none probabilities".into(),
             ));
         }
-        if self.candidates.is_empty()
-            || self.candidates.len() > ManagedRankingPolicy::BASELINE.shortlist_m as usize
-        {
+        if self.candidates.is_empty() || self.candidates.len() > shortlist_m as usize {
             return Err(LearningError::MalformedInput(
-                "recorded rerank must contain the complete baseline shortlist of 1 to 8 candidates"
-                    .into(),
+                "recorded rerank must contain 1 to captured shortlist_m candidates".into(),
             ));
         }
         let mut seen = BTreeSet::new();
@@ -855,7 +869,7 @@ pub fn evaluate_case_loss(
 ) -> Option<u64> {
     policy.validate().ok()?;
     validate_prior_compatibility(policy, policy_version).ok()?;
-    if policy.shortlist_m != ManagedRankingPolicy::BASELINE.shortlist_m {
+    if policy.shortlist_m != case.captured_shortlist_m() {
         return None;
     }
     let probability_sum = case.validate_evidence().ok()?;
@@ -1179,7 +1193,7 @@ fn validate_calibration_inputs(
 ) -> Result<ValidatedCalibration<'_>, LearningError> {
     if !matches!(
         artifact.schema_version,
-        1 | 2 | CALIBRATION_INPUT_SCHEMA_VERSION
+        1 | 2 | 3 | CALIBRATION_INPUT_SCHEMA_VERSION
     ) {
         return Err(LearningError::MalformedInput(format!(
             "unsupported calibration schema_version {}",
@@ -1209,24 +1223,26 @@ fn validate_calibration_inputs(
                 .into(),
         ));
     }
-    let baseline = if artifact.schema_version == CALIBRATION_INPUT_SCHEMA_VERSION {
+    let baseline = if artifact.schema_version >= 3 {
         artifact.baseline_policy.clone().ok_or_else(|| {
             LearningError::MalformedInput(
-                "calibration schema_version 3 requires an explicit baseline_policy".into(),
+                "calibration schema_version 3 or later requires an explicit baseline_policy".into(),
             )
         })?
     } else {
         if artifact.baseline_policy.is_some() || artifact.baseline_prior_snapshot.is_some() {
             return Err(LearningError::MalformedInput(
-                "explicit baseline evidence requires calibration schema_version 3".into(),
+                "explicit baseline evidence requires calibration schema_version 3 or later".into(),
             ));
         }
         ManagedRankingPolicy::BASELINE
     };
     baseline.validate()?;
-    if baseline.shortlist_m != ManagedRankingPolicy::BASELINE.shortlist_m {
+    if artifact.schema_version < CALIBRATION_INPUT_SCHEMA_VERSION
+        && baseline.shortlist_m != ManagedRankingPolicy::BASELINE.shortlist_m
+    {
         return Err(LearningError::InsufficientCohort(
-            "the frozen baseline must use shortlist_m=8; other shortlist sizes need separately captured provider evidence".into(),
+            "legacy calibration evidence requires shortlist_m=8; other sizes require schema 4 with captured shortlist evidence".into(),
         ));
     }
     validate_prior_compatibility(&baseline, &artifact.policy_version)?;
@@ -1234,9 +1250,9 @@ fn validate_calibration_inputs(
     for policy in &artifact.candidate_policies {
         policy.validate()?;
         validate_prior_compatibility(policy, &artifact.policy_version)?;
-        if policy.shortlist_m != ManagedRankingPolicy::BASELINE.shortlist_m {
+        if policy.shortlist_m != baseline.shortlist_m {
             return Err(LearningError::InsufficientCohort(
-                "changing shortlist_m requires new provider responses; calibration records only the baseline shortlist policy"
+                "changing shortlist_m requires new provider responses; candidate policies must use the frozen baseline shortlist size"
                     .into(),
             ));
         }
@@ -1245,6 +1261,17 @@ fn validate_calibration_inputs(
     let mut seen_cases = BTreeSet::new();
     let mut family_splits: BTreeMap<&str, CalibrationSplit> = BTreeMap::new();
     for case in &artifact.cases {
+        if artifact.schema_version == CALIBRATION_INPUT_SCHEMA_VERSION {
+            if case.shortlist_m != Some(baseline.shortlist_m) {
+                return Err(LearningError::InsufficientCohort(
+                    "schema 4 requires every case to record the frozen baseline shortlist_m".into(),
+                ));
+            }
+        } else if case.shortlist_m.is_some() {
+            return Err(LearningError::MalformedInput(
+                "captured shortlist evidence requires calibration schema_version 4".into(),
+            ));
+        }
         case.validate_evidence()?;
         if case.case_id.trim().is_empty() || case.family_id.trim().is_empty() {
             return Err(LearningError::MalformedInput(

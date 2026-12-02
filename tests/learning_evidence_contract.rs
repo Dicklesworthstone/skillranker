@@ -82,6 +82,128 @@ fn complete_evidence_promotes_and_provider_rounding_remains_supported() {
     assert!(run(&rounded).unwrap().promotable);
 }
 
+fn artifact_with_shortlist(shortlist_m: u32) -> Value {
+    let mut value = artifact();
+    let baseline = ManagedRankingPolicy {
+        top_k: 5.min(shortlist_m),
+        shortlist_m,
+        ..ManagedRankingPolicy::BASELINE
+    };
+    let candidate = ManagedRankingPolicy {
+        gate_threshold: 0.35,
+        ..baseline.clone()
+    };
+    value["schema_version"] = json!(4);
+    value["baseline_policy"] = json!(baseline);
+    value["candidate_policies"] = json!([candidate]);
+    for case in value["cases"].as_array_mut().unwrap() {
+        case["shortlist_m"] = json!(shortlist_m);
+        let mut candidates = vec![json!({
+            "skill_id":"target", "content_hash":"revision-a", "eligible":true,
+            "rerank_probability":if shortlist_m == 1 { 0.9 } else { 0.6 },
+            "fit":0.6, "phase_match":0.0,
+        })];
+        for index in 1..shortlist_m {
+            candidates.push(json!({
+                "skill_id":format!("decoy-{index}"),
+                "content_hash":format!("revision-{index}"), "eligible":true,
+                "rerank_probability":0.3 / f64::from(shortlist_m - 1),
+                "fit":0.5, "phase_match":0.0,
+            }));
+        }
+        case["candidates"] = json!(candidates);
+    }
+    value
+}
+
+#[test]
+fn captured_nondefault_shortlists_support_threshold_calibration() {
+    for shortlist_m in [1, 5, 8, 16, 32] {
+        let value = artifact_with_shortlist(shortlist_m);
+        let report = run(&value).unwrap();
+        assert!(report.promotable, "M={shortlist_m}");
+        assert_eq!(report.selected_policy.shortlist_m, shortlist_m);
+        assert_eq!(report.baseline_policy.shortlist_m, shortlist_m);
+        assert_eq!(report.baseline_holdout.total_loss, 4);
+        assert_eq!(report.selected_holdout.total_loss, 0);
+        let case: CalibrationCaseInput = serde_json::from_value(value["cases"][0].clone()).unwrap();
+        assert_eq!(
+            evaluate_case_loss(
+                &case,
+                &report.selected_policy,
+                &PriorSnapshot::default(),
+                CURRENT_PRIOR_POLICY_VERSION,
+            ),
+            Some(0),
+        );
+    }
+}
+
+#[test]
+fn calibration_shortlist_evidence_is_explicit_and_bound_to_one_policy() {
+    let original = artifact_with_shortlist(16);
+    for mutation in 0..7 {
+        let mut value = original.clone();
+        match mutation {
+            0 => {
+                value["cases"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("shortlist_m");
+            }
+            1 => value["cases"][0]["shortlist_m"] = json!(8),
+            2 => value["candidate_policies"][0]["shortlist_m"] = json!(32),
+            3 => value["baseline_policy"]["shortlist_m"] = json!(32),
+            4 => value["cases"][0]["shortlist_m"] = json!(0),
+            5 => value["cases"][0]["shortlist_m"] = json!(33),
+            _ => value["schema_version"] = json!(3),
+        }
+        assert!(
+            run(&value).is_err(),
+            "unbound shortlist mutation {mutation}"
+        );
+    }
+    // Legacy input cannot acquire a new candidate-set meaning from a field
+    // that its schema never declared, even when that field happens to say 8.
+    let mut legacy = artifact();
+    legacy["cases"][0]["shortlist_m"] = json!(8);
+    assert!(run(&legacy).is_err());
+    let mut no_baseline = original;
+    no_baseline
+        .as_object_mut()
+        .unwrap()
+        .remove("baseline_policy");
+    assert!(run(&no_baseline).is_err());
+}
+
+#[test]
+fn configured_shortlist_size_survives_small_roster_clamping() {
+    let mut value = artifact_with_shortlist(1);
+    value["baseline_policy"]["shortlist_m"] = json!(32);
+    value["candidate_policies"][0]["shortlist_m"] = json!(32);
+    for case in value["cases"].as_array_mut().unwrap() {
+        case["shortlist_m"] = json!(32);
+    }
+    let report = run(&value).unwrap();
+    assert!(report.promotable);
+    assert_eq!(report.selected_policy.shortlist_m, 32);
+    let case: CalibrationCaseInput = serde_json::from_value(value["cases"][0].clone()).unwrap();
+    let incompatible = ManagedRankingPolicy {
+        shortlist_m: 1,
+        ..report.selected_policy
+    };
+    assert_eq!(
+        evaluate_case_loss(
+            &case,
+            &incompatible,
+            &PriorSnapshot::default(),
+            CURRENT_PRIOR_POLICY_VERSION,
+        ),
+        None,
+        "one offered option does not prove the configured M was one",
+    );
+}
+
 #[test]
 fn invalid_estimates_are_rejected_in_every_split_before_promotion() {
     for index in [0, 3, 6] {

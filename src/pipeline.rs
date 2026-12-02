@@ -948,6 +948,7 @@ async fn execute_pipeline_supplied(
                         w_prior: 0.0,
                         w_phase: 0.0,
                         top_k: 5,
+                        shortlist_m: None,
                     },
                 });
             let case_id = progress
@@ -2456,6 +2457,7 @@ async fn rank_once(
                         w_prior: effective.w_prior(),
                         w_phase: effective.w_phase(),
                         top_k: effective.top() as usize,
+                        shortlist_m: Some(effective.shortlist() as usize),
                     },
                 });
             }
@@ -3308,6 +3310,7 @@ async fn rank_once(
                 w_prior: effective.w_prior(),
                 w_phase: effective.w_phase(),
                 top_k: effective.top() as usize,
+                shortlist_m: Some(effective.shortlist() as usize),
             },
         });
     }

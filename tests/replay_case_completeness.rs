@@ -179,6 +179,7 @@ fn case_with_confidence(stated: Option<f64>, visibility: Option<&str>) -> Replay
                 w_prior: 0.0,
                 w_phase: 0.0,
                 top_k: 5,
+                shortlist_m: None,
             },
         },
         historical_decision: historical,

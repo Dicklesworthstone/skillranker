@@ -1372,9 +1372,10 @@ training, validation, and holdout splits with positive, no-match, and near-miss
 cases in each. Missing, duplicate, foreign, synthetic, or incompatible replay
 evidence is refused.
 
-The exported calibration artifact uses schema 3 and freezes the scalar baseline
-policy recorded by every replay. When ranking uses active learned priors, new
-`--save-case` captures also freeze the complete aggregate snapshot used before
+The exported calibration artifact uses schema 4 and freezes the scalar baseline
+policy and configured shortlist size recorded by every replay. When ranking uses
+active learned priors, new `--save-case` captures also freeze the complete
+aggregate snapshot used before
 inference, including cells outside the current candidate set. Calibration export
 carries that snapshot into `baseline_prior_snapshot`; every case must share the
 same canonical baseline policy and prior evidence. The aggregate is local opt-in
@@ -1384,14 +1385,19 @@ Captured priors must predate the ranking observation, use the current prior
 policy, and reproduce each captured candidate revision's score delta. Oversized,
 sensitive, inconsistent, or mixed evidence is refused. Older delta-only captures
 remain replayable but cannot reconstruct a learned calibration baseline. For
-those cases, capture a new cohort or supply a schema-3 artifact with the complete
-`baseline_policy` and `baseline_prior_snapshot` explicitly.
+those cases, capture a new cohort or supply a compatible calibration artifact
+with the complete `baseline_policy` and `baseline_prior_snapshot` explicitly.
 
 Export preserves every candidate offered to the detailed rerank, including its
 revision, local eligibility, measured fit, probability, and phase mass. It checks
-that the recorded wide distribution would produce the baseline shortlist of
-eight, clamped to the available candidates. An unexecuted stage remains unknown;
-a real admitted operational failure stays in the cohort. It never reconstructs
+that the recorded wide distribution would produce the captured shortlist of
+`M` candidates, clamped to the available candidates, for any configured `M` from
+1 through 32. New captures preserve configured `M` even when a smaller roster
+offers fewer options. Older captures without that setting support only the
+legacy `M=8` policy, after checking the complete offered set against the wide
+distribution; a short list alone does not prove compatibility. An unexecuted
+stage remains unknown; a real admitted operational failure stays in the cohort.
+It never reconstructs
 missing measurements from the displayed top-K suggestions.
 
 The command creates a private file without replacing an existing destination.
@@ -1434,9 +1440,10 @@ and phase mass for every recorded candidate. Probability validation includes the
 entire recorded distribution, even candidates excluded from advice, and accepts
 the provider's documented rounding tolerance before normalization. Duplicate skill
 definitions, ambiguous prior cells, and invalid estimates are rejected before any
-policy can be applied. All supported calibration input schemas compare policies
-with the baseline shortlist setting of eight; changing that setting requires new
-compatible provider evidence.
+policy can be applied. Schema 4 requires an explicit `shortlist_m` on each case,
+matching the frozen baseline policy. Candidate policies use that same size;
+changing it requires new compatible provider evidence. Schemas 1 through 3 keep
+their original `M=8` meaning and cannot import a different shortlist size.
 
 Experimental priors use centered, shrunk Beta(1, 4) estimates from judged
 usefulness. They are disabled by default and can only reorder eligible candidates.
@@ -1446,8 +1453,8 @@ policy identity when testing a nonzero prior weight. Historical artifacts with
 other policy identities can still tune thresholds with priors disabled.
 A fixed observation count alone never enables learning.
 
-Calibration input schemas 2 and 3 bind every training judgment to a declared source
-case with `training_case_bindings`:
+Calibration input schemas 2 through 4 bind every training judgment to a declared
+source case with `training_case_bindings`:
 
 ```json
 {
@@ -1474,11 +1481,12 @@ establish full-roster review.
 Historical schema-1 artifacts remain usable for threshold calibration. Their
 detached judgments are validated but ignored for prior fitting and persistence,
 with `legacy_unbound_ignored` disclosed in `prior_training_evidence`. Nonzero
-prior weights require schema 2 or 3 with valid bound training evidence, or schema
-3 with the complete validated prior snapshot of the frozen learned baseline.
+prior weights require schema 2 or later with valid bound training evidence, or
+schema 3 or later with the complete validated prior snapshot of the frozen
+learned baseline.
 
-Schema 3 requires `baseline_policy`, allowing successive promotions to compare
-against the policy currently in use. When its prior weight is nonzero, also
+Schemas 3 and 4 require `baseline_policy`, allowing successive promotions to
+compare against the policy currently in use. When its prior weight is nonzero, also
 include `baseline_prior_snapshot` with evidence that predates every validation
 and holdout case and matches the current prior-policy version. New training
 judgments fit candidate priors separately from the frozen baseline. Without new

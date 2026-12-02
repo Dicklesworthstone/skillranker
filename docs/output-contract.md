@@ -246,6 +246,15 @@ come from the live local boundary; numeric prior/phase adjustments are frozen ex
 local thresholds/weights/top-K. A missing rerank cannot support a lowered gate, and a
 missing gate heuristic cannot be replaced by the none probability.
 
+New captures include `local_evidence.scoring_profile.shortlist_m`, the configured
+size before clamping to available candidates, with `1 <= top_k <= shortlist_m <= 32`.
+This optional field is covered by the frozen artifact digest. Its absence in older
+cases means the configured size was not recorded; replay does not infer it from
+the returned top-K or the number of options. Calibration export can upgrade such
+legacy evidence only under its original `M=8` interpretation and an exact check of
+the offered top-`min(8, N)` set. Calibration schema 4 records the verified size on
+every numerical case and permits comparisons only at that same captured size.
+
 Missing candidate fits remain unknown even at a zero fit threshold. Replay uses
 the recorded wide shortlist order for scoring reductions, rather than discovery
 or capture order. Frozen stages must follow wide then rerank, detailed requests

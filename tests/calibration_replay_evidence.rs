@@ -72,6 +72,42 @@ fn calibration_proves_the_baseline_shortlist_instead_of_assuming_m8() {
 }
 
 #[test]
+fn calibration_preserves_configured_shortlists_and_proves_their_offered_sets() {
+    for (shortlist_m, wide_count) in [(1, 3), (5, 10), (16, 20), (32, 40), (32, 3)] {
+        let offered: Vec<_> = (0..shortlist_m.min(wide_count)).collect();
+        let (record, label, mut replay) = fixture(wide_count, &offered);
+        replay.local_evidence.scoring_profile.shortlist_m = Some(shortlist_m);
+        reseal(&mut replay);
+        let case = calibration_case_from_replay(&record, &label, false, &replay).unwrap();
+        assert_eq!(case.shortlist_m, Some(shortlist_m as u32));
+        assert_eq!(case.candidates.len(), offered.len());
+        assert_eq!(case.candidates[0].skill_id, "s_00");
+    }
+
+    for offered in [vec![0, 1, 2], vec![0, 1, 2, 3, 9]] {
+        let (record, label, mut replay) = fixture(10, &offered);
+        replay.local_evidence.scoring_profile.shortlist_m = Some(5);
+        reseal(&mut replay);
+        assert!(calibration_case_from_replay(&record, &label, false, &replay).is_err());
+    }
+}
+
+#[test]
+fn missing_legacy_shortlist_is_not_inferred_from_a_small_offered_set() {
+    let (record, label, mut replay) = fixture(10, &[0, 1, 2]);
+    assert!(replay.local_evidence.scoring_profile.shortlist_m.is_none());
+    assert!(calibration_case_from_replay(&record, &label, false, &replay).is_err());
+    replay.local_evidence.scoring_profile.shortlist_m = Some(3);
+    reseal(&mut replay);
+    assert_eq!(
+        calibration_case_from_replay(&record, &label, false, &replay)
+            .unwrap()
+            .shortlist_m,
+        Some(3),
+    );
+}
+
+#[test]
 fn calibration_does_not_drop_positive_retrieval_misses() {
     let (mut record, mut label, replay) = fixture(10, &(0..8).collect::<Vec<_>>());
     record.gate_score = None;
@@ -167,6 +203,7 @@ fn calibration_low_gate_preserves_unknown_rerank_without_inventing_zero() {
     let gate = wide::needs_skill(0.1, 0.1, 0.9);
     replay.recorded_responses.wide.as_mut().unwrap().gate_score = Some(gate);
     replay.recorded_responses.rerank = None;
+    replay.local_evidence.scoring_profile.shortlist_m = Some(16);
     replay.manifest.stages_recorded = vec!["wide".into()];
     let history = &mut replay.historical_decision;
     history["decision"] = json!("abstain");
@@ -187,6 +224,7 @@ fn calibration_low_gate_preserves_unknown_rerank_without_inventing_zero() {
     assert_eq!(case.needs_skill_gate, Some(gate));
     assert_eq!(case.none_probability, None);
     assert!(!case.stage2_present);
+    assert_eq!(case.shortlist_m, Some(16));
     assert!(case.candidates.is_empty());
 }
 
@@ -194,12 +232,14 @@ fn calibration_low_gate_preserves_unknown_rerank_without_inventing_zero() {
 fn calibration_preserves_admitted_local_and_partial_provider_failures() {
     for retain_wide in [false, true] {
         let (mut record, label, mut replay) = fixture(3, &[0, 1, 2]);
+        replay.local_evidence.scoring_profile.shortlist_m = Some(16);
         unavailable(&mut record, &mut replay, retain_wide);
         let case = calibration_case_from_replay(&record, &label, false, &replay).unwrap();
         assert!(case.operationally_unavailable);
         assert_eq!(case.needs_skill_gate, retain_wide.then_some(0.75));
         assert_eq!(case.none_probability, None);
         assert!(!case.stage2_present);
+        assert_eq!(case.shortlist_m, Some(16));
         assert!(case.candidates.is_empty());
     }
 }

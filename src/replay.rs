@@ -250,6 +250,11 @@ pub struct CapturedScoringProfile {
     pub w_prior: f64,
     pub w_phase: f64,
     pub top_k: usize,
+    /// Configured M, before clamping to the wide candidate count. Older cases
+    /// did not record this value; their shortlist cannot be inferred from K
+    /// or the number of options alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortlist_m: Option<usize>,
 }
 
 /// Optional local policy overrides for replay comparison.
@@ -422,6 +427,16 @@ impl ReplayCase {
             top_k: Some(self.local_evidence.scoring_profile.top_k),
         }
         .validate()?;
+        if let Some(shortlist_m) = self.local_evidence.scoring_profile.shortlist_m
+            && (self.schema_version < REPLAY_CASE_SCHEMA_VERSION
+                || shortlist_m == 0
+                || shortlist_m > crate::scoring::MAX_TOP_K
+                || self.local_evidence.scoring_profile.top_k > shortlist_m)
+        {
+            return Err(ReplayError::InvalidField(
+                "captured shortlist requires replay schema 2 and 1 <= K <= M <= 32".into(),
+            ));
+        }
         let mut candidate_ids = BTreeSet::new();
         for candidate in &self.captured_request.candidate_options {
             SkillId::new(&candidate.skill_id)
@@ -477,6 +492,16 @@ impl ReplayCase {
 
         // Validate rerank response if present
         if let Some(rerank) = &self.recorded_responses.rerank {
+            if self
+                .local_evidence
+                .scoring_profile
+                .shortlist_m
+                .is_some_and(|m| rerank.distribution.len().saturating_sub(1) > m)
+            {
+                return Err(ReplayError::InvalidField(
+                    "recorded rerank exceeds its captured shortlist size".into(),
+                ));
+            }
             if !(0.0..=1.0).contains(&rerank.choices_probability)
                 || rerank
                     .stated_confidence
@@ -867,6 +892,11 @@ pub fn execute_replay(
     let w_prior = policy.and_then(|p| p.w_prior).unwrap_or(profile.w_prior);
     let w_phase = policy.and_then(|p| p.w_phase).unwrap_or(profile.w_phase);
     let top_k = policy.and_then(|p| p.top_k).unwrap_or(profile.top_k);
+    if profile.shortlist_m.is_some_and(|m| top_k > m) {
+        return Err(ReplayError::IncompatiblePolicy(
+            "top_k cannot exceed the captured shortlist size".into(),
+        ));
+    }
 
     let weights = Weights::new(w_fit, w_prior, w_phase)
         .map_err(|e| ReplayError::InvalidField(format!("invalid weights: {e}")))?;

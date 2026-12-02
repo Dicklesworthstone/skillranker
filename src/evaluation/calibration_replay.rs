@@ -185,13 +185,21 @@ pub fn calibration_case_from_replay(
     }
 
     let rerank_stage = frozen.stages.iter().find(|stage| stage.stage == "rerank");
+    // New captures preserve configured M, even when the admitted roster is
+    // smaller. Legacy cases can supply only the historical M=8 policy, and
+    // only if the actual offered set proves compatibility below.
+    let shortlist_m = replay
+        .local_evidence
+        .scoring_profile
+        .shortlist_m
+        .unwrap_or(wide::DEFAULT_SHORTLIST);
     let mut shortlist = Vec::new();
     if let Some(stage) = rerank_stage {
         let wide_response = wide_response
             .ok_or_else(|| invalid("calibration rerank lacks a validated wide answer"))?;
-        // The legacy capture profile did not store configured M. Prove that
-        // the actual offered set is the baseline top min(8, N), instead of
-        // assuming that any set with at most eight options is M=8 evidence.
+        // Prove the exact top min(M, N) set, rather than merely checking that
+        // its length is at most M. Changing M requires another provider answer
+        // even if the surviving winner happens to be unchanged.
         shortlist = wide_response
             .distribution
             .iter()
@@ -203,7 +211,7 @@ pub fn calibration_case_from_replay(
                 .total_cmp(&left.probability)
                 .then_with(|| left.option_id.cmp(&right.option_id))
         });
-        shortlist.truncate(wide::DEFAULT_SHORTLIST);
+        shortlist.truncate(shortlist_m);
         let expected: BTreeSet<_> = shortlist
             .iter()
             .map(|item| item.option_id.as_str())
@@ -215,7 +223,7 @@ pub fn calibration_case_from_replay(
             .collect();
         if expected != offered {
             return Err(invalid(
-                "calibration rerank does not match the baseline M=8 shortlist",
+                "calibration rerank does not match its captured shortlist policy (legacy cases require M=8)",
             ));
         }
     }
@@ -273,9 +281,8 @@ pub fn calibration_case_from_replay(
     } else if !operationally_unavailable
         && (decision != "abstain"
             || history["reason"].as_str() != Some("low-need")
-            || gate.is_none_or(|value| {
-                value >= replay.local_evidence.scoring_profile.gate_threshold
-            })
+            || gate
+                .is_none_or(|value| value >= replay.local_evidence.scoring_profile.gate_threshold)
             || rerank_stage.is_some())
     {
         return Err(invalid(
@@ -298,8 +305,7 @@ pub fn calibration_case_from_replay(
             || skill["content_hash"].as_str() != Some(candidate.content_hash.as_str())
             || skill["fits"].as_f64() != Some(candidate.fit)
             || skill["rerank_probability"].as_f64() != Some(candidate.rerank_probability)
-            || skill["wide_probability"].as_f64()
-                != wide_probability.map(|item| item.probability)
+            || skill["wide_probability"].as_f64() != wide_probability.map(|item| item.probability)
         {
             return Err(invalid(
                 "calibration suggestion differs from its frozen candidate evidence",
@@ -317,6 +323,7 @@ pub fn calibration_case_from_replay(
         needs_skill_gate: gate,
         none_probability,
         stage2_present: rerank_response.is_some(),
+        shortlist_m: Some(shortlist_m as u32),
         operationally_unavailable,
         phase,
         candidates,

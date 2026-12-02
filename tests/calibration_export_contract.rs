@@ -32,6 +32,10 @@ struct Cohort {
 }
 
 fn cohort() -> Cohort {
+    cohort_with_shortlist(None, 3)
+}
+
+fn cohort_with_shortlist(shortlist_m: Option<usize>, wide_count: usize) -> Cohort {
     let mut cohort = Cohort {
         frame: Vec::new(),
         labels: Vec::new(),
@@ -43,7 +47,9 @@ fn cohort() -> Cohort {
         (EvaluationSplit::Holdout, 3000),
     ] {
         for index in 0..3 {
-            let (mut record, mut label, mut replay) = fixture(3, &[0, 1, 2]);
+            let offered: Vec<_> = (0..shortlist_m.unwrap_or(8).min(wide_count)).collect();
+            let (mut record, mut label, mut replay) = fixture(wide_count, &offered);
+            replay.local_evidence.scoring_profile.shortlist_m = shortlist_m;
             let sequence = cohort.frame.len();
             let case_id = format!("case-{sequence}");
             let timestamp = start + index * 10;
@@ -105,7 +111,7 @@ fn calibration_export_is_bound_consumable_and_does_not_score_the_holdout() {
     let bytes = prepared.encoded_artifact().unwrap();
     let receipt = prepared.receipt(&bytes);
     assert_eq!(receipt.schema, "sr.calibration_export.v1");
-    assert_eq!(receipt.artifact_schema_version, 3);
+    assert_eq!(receipt.artifact_schema_version, 4);
     assert_eq!(receipt.cases, 9);
     assert_eq!(receipt.training_judgments, 9);
     assert_eq!(receipt.training_sources, 3);
@@ -181,6 +187,46 @@ fn calibration_export_preserves_the_frozen_nondefault_baseline() {
     assert_eq!(baseline.gate_threshold, 0.35);
     let report = run_calibration_from_bytes(&prepared.encoded_artifact().unwrap()).unwrap();
     assert_eq!(&report.baseline_policy, baseline);
+}
+
+#[test]
+fn calibration_export_round_trips_small_large_and_roster_clamped_shortlists() {
+    for (shortlist_m, wide_count) in [(1, 3), (5, 10), (16, 20), (32, 40), (32, 3)] {
+        let prepared = prepare(&cohort_with_shortlist(Some(shortlist_m), wide_count)).unwrap();
+        let bytes = prepared.encoded_artifact().unwrap();
+        let artifact: CalibrationArtifact = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(artifact.schema_version, 4);
+        assert_eq!(
+            artifact.baseline_policy.as_ref().unwrap().shortlist_m,
+            shortlist_m as u32,
+        );
+        assert!(artifact.cases.iter().all(|case| {
+            case.shortlist_m == Some(shortlist_m as u32)
+                && case.candidates.len() == shortlist_m.min(wide_count)
+        }));
+        let calibrated = run_calibration_from_bytes(&bytes).unwrap();
+        assert_eq!(calibrated.selected_policy.shortlist_m, shortlist_m as u32);
+        assert_eq!(calibrated.baseline_holdout.total_cases, 3);
+        assert_eq!(
+            prepared.receipt(&bytes).training_judgments,
+            3 * shortlist_m.min(wide_count),
+        );
+    }
+}
+
+#[test]
+fn calibration_export_rejects_mixed_shortlist_policies_even_with_identical_options() {
+    let mut mixed = cohort_with_shortlist(Some(32), 3);
+    mixed.replays[4].local_evidence.scoring_profile.shortlist_m = Some(3);
+    reseal(&mut mixed.replays[4]);
+    let error = prepare(&mixed)
+        .err()
+        .expect("configured M must remain frozen");
+    assert!(
+        error
+            .to_string()
+            .contains("mixes different frozen baseline policies")
+    );
 }
 
 #[test]

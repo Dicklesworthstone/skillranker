@@ -151,6 +151,7 @@ fn sample_ranked_case() -> ReplayCase {
                 w_prior: 0.0,
                 w_phase: 0.0,
                 top_k: 5,
+                shortlist_m: None,
             },
         },
         historical_decision: ranked_decision_fixture(),

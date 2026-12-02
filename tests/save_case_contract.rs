@@ -1189,6 +1189,54 @@ fn save_case_multi_candidate_capture_preserves_exact_numeric_parity() {
 }
 
 #[test]
+fn save_case_records_configured_shortlist_before_roster_clamping() {
+    for shortlist_m in [1_usize, 16, 32] {
+        let root = temp_workspace("configured-shortlist");
+        for name in ["alpha", "beta", "gamma"] {
+            write_skill(&root, name, "Diagnose and repair failing Rust tests.");
+        }
+        write_context_file(
+            &root,
+            "configured-shortlist",
+            "Diagnose a failing parser test.",
+        );
+        let provider = Provider::start(&root, "useful");
+        let path = root.join("workspace/shortlist.json");
+        let mut args = make_pipeline_args(&root, Some(path.clone()));
+        args.sources.cli = vec![
+            (
+                "ranking.shortlist".into(),
+                skillranker::config::RawValue::Integer(shortlist_m as i64),
+            ),
+            (
+                "ranking.top".into(),
+                skillranker::config::RawValue::Integer(1),
+            ),
+        ];
+        args.roster_file = Some(write_authorized_roster(&root, &["alpha", "beta", "gamma"]));
+        let doc = rank_with_args(Some(&provider), args, 5000).unwrap();
+        assert_eq!(doc["decision"], "ranked");
+        assert_eq!(provider.finish().len(), 2);
+        let case = ReplayCase::load_from_file(&path).unwrap();
+        assert_eq!(
+            case.local_evidence.scoring_profile.shortlist_m,
+            Some(shortlist_m)
+        );
+        assert_eq!(
+            case.recorded_responses.rerank.as_ref().unwrap().fits.len(),
+            shortlist_m.min(3),
+        );
+        let replay = execute_replay(&case, None).unwrap();
+        assert_eq!(replay.gate_status, GateStatus::Passed);
+        let incompatible = ReplayPolicy {
+            top_k: Some(shortlist_m + 1),
+            ..ReplayPolicy::default()
+        };
+        assert!(execute_replay(&case, Some(&incompatible)).is_err());
+    }
+}
+
+#[test]
 fn save_case_export_outcome_is_finalized_in_the_real_ledger() {
     for (fail_export, explicit) in [(false, false), (true, false), (false, true), (true, true)] {
         let root = temp_workspace(if fail_export {
