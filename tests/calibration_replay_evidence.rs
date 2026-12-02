@@ -305,3 +305,117 @@ fn calibration_accepts_complete_binding_evidence_for_an_aliased_physical_skill()
     record.roster_skills.truncate(1);
     assert!(calibration_case_from_replay(&record, &label, false, &replay).is_err());
 }
+
+#[test]
+fn cleanup_timeout_keeps_completed_frozen_stages_without_publishing_success_estimates() {
+    let (mut record, label, mut replay) = fixture(3, &[0, 1, 2]);
+    let history = &mut replay.historical_decision;
+    history["decision"] = json!("unavailable");
+    history["reason"] = json!("timeout");
+    history["skills"] = json!([]);
+    for field in [
+        "needs_skill",
+        "choice_confidence",
+        "none_probability",
+        "phase",
+        "omitted_rank_mass",
+    ] {
+        history[field] = Value::Null;
+    }
+    history["error"] = OutputDocument::failure_with_details(
+        ErrorKind::Timeout,
+        "Cleanup completed after the deadline.",
+        "Retry within the deadline.",
+        false,
+    )
+    .as_value()["error"]
+        .clone();
+    history["usage"] = json!({
+        "requests":2,"http_attempts":3,"input_tokens":200,
+        "output_tokens":20,"unknown_usage_attempts":1,
+    });
+    let usage = history["usage"].clone();
+    record.decision = "unavailable".into();
+    record.operational_failure = true;
+    record.suggested_skills.clear();
+    reseal(&mut replay);
+
+    let case = calibration_case_from_replay(&record, &label, false, &replay).unwrap();
+    assert!(case.operationally_unavailable);
+    assert!(case.stage2_present);
+    assert_eq!(case.candidates.len(), 3);
+    assert_eq!(case.needs_skill_gate, Some(0.75));
+    assert!(case.none_probability.is_some());
+    assert_eq!(case.phase.as_deref(), Some("debugging"));
+    assert_eq!(replay.frozen_inputs.as_ref().unwrap().stages.len(), 2);
+    assert_eq!(replay.historical_decision["usage"], usage);
+
+    // Withheld display values are distinct from inconsistent recorded values.
+    for (field, changed) in [
+        ("needs_skill", json!(0.1)),
+        ("none_probability", json!(0.99)),
+        ("phase", json!("planning")),
+    ] {
+        let mut inconsistent = replay.clone();
+        inconsistent.historical_decision[field] = changed;
+        reseal(&mut inconsistent);
+        let error =
+            calibration_case_from_replay(&record, &label, false, &inconsistent).unwrap_err();
+        assert!(
+            error.to_string().contains("metrics differ"),
+            "{field}: {error}"
+        );
+    }
+}
+
+#[test]
+fn optional_live_frame_binding_preserves_legacy_replays_and_is_part_of_the_seal() {
+    use skillranker::replay::ReplayCase;
+    use skillranker::replay::frozen::FrozenReplayInputs;
+
+    let (_, _, legacy) = fixture(3, &[0, 1, 2]);
+    let legacy_wire = serde_json::to_value(&legacy).unwrap();
+    assert!(
+        legacy_wire["frozen_inputs"]
+            .get("evaluation_frame_digest")
+            .is_none()
+    );
+    ReplayCase::from_json_bytes(&serde_json::to_vec(&legacy_wire).unwrap()).unwrap();
+
+    let mut bound = legacy.clone();
+    bound
+        .frozen_inputs
+        .as_mut()
+        .unwrap()
+        .evaluation_frame_digest = Some("0".repeat(64));
+    assert!(
+        bound.validate().is_err(),
+        "adding a binding requires a new seal"
+    );
+    reseal(&mut bound);
+    assert_ne!(
+        bound.frozen_inputs.as_ref().unwrap().artifact_digest,
+        legacy.frozen_inputs.as_ref().unwrap().artifact_digest,
+    );
+    ReplayCase::from_json_bytes(&serde_json::to_vec(&bound).unwrap()).unwrap();
+    bound
+        .frozen_inputs
+        .as_mut()
+        .unwrap()
+        .evaluation_frame_digest = Some("1".repeat(64));
+    assert!(
+        bound.validate().is_err(),
+        "a changed binding invalidates its seal"
+    );
+
+    bound
+        .frozen_inputs
+        .as_mut()
+        .unwrap()
+        .evaluation_frame_digest = Some("not-a-digest".into());
+    FrozenReplayInputs::seal(&mut bound).unwrap();
+    assert!(
+        bound.validate().is_err(),
+        "a seal cannot bless malformed digest data"
+    );
+}

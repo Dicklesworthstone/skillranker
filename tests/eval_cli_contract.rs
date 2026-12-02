@@ -814,6 +814,11 @@ impl Drop for LiveProvider {
 
 fn live_workspace() -> PathBuf {
     let root = temp_root();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     for (name, description) in [
         ("alpha", "Runs and repairs failing rust tests."),
         ("beta", "Drafts release notes from git history."),
@@ -928,6 +933,7 @@ fn a_live_batch_ranks_each_case_fresh_and_accounts_every_attempt() {
     let served = provider.finish();
     let report = json_report(&out);
     assert_eq!(report["evidence_origin"], "live");
+    assert!(report.get("replay_archive").is_none());
     assert_eq!(report["run_status"], "complete", "{report}");
     assert_eq!(report["gate_status"], "not-established");
     assert_eq!(report["completeness"]["cases_requested"], 2);
@@ -2629,4 +2635,228 @@ fn ranking_experiment_keeps_an_unstarted_intervention_unknown_under_the_shared_a
     assert_eq!(report["metrics"]["judged_cases"], 1);
     assert_eq!(report["actionable"], false);
     assert_eq!(report["gate_status"], "not-established");
+}
+
+#[test]
+#[cfg(unix)]
+fn live_replay_archive_retains_only_original_primary_requests_and_replays_offline() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = live_workspace();
+    let ids = roster_ids(&root);
+    let (cases, labels) = live_inputs(&root, &[("archive-primary", &ids)]);
+    let destination = root.join("baseline-replays.jsonl");
+    let provider = LiveProvider::start(&root, "useful");
+    let out = run_live(
+        &root,
+        provider.port,
+        &[
+            "eval",
+            "--dataset",
+            &cases,
+            "--labels",
+            &labels,
+            "--online",
+            "--allow-network",
+            "--max-requests",
+            "8",
+            "--robustness",
+            "--save-replay-evidence",
+            destination.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    let served = provider.finish();
+    let report = json_report(&out);
+    assert_eq!(report["accounting"]["http_attempts"], served.len());
+    assert!(served.len() > 2, "a fresh robustness arm should have run");
+    let receipt = &report["replay_archive"];
+    assert_eq!(receipt["publication_status"], "published");
+    assert_eq!(receipt["complete"], true);
+    assert_eq!(receipt["captured_cases"], 1);
+    assert_eq!(receipt["declared_primary_cases"], 1);
+    let bytes = fs::read(&destination).unwrap();
+    assert_eq!(
+        receipt["artifact_digest"],
+        blake3::hash(&bytes).to_hex().to_string()
+    );
+    assert!(!String::from_utf8_lossy(&bytes).contains("synthetic-eval-canary"));
+    assert_eq!(
+        fs::metadata(&destination).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let records: Vec<_> = bytes
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        records.len(),
+        1,
+        "variants must not enter the primary archive"
+    );
+    let replay = skillranker::replay::ReplayCase::from_json_bytes(records[0]).unwrap();
+    assert_eq!(replay.case_id, "archive-primary");
+    assert_eq!(replay.historical_decision["usage"]["http_attempts"], 2);
+    assert_eq!(
+        replay
+            .recorded_responses
+            .rerank
+            .as_ref()
+            .unwrap()
+            .fits
+            .len(),
+        ids.len()
+    );
+    let replay_report = json_report(&run_sr(
+        &root,
+        &["eval", "--dataset", destination.to_str().unwrap(), "--json"],
+    ));
+    assert_eq!(replay_report["run_status"], "complete");
+    assert_eq!(replay_report["accounting"]["http_attempts"], 0);
+    assert_eq!(replay_report["cases"][0]["case_id"], "archive-primary");
+    assert!(replay_report.get("replay_archive").is_none());
+}
+
+#[test]
+fn live_replay_archive_keeps_paid_failure_and_declares_unstarted_cases_missing() {
+    let root = live_workspace();
+    let ids = roster_ids(&root);
+    let (cases, labels) = live_inputs(&root, &[("failed", &ids), ("unstarted", &ids)]);
+    let destination = root.join("partial-replays.jsonl");
+    let provider = LiveProvider::start(&root, "unauthorized");
+    let out = run_live(
+        &root,
+        provider.port,
+        &[
+            "eval",
+            "--dataset",
+            &cases,
+            "--labels",
+            &labels,
+            "--online",
+            "--allow-network",
+            "--max-requests",
+            "8",
+            "--save-replay-evidence",
+            destination.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    let served = provider.finish();
+    let report = json_report(&out);
+    assert_eq!(
+        served.len(),
+        1,
+        "authentication failure stops subsequent cases"
+    );
+    assert_eq!(report["accounting"]["http_attempts"], 1);
+    assert_eq!(report["replay_archive"]["captured_cases"], 1);
+    assert_eq!(report["replay_archive"]["missing_cases"], 1);
+    assert_eq!(report["replay_archive"]["complete"], false);
+    let bytes = fs::read(&destination).unwrap();
+    let replay =
+        skillranker::replay::ReplayCase::from_json_bytes(bytes.strip_suffix(b"\n").unwrap())
+            .unwrap();
+    assert_eq!(replay.case_id, "failed");
+    assert_eq!(replay.historical_decision["decision"], "unavailable");
+    assert_eq!(replay.historical_decision["usage"]["http_attempts"], 1);
+    assert!(replay.recorded_responses.wide.is_none());
+    assert_eq!(replay.frozen_inputs.unwrap().stages.len(), 1);
+}
+
+#[test]
+fn live_replay_archive_preflights_no_clobber_before_any_provider_request() {
+    let root = live_workspace();
+    let ids = roster_ids(&root);
+    let (cases, labels) = live_inputs(&root, &[("must-not-send", &ids)]);
+    let destination = root.join("already-present.jsonl");
+    fs::write(&destination, "preserve existing evidence").unwrap();
+    let provider = LiveProvider::start(&root, "useful");
+    let out = run_live(
+        &root,
+        provider.port,
+        &[
+            "eval",
+            "--dataset",
+            &cases,
+            "--labels",
+            &labels,
+            "--online",
+            "--allow-network",
+            "--max-requests",
+            "4",
+            "--save-replay-evidence",
+            destination.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(provider.finish().is_empty());
+    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(
+        fs::read_to_string(destination).unwrap(),
+        "preserve existing evidence"
+    );
+    let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(error["error"]["kind"], "storage-failure");
+}
+
+#[test]
+fn live_replay_archive_can_publish_an_empty_collection_without_sending() {
+    let root = live_workspace();
+    let cases = write_jsonl(&root, "empty-live.jsonl", &[]);
+    let labels = write_jsonl(&root, "empty-labels.jsonl", &[]);
+    let destination = root.join("empty-replays.jsonl");
+    // No loopback provider is listening: an empty collection sends nothing.
+    let report = json_report(&run_live(
+        &root,
+        1,
+        &[
+            "eval",
+            "--dataset",
+            &cases,
+            "--labels",
+            &labels,
+            "--online",
+            "--allow-network",
+            "--max-requests",
+            "4",
+            "--save-replay-evidence",
+            destination.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!(report["replay_archive"]["captured_cases"], 0);
+    assert_eq!(report["replay_archive"]["declared_primary_cases"], 0);
+    assert_eq!(report["replay_archive"]["complete"], true);
+    assert_eq!(report["replay_archive"]["publication_status"], "published");
+    assert!(fs::read(destination).unwrap().is_empty());
+}
+
+#[test]
+fn replay_capture_flag_requires_a_live_labeled_run_and_is_discoverable() {
+    let root = temp_root();
+    let out = run_sr(&root, &["eval", "--help"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("--save-replay-evidence"));
+    let out = run_sr(
+        &root,
+        &[
+            "eval",
+            "--dataset",
+            "unused",
+            "--save-replay-evidence",
+            "unused-output",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!root.join("workspace/unused-output").exists());
+    let capabilities = json_report(&run_sr(&root, &["capabilities", "--json"]));
+    assert_eq!(
+        capabilities["evaluation"]["replay_archive"]["default_enabled"],
+        false
+    );
+    assert_eq!(
+        capabilities["evaluation"]["replay_archive"]["private_no_clobber"],
+        true
+    );
 }

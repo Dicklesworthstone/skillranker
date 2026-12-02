@@ -80,10 +80,18 @@ fn read_record<R: BufRead>(
     Ok(read)
 }
 
+struct CalibrationFrameRow {
+    record: EvaluationCaseRecord,
+    near_miss: bool,
+    /// Live frames declare identities and labels before inference. Their
+    /// observations come only from the separately validated frozen replay.
+    live_frame_digest: Option<String>,
+}
+
 fn read_frame<R: BufRead>(
     mut reader: R,
     clock: &EntryClock,
-) -> Result<Vec<(EvaluationCaseRecord, bool)>, EvaluationError> {
+) -> Result<Vec<CalibrationFrameRow>, EvaluationError> {
     let mut result = Vec::new();
     let mut total = 0;
     let mut line = String::new();
@@ -109,8 +117,30 @@ fn read_frame<R: BufRead>(
             .ok_or_else(|| {
                 invalid("calibration frame records require an explicit near_miss boolean")
             })?;
-        let record: EvaluationCaseRecord = serde_json::from_value(value)
-            .map_err(|_| invalid("malformed calibration frame record"))?;
+        let mut live_frame_digest = None;
+        let record: EvaluationCaseRecord = if value.get("context").is_some() {
+            // The strict live schema refuses rows mixing declared requests
+            // with caller-asserted observations of model outcomes.
+            let live: super::batch::LiveEvaluationCase = serde_json::from_value(value)
+                .map_err(|_| invalid("malformed or ambiguous live calibration frame record"))?;
+            live_frame_digest = Some(super::replay_archive::live_frame_digest(&live)?);
+            EvaluationCaseRecord {
+                schema_version: live.schema_version,
+                key: live.key,
+                split: live.split,
+                prompt_summary: None,
+                roster_skills: Vec::new(),
+                decision: "pending".into(),
+                suggested_skills: Vec::new(),
+                fits: BTreeMap::new(),
+                gate_score: None,
+                relevance_abstention: false,
+                operational_failure: false,
+            }
+        } else {
+            serde_json::from_value(value)
+                .map_err(|_| invalid("malformed calibration frame record"))?
+        };
         if record.schema_version != crate::output::SCHEMA_VERSION {
             return Err(EvaluationError::UnsupportedVersion(record.schema_version));
         }
@@ -151,7 +181,11 @@ fn read_frame<R: BufRead>(
             ));
         }
         namespace = Some(identity);
-        result.push((record, near_miss));
+        result.push(CalibrationFrameRow {
+            record,
+            near_miss,
+            live_frame_digest,
+        });
     }
     if result.is_empty() {
         return Err(invalid("calibration requires a nonempty declared cohort"));
@@ -194,6 +228,56 @@ fn read_labels<R: BufRead>(
     Ok(resolved)
 }
 
+/// Add observations from the validated replay to a prespecified live frame.
+/// No observations are inferred from request text or unbound frame fields.
+fn observed_live_frame(
+    declared: &EvaluationCaseRecord,
+    replay: &ReplayCase,
+) -> Result<EvaluationCaseRecord, EvaluationError> {
+    let frozen = replay
+        .frozen_inputs
+        .as_ref()
+        .ok_or_else(|| invalid("live calibration replay lacks frozen ranking inputs"))?;
+    let history = &replay.historical_decision;
+    let decision = history["decision"]
+        .as_str()
+        .ok_or_else(|| invalid("live calibration replay lacks an observed decision"))?;
+    let suggested_skills = history["skills"]
+        .as_array()
+        .ok_or_else(|| invalid("live calibration replay lacks observed suggestions"))?
+        .iter()
+        .map(|skill| {
+            skill["skill_id"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| invalid("live calibration replay has an invalid suggestion"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut record = declared.clone();
+    record.roster_skills = frozen
+        .visible_roster
+        .iter()
+        .map(|member| member.skill_id.clone())
+        .collect();
+    record.decision = decision.into();
+    record.suggested_skills = suggested_skills;
+    record.fits = replay
+        .recorded_responses
+        .rerank
+        .iter()
+        .flat_map(|response| &response.fits)
+        .map(|fit| (fit.skill_id.clone(), fit.fit))
+        .collect();
+    record.gate_score = replay
+        .recorded_responses
+        .wide
+        .as_ref()
+        .and_then(|wide| wide.gate_score);
+    record.relevance_abstention = decision == "abstain";
+    record.operational_failure = decision == "unavailable";
+    Ok(record)
+}
+
 /// Prepare the complete declared cohort without selecting a policy or scoring
 /// holdout outcomes. Replay bodies are consumed one at a time, retaining only
 /// bounded numerical cases rather than the whole collection of provider bodies.
@@ -206,7 +290,7 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
     let frame = read_frame(cases, clock)?;
     let records: BTreeMap<_, _> = frame
         .iter()
-        .map(|(record, near_miss)| (record.key.case_id.as_str(), (record, *near_miss)))
+        .map(|row| (row.record.key.case_id.as_str(), row))
         .collect();
     let labels = read_labels(labels, clock)?;
     if labels.len() != records.len() || labels.keys().any(|id| !records.contains_key(id.as_str())) {
@@ -233,7 +317,7 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
         }
         let replay = ReplayCase::from_json_bytes(line.trim().as_bytes())
             .map_err(|_| invalid("invalid frozen calibration replay evidence"))?;
-        let (record, near_miss) = records.get(replay.case_id.as_str()).ok_or_else(|| {
+        let row = records.get(replay.case_id.as_str()).ok_or_else(|| {
             EvaluationError::CardinalityViolation(
                 "replay evidence contains a foreign calibration case".into(),
             )
@@ -246,7 +330,24 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
         let label = labels
             .get(&replay.case_id)
             .ok_or_else(|| invalid("calibration label disappeared from the validated cohort"))?;
-        let case = calibration_case_from_replay(record, label, *near_miss, &replay)?;
+        let observed;
+        let record = if let Some(expected) = &row.live_frame_digest {
+            if replay
+                .frozen_inputs
+                .as_ref()
+                .and_then(|frozen| frozen.evaluation_frame_digest.as_ref())
+                != Some(expected)
+            {
+                return Err(invalid(
+                    "live calibration frame differs from its sealed original evaluation row or lacks its binding",
+                ));
+            }
+            observed = observed_live_frame(&row.record, &replay)?;
+            &observed
+        } else {
+            &row.record
+        };
+        let case = calibration_case_from_replay(record, label, row.near_miss, &replay)?;
         let profile = &replay.local_evidence.scoring_profile;
         let policy = ManagedRankingPolicy {
             gate_threshold: profile.gate_threshold,
@@ -327,13 +428,13 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
     };
     // Preserve declared order so reordering the evidence stream cannot change
     // the artifact's identity or the fitted prior snapshot.
-    for (record, _) in &frame {
+    for row in &frame {
         check_clock(clock)?;
         let (case, event_id) = extracted
-            .remove(&record.key.case_id)
+            .remove(&row.record.key.case_id)
             .ok_or_else(|| invalid("calibration evidence disappeared from the validated cohort"))?;
         let label = labels
-            .get(&record.key.case_id)
+            .get(&row.record.key.case_id)
             .ok_or_else(|| invalid("calibration label disappeared from the validated cohort"))?;
         if case.split == CalibrationSplit::Training {
             let start = artifact.training_judgments.len();
@@ -370,8 +471,8 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
     check_clock(clock)?;
     Ok(PreparedCalibrationExport {
         artifact,
-        frame_id: frame[0].0.key.frame_id.clone(),
-        baseline_policy_id: frame[0].0.key.policy_id.clone(),
+        frame_id: frame[0].record.key.frame_id.clone(),
+        baseline_policy_id: frame[0].record.key.policy_id.clone(),
     })
 }
 

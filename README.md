@@ -406,6 +406,7 @@ request or runtime limit is reached and reports unfinished cases.
 | `--labels FILE` | Off | Independent judged labels; `--dataset` is then a labeled case frame scored with the frozen 0/1/2 loss |
 | `--online` | Off | With `--labels`, rank each case's request context fresh against the current roster when network access is separately authorized |
 | `--max-requests N` | Required for live runs | Maximum HTTP attempts across the batch, including retries |
+| `--save-replay-evidence FILE` | Off | Explicitly retain original primary live cases as private frozen replay JSONL at a new path; no extra provider requests |
 | `--max-runtime-ms N` | `600000` | Overall batch deadline, in addition to per-case deadlines |
 | `--ranking-experiment multiview\|passages` | Off | Compare one retrieval or excerpt intervention with fresh baseline requests on the same judged advisory cases; requires explicit live consent and shares the batch caps |
 | `--robustness` | Off | Rank request variants and supplied roster arms on the remaining live budget; report paired decision and coverage changes within the original families |
@@ -451,6 +452,72 @@ Sampling does not grant network access or enlarge the request budget. Missing
 stage responses remain unevaluated in replay; they are never replaced with
 invented scores. See [evaluation and sampling](#evaluation-sampling-and-risk-monitoring)
 for the report's denominators and uncertainty rules.
+
+### Retain live evaluation evidence
+
+Live evaluation can retain the exact bounded replay evidence from the requests
+it already makes. Opt in explicitly:
+
+```bash
+sr eval --dataset scratch/live-cases.jsonl --labels scratch/labels.jsonl \
+  --online --allow-network --max-requests 400 --max-runtime-ms 600000 \
+  --save-replay-evidence scratch/replays.jsonl --json
+
+# Recompute the retained cases offline, without repeating their provider calls.
+sr eval --dataset scratch/replays.jsonl --json
+```
+
+The archive contains original baseline cases with `replicate: 0`, under their
+original frame `case_id`. Context ablations, robustness variants, and experimental
+arms are excluded. Each record includes the same redacted requests, skill prose,
+provider responses, numeric inputs, and local evidence as an explicit
+`rank --save-case` capture. Redaction does not make project prose public: treat the
+archive as confidential. Without the output flag, live evaluation retains no
+replay payloads and still writes no ledger or response cache.
+
+The destination is checked before paid work and must be new. Complete JSONL
+records are accumulated under a 256 MiB archive cap and a 16 MiB per-record cap,
+then published together as an owner-only file without replacing an existing file
+or symlink. The `replay_archive` report receipt identifies the archive digest,
+original-frame digest, declared primary count, captured count, missing count, and
+capture failures. Sampling, skipped inputs, exhausted budgets, and failed captures
+remain visible as missing evidence against the full supplied primary frame.
+Observed operational failures retain their original usage and any completed
+stages. A valid empty collection can produce an empty archive; it supplies no
+calibration evidence.
+
+Publication stays inside the batch deadline. A publication or timeout error returns
+a nonzero exit with the complete evaluation/accounting report. Its receipt says
+`not-published`, `unconfirmed`, or `published-late`; a late or durability failure
+can leave the file in place, so inspect that destination before retrying.
+
+For later calibration, declare `near_miss: true` or `near_miss: false` in every
+live case **before collection**. A capture without this annotation remains
+replayable but cannot acquire a new calibration annotation later. The archive
+seals a digest of the complete original row, including its context,
+frame/family/case/policy identity, split, and annotation. The same unchanged live
+frame can then serve as `--dataset` for preparation:
+
+```bash
+sr eval --dataset scratch/live-cases.jsonl --labels scratch/final-labels.jsonl \
+  --replay-evidence scratch/replays.jsonl \
+  --calibration-output scratch/calibration.json
+sr calibrate --evaluation scratch/calibration.json
+```
+
+This command requires a complete, compatible, independently judged cohort; a
+single live run is not automatically ready for promotion. The existing temporal
+rule remains: training judgments used for priors must follow their captured
+training observations and strictly precede validation and holdout observations.
+Collect training captures first, independently adjudicate those observations,
+then collect untouched validation and holdout families. If collected in separate
+runs, combine the original frame rows and replay records without rewriting them,
+using a private destination and one common frame and baseline policy identity.
+Preparation can derive the observed roster and outcome from each frozen replay,
+but it never derives a usefulness label or near-miss annotation. It rejects
+changed declarations, missing cases, and old captures without a sealed live-frame
+binding. The existing observed-frame preparation path remains available for
+compatible earlier `rank --save-case` evidence.
 
 ### Ranking controls
 
@@ -1383,7 +1450,9 @@ For “not now,” use [snooze](#snooze-advice-without-changing-usefulness) inst
 a negative usefulness label.
 
 The calibration export joins every frame case to its resolved independent label
-and original schema-2 replay capture. Supply replay cases as JSONL, one complete
+and original schema-2 replay capture. Live runs can produce these captures with
+[`--save-replay-evidence`](#retain-live-evaluation-evidence); their unchanged,
+sealed live frame can also be supplied directly for preparation. Supply replay cases as JSONL, one complete
 case per line. Each frame row must explicitly declare `near_miss: true` or
 `near_miss: false`; the corpus-to-frame exporter carries this annotation from
 the adjudicated case kind. The frame must contain one primary case per task

@@ -308,6 +308,52 @@ is partial. A fatal current error is allowed only in a partial artifact and
 retains its nonzero code; historical errors do not change report execution status.
 Promotion must verify cohort identity and actual evidence as well as these fields.
 
+### Explicit live replay archives
+
+`sr eval --online --save-replay-evidence FILE` adds `replay_archive` to its report.
+The field is absent unless this export was explicitly requested. The archive is
+JSONL containing schema-2 replay cases, each with the original primary frame
+`case_id`. Only canonical baseline cases with `replicate: 0` enter it; context
+ablations and all robustness/experimental variants are excluded.
+
+The receipt uses `schema: "sr.replay_archive.v1"` and contains
+`artifact_digest`, `frame_digest`, `bytes`, `declared_primary_cases`,
+`captured_cases`, `missing_cases`, `nonprimary_cases_excluded`, `complete`,
+`capture_failures`, and `publication_status`. The declared denominator is the
+full supplied primary frame, including cases not selected, refused, skipped, or
+never started. `complete` means every declared primary has a valid captured record;
+it establishes neither calibration readiness nor a quality gate. An empty archive
+can be published, with zero captured cases. Capture failures do not turn missing
+responses into fabricated outcomes.
+
+| Publication status | Meaning |
+| --- | --- |
+| `published` | File and directory durability were confirmed within the batch deadline |
+| `not-published` | The deadline prevented starting publication |
+| `unconfirmed` | Atomic publication returned an error; a file may already exist |
+| `published-late` | Durable publication completed after the work deadline |
+
+Publication errors retain all evaluation outcomes and paid usage in a partial
+report with the typed nonzero exit. Publication does not replace an existing
+file or symlink. Exports are owner-only, at most 256 MiB overall and 16 MiB per
+complete JSONL record, and still contain potentially confidential redacted prose.
+No record prefix is published as a complete case.
+
+Captured `frozen_inputs.evaluation_frame_digest` is optional for compatibility
+with older cases. For an archive record it binds the entire canonical declared
+live row (key, split, context and optional `near_miss`) and is itself covered by
+`artifact_digest`. Same-live-frame calibration preparation requires a matching
+binding and an explicit prespecified near-miss boolean. It obtains observed
+roster and ranking fields from validated replay evidence, while independent
+labels and all existing family/temporal gates remain required. A modified live
+row or unbound earlier capture cannot enter through this path; the existing
+observed-frame importer retains its original consistency checks.
+
+An unavailable historical outcome may omit presentation estimates after cleanup
+withheld late advice. Completed frozen responses remain observed evidence; any
+present outcome estimate must still agree with those responses. Operational
+failure remains loss 2, with its usage and failure identity preserved.
+
 ## Stateless dry-run previews
 
 `sr rank --dry-run` emits a `kind: preview` artifact

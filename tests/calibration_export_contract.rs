@@ -8,12 +8,15 @@ mod calibration_fixture;
 use calibration_fixture::{fixture, reseal, unavailable};
 use serde::Serialize;
 use serde_json::{Value, json};
+use skillranker::evaluation::batch::LiveEvaluationCase;
 use skillranker::evaluation::calibration::{PreparedCalibrationExport, prepare_calibration_export};
+use skillranker::evaluation::replay_archive::{ReplayArchive, live_frame_digest};
 use skillranker::evaluation::{
     EvaluationCaseRecord, EvaluationError, EvaluationSplit, JudgedLabel,
 };
 use skillranker::learning::{CalibrationArtifact, run_calibration_from_bytes};
 use skillranker::limits::DurationMillis;
+use skillranker::pipeline::EvaluationReplayCapture;
 use skillranker::replay::ReplayCase;
 use skillranker::runtime::EntryClock;
 use std::collections::BTreeSet;
@@ -103,6 +106,39 @@ fn prepare(cohort: &Cohort) -> Result<PreparedCalibrationExport, EvaluationError
         jsonl(&cohort.replays).as_slice(),
         &clock(),
     )
+}
+
+fn live_frame(cohort: &Cohort) -> Vec<LiveEvaluationCase> {
+    cohort
+        .frame
+        .iter()
+        .map(|row| {
+            serde_json::from_value(json!({
+                "schema_version":row["schema_version"], "key":row["key"],
+                "split":row["split"], "near_miss":row["near_miss"],
+                "context":{"current_request":{"text":"Diagnose the parser."}}
+            }))
+            .unwrap()
+        })
+        .collect()
+}
+
+/// Match the archive's sealed binding while retaining in-memory fixtures for
+/// focused import failures. The archive publication path is tested separately.
+fn bind_live_frame(cohort: &mut Cohort) {
+    let live = live_frame(cohort);
+    for (row, replay) in live.iter().zip(&mut cohort.replays) {
+        replay
+            .frozen_inputs
+            .as_mut()
+            .unwrap()
+            .evaluation_frame_digest = Some(live_frame_digest(row).unwrap());
+        reseal(replay);
+    }
+    cohort.frame = live
+        .into_iter()
+        .map(|row| serde_json::to_value(row).unwrap())
+        .collect();
 }
 
 #[test]
@@ -543,4 +579,199 @@ fn calibration_export_cli_rejects_partial_flags_and_other_evaluation_modes() {
         assert_eq!(output.status.code(), Some(2), "missing {missing}");
         assert!(!root.join("workspace/partial.json").exists());
     }
+}
+
+#[test]
+fn calibration_export_reuses_the_live_frame_and_archived_original_case_ids() {
+    let original = cohort();
+    let expected = prepare(&original).unwrap().encoded_artifact().unwrap();
+    let live = live_frame(&original);
+    let root = root();
+    let archive_path = root.join("workspace/replays.jsonl");
+    let mut archive = ReplayArchive::new(&archive_path, &live).unwrap();
+    for (row, mut replay) in live.iter().zip(original.replays.iter().cloned()) {
+        // A pipeline-generated event ID is not the case's prespecified frame
+        // identity. The archive restores that identity before resealing.
+        replay.case_id = "generated-event-case".into();
+        reseal(&mut replay);
+        archive
+            .record(
+                &row.key,
+                EvaluationReplayCapture {
+                    replay: Some(replay),
+                    error: None,
+                },
+            )
+            .unwrap();
+    }
+    assert!(archive.receipt().complete);
+    archive.publish().unwrap();
+    let prepared = prepare_calibration_export(
+        jsonl(&live).as_slice(),
+        jsonl(&original.labels).as_slice(),
+        std::io::BufReader::new(fs::File::open(&archive_path).unwrap()),
+        &clock(),
+    )
+    .unwrap();
+    assert_eq!(prepared.encoded_artifact().unwrap(), expected);
+
+    // The same original live frame also works through the offline CLI join;
+    // no separately hand-authored observed frame or provider call is needed.
+    private_write(&root.join("workspace/frame.jsonl"), &jsonl(&live));
+    private_write(
+        &root.join("workspace/labels.jsonl"),
+        &jsonl(&original.labels),
+    );
+    let output = run(export_command(&root, "from-live.json"));
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["calibration_export"]["cases"], 9);
+    assert_eq!(receipt["calibration_export"]["holdout_evaluated"], false);
+    assert_eq!(
+        fs::read(root.join("workspace/from-live.json")).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn live_calibration_requires_the_sealed_original_row_and_complete_explicit_annotations() {
+    let original = cohort();
+    let mut bound = original.clone();
+    bind_live_frame(&mut bound);
+    prepare(&bound).unwrap();
+
+    for mutation in ["context", "split", "family", "frame", "policy", "near-miss"] {
+        let mut changed = bound.clone();
+        match mutation {
+            "context" => {
+                changed.frame[0]["context"]["current_request"]["text"] =
+                    json!("A different request with the same case ID");
+            }
+            "split" => changed.frame[0]["split"] = json!("validation"),
+            "family" => changed.frame[0]["key"]["family_id"] = json!("different-family"),
+            "frame" => {
+                for row in &mut changed.frame {
+                    row["key"]["frame_id"] = json!("different-frame");
+                }
+            }
+            "policy" => {
+                for row in &mut changed.frame {
+                    row["key"]["policy_id"] = json!("different-policy");
+                }
+            }
+            _ => changed.frame[0]["near_miss"] = json!(true),
+        }
+        let error = match prepare(&changed) {
+            Ok(_) => panic!("changed {mutation} accepted as the original live frame"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("sealed original evaluation row"),
+            "{mutation}: {error}"
+        );
+    }
+
+    let mut unbound = bound.clone();
+    unbound.replays = original.replays.clone();
+    let error = match prepare(&unbound) {
+        Ok(_) => panic!("unbound captures accepted for live calibration"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("lacks its binding"), "{error}");
+    // Ordinary observed-frame imports remain compatible with older captures.
+    prepare(&original).unwrap();
+
+    for mutation in [
+        "missing-near-miss",
+        "null-near-miss",
+        "mixed-observations",
+        "replicate",
+        "case",
+    ] {
+        let mut changed = bound.clone();
+        match mutation {
+            "missing-near-miss" => {
+                changed.frame[0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("near_miss");
+            }
+            "null-near-miss" => changed.frame[0]["near_miss"] = Value::Null,
+            "mixed-observations" => changed.frame[0]["decision"] = json!("ranked"),
+            "replicate" => changed.frame[0]["key"]["replicate"] = json!(1),
+            _ => changed.frame[0]["key"]["case_id"] = json!("renamed-case"),
+        }
+        assert!(prepare(&changed).is_err(), "invalid live row: {mutation}");
+    }
+}
+
+#[test]
+fn live_frame_calibration_preserves_independent_label_chronology() {
+    let mut original = cohort();
+    bind_live_frame(&mut original);
+    // A valid sealed row does not relax independent training chronology.
+    original.labels[0].created_at_unix_ms = original.replays[0].local_evidence.as_of_unix_ms - 1;
+    let error = match prepare(&original) {
+        Ok(_) => panic!("early training judgment accepted"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("predates source case"),
+        "{error}"
+    );
+
+    original.labels[0].created_at_unix_ms = 2000;
+    let error = match prepare(&original) {
+        Ok(_) => panic!("training judgment leaking into validation accepted"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("strictly predate"), "{error}");
+}
+
+#[test]
+fn live_frame_calibration_keeps_paid_cleanup_failures_in_the_full_cohort() {
+    use skillranker::output::{ErrorKind, OutputDocument};
+
+    let mut original = cohort();
+    bind_live_frame(&mut original);
+    let replay = &mut original.replays[4];
+    let history = &mut replay.historical_decision;
+    let usage = history["usage"].clone();
+    history["decision"] = json!("unavailable");
+    history["reason"] = json!("timeout");
+    history["skills"] = json!([]);
+    for field in [
+        "needs_skill",
+        "choice_confidence",
+        "none_probability",
+        "phase",
+        "omitted_rank_mass",
+    ] {
+        history[field] = Value::Null;
+    }
+    history["error"] = OutputDocument::failure_with_details(
+        ErrorKind::Timeout,
+        "Cleanup completed after the deadline.",
+        "Retry within the deadline.",
+        false,
+    )
+    .as_value()["error"]
+        .clone();
+    reseal(replay);
+    assert_eq!(replay.historical_decision["usage"], usage);
+    let prepared = prepare(&original).unwrap();
+    let bytes = prepared.encoded_artifact().unwrap();
+    assert_eq!(prepared.receipt(&bytes).cases, 9);
+    assert_eq!(prepared.receipt(&bytes).operational_failures, 1);
+    let failed = &prepared.artifact.cases[4];
+    assert!(failed.operationally_unavailable);
+    assert!(failed.stage2_present);
+    assert_eq!(failed.needs_skill_gate, Some(0.75));
+    assert!(failed.none_probability.is_some());
+    assert_eq!(failed.candidates.len(), 3);
+    let report = run_calibration_from_bytes(&bytes).unwrap();
+    assert_eq!(report.baseline_validation.total_cases, 3);
+    assert_eq!(report.baseline_validation.operational_failures, 1);
+    assert!(report.baseline_validation.total_loss >= 2);
+    assert_eq!(report.selected_validation.operational_failures, 1);
 }

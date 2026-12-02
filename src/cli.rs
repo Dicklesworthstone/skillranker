@@ -13,9 +13,9 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--json] [--limit N] [--cursor TOKEN]\n       sr roster --snapshot FILE | --diff FILE\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S]] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
+const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--json] [--limit N] [--cursor TOKEN]\n       sr roster --snapshot FILE | --diff FILE\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S]] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
 
-const EVAL_HELP: &str = "sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S]] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--json | --table]\n\nEvaluate recorded or synthetic replay batches against local or comparison policies with bounded runtime and explicit accounting.\nWith --labels, score a labeled case frame against independent judgments, optionally over a stratified sample frozen before labels are joined.\nWith --description-overlay FILE, compare digest-bound description edits against untouched files on the same judged cases, using fresh requests and the shared budget. Requires --online --allow-network --max-requests; no source files or production defaults are changed.\nWith --ranking-experiment multiview|passages, pair the default policy with bounded multi-view overflow retrieval or heading-selected rerank body excerpts. Requires --online --allow-network --max-requests. Failed attempts remain in the fixed judged cohort; incomplete pairs have no full-cohort loss delta. This evaluates one intervention without promoting it.\nWith --replay-evidence and --calibration-output, join independently judged labels to frozen replay evidence and publish a private schema-3 calibration artifact. The destination must not exist. Preparation uses no provider, applies no policy, and does not evaluate holdout quality; preview the artifact with sr calibrate --evaluation FILE.\n";
+const EVAL_HELP: &str = "sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S]] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--json | --table]\n\nEvaluate recorded or synthetic replay batches against local or comparison policies with bounded runtime and explicit accounting.\nWith --labels, score a labeled case frame against independent judgments, optionally over a stratified sample frozen before labels are joined.\nWith --description-overlay FILE, compare digest-bound description edits against untouched files on the same judged cases, using fresh requests and the shared budget. Requires --online --allow-network --max-requests; no source files or production defaults are changed.\nWith --ranking-experiment multiview|passages, pair the default policy with bounded multi-view overflow retrieval or heading-selected rerank body excerpts. Requires --online --allow-network --max-requests. Failed attempts remain in the fixed judged cohort; incomplete pairs have no full-cohort loss delta. This evaluates one intervention without promoting it.\nWith --save-replay-evidence FILE, retain canonical primary live cases as private frozen replay JSONL at a new path. This opt-in export contains redacted request and skill prose; the report identifies missing evidence and the archive digest. Variants are excluded.\nWith --replay-evidence and --calibration-output, join independently judged labels to frozen replay evidence and publish a private schema-4 calibration artifact. The destination must not exist. Preparation uses no provider, applies no policy, and does not evaluate holdout quality; preview the artifact with sr calibrate --evaluation FILE.\n";
 
 const CALIBRATE_HELP: &str = "sr calibrate --evaluation FILE [--apply] [--dir DIR] [--json | --table]\n       sr calibrate --rollback POLICY_REVISION [--apply] [--dir DIR] [--json | --table]\n       sr calibrate --monitor FILE [--apply] [--dir DIR] [--json | --table]\n\nPreview and, with --apply, promote or roll back managed ranking-policy fields using separated training/validation/holdout evidence, or update the sequential composite-risk monitor.\nPrepare an evaluation artifact with sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE.\n";
 
@@ -358,6 +358,15 @@ fn command() -> Command {
                         .value_name("FILE")
                         .help("Independent judged labels; the dataset is then a labeled case frame")
                         .conflicts_with_all(["policy", "compare-policy", "timeout-ms"])
+                        .action(ArgAction::Set),
+                )
+                .arg(
+                    Arg::new("save-replay-evidence")
+                        .long("save-replay-evidence")
+                        .value_name("FILE")
+                        .help("Opt in to private baseline replay JSONL, including redacted request and skill prose, at a new path")
+                        .requires_all(["labels", "online", "max-requests"])
+                        .conflicts_with_all(["replay-evidence", "calibration-output"])
                         .action(ArgAction::Set),
                 )
                 .arg(
@@ -4972,6 +4981,12 @@ fn eval_live_command(
         open_eval_input(dataset_str, "dataset")?,
     ))
     .map_err(eval_error)?;
+    let mut replay_archive = eval_matches
+        .get_one::<String>("save-replay-evidence")
+        .map(|path| crate::evaluation::replay_archive::ReplayArchive::new(Path::new(path), &cases))
+        .transpose()
+        .map_err(eval_error)?;
+    let mut archive_error = None;
     let labels = std::io::BufReader::new(open_eval_input(labels_str, "labels")?);
     timely(clock)?;
     let baseline_manifest = eval_matches.get_one::<String>("roster").map(PathBuf::from);
@@ -5196,7 +5211,12 @@ fn eval_live_command(
                             .copied()
                             .map(crate::pipeline::WidePreview::Roster)
                     });
-                rank_live_case(
+                let capture_primary = variant.is_none()
+                    && replay_archive
+                        .as_ref()
+                        .is_some_and(|archive| archive.wants_case(case));
+                let mut capture = crate::pipeline::EvaluationReplayCapture::default();
+                let outcome = rank_live_case(
                     clock,
                     per_case_ms,
                     case_args(case, variant, gate),
@@ -5207,10 +5227,21 @@ fn eval_live_command(
                     }),
                     overlay_for(variant),
                     experiment_for(variant),
-                )
+                    capture_primary.then_some(&mut capture),
+                );
+                if capture_primary
+                    && let Some(archive) = replay_archive.as_mut()
+                    && let Err(error) = archive.record(&case.key, capture)
+                {
+                    archive_error.get_or_insert(error);
+                }
+                outcome
             },
         )
         .map_err(eval_error)?;
+    if let Some(error) = archive_error {
+        return Err(eval_error(error));
+    }
     if let Some(preflight) = report.disclosure_preflight.as_mut() {
         for (kind, digest) in &roster_digests {
             let name = match kind {
@@ -5233,7 +5264,55 @@ fn eval_live_command(
             );
         }
     }
-    render_eval_report(report, eval_matches)
+    if let Some(archive) = replay_archive {
+        publish_live_replay_archive(report, archive, eval_matches, clock)
+    } else {
+        render_eval_report(report, eval_matches)
+    }
+}
+
+/// An export failure after paid inference retains the evaluation and accounting
+/// in the nonzero-exit report. A durability error can leave a published file.
+fn publish_live_replay_archive(
+    mut report: crate::evaluation::batch::EvaluationBatchReport,
+    archive: crate::evaluation::replay_archive::ReplayArchive,
+    eval_matches: &clap::ArgMatches,
+    clock: &EntryClock,
+) -> Result<String, Failure> {
+    let mut receipt = archive.receipt();
+    receipt.publication_status = "published".into();
+    report.replay_archive = Some(receipt);
+    // Validate and render the successful receipt before the publication effect.
+    let rendered = render_eval_report(report.clone(), eval_matches)?;
+    let mut publication_status = "not-published";
+    let publication = timely(clock).and_then(|()| {
+        publication_status = "unconfirmed";
+        archive.publish().map_err(|error| {
+            let kind = error.kind();
+            (kind.exit_code() as u8, kind.as_str(), error.to_string())
+        })?;
+        publication_status = "published-late";
+        timely(clock)?;
+        Ok(())
+    });
+    match publication {
+        Ok(()) => Ok(rendered),
+        Err((code, kind, message)) => {
+            if let Some(receipt) = report.replay_archive.as_mut() {
+                receipt.publication_status = publication_status.into();
+            }
+            report.run_status = crate::output::RunStatus::Partial;
+            report.error = Some(crate::evaluation::batch::ReportError {
+                code,
+                kind: kind.into(),
+                message,
+                hint: "Inspect the replay destination before retrying; it is never overwritten. Incurred evaluation usage is retained in this report.".into(),
+                retryable: false,
+            });
+            let rendered = render_eval_report(report, eval_matches)?;
+            Err((code, kind, rendered))
+        }
+    }
 }
 
 /// Run one case's pipeline under its own deadline, bounded by the batch's.
@@ -5248,6 +5327,7 @@ fn run_case_pipeline(
     wire_variant: crate::jev::codec::WireVariant,
     description_overlays: Option<&crate::experiments::DescriptionOverlays>,
     ranking_experiment: Option<crate::evaluation::batch::RankingExperiment>,
+    capture: Option<&mut crate::pipeline::EvaluationReplayCapture>,
 ) -> Result<OutputDocument, &'static str> {
     let remaining = batch.remaining_until_expiry().as_millis();
     let total = per_case_ms.min(remaining);
@@ -5276,18 +5356,32 @@ fn run_case_pipeline(
         .request_cx()
         .map_err(|_| (6u8, "timeout", "Local runtime unavailable".into()))
         .and_then(|cx| {
-            invocation.block_on_cancellable(
-                &cx,
-                crate::pipeline::execute_pipeline_with_context(
-                    &invocation,
-                    &cx,
-                    args,
-                    None,
-                    input,
-                    evidence,
-                    expected_wide_digest,
-                ),
-            )
+            invocation.block_on_cancellable(&cx, async {
+                if let Some(capture) = capture {
+                    crate::pipeline::execute_pipeline_with_context_and_capture(
+                        &invocation,
+                        &cx,
+                        args,
+                        None,
+                        input,
+                        evidence,
+                        expected_wide_digest,
+                        capture,
+                    )
+                    .await
+                } else {
+                    crate::pipeline::execute_pipeline_with_context(
+                        &invocation,
+                        &cx,
+                        args,
+                        None,
+                        input,
+                        evidence,
+                        expected_wide_digest,
+                    )
+                    .await
+                }
+            })
         });
     finish_live_case_invocation(invocation, outcome)
 }
@@ -5328,6 +5422,7 @@ fn preview_live_case(
         }),
         description_overlays,
         ranking_experiment,
+        None,
     )?;
     let value = document.as_value();
     // The exact wide request this preview would send binds the live send.
@@ -5379,6 +5474,7 @@ fn rank_live_case(
     wire_variant: crate::jev::codec::WireVariant,
     description_overlays: Option<&crate::experiments::DescriptionOverlays>,
     ranking_experiment: Option<crate::evaluation::batch::RankingExperiment>,
+    mut capture: Option<&mut crate::pipeline::EvaluationReplayCapture>,
 ) -> crate::evaluation::batch::LiveRankOutcome {
     let started = std::time::Instant::now();
     let elapsed = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -5393,8 +5489,37 @@ fn rank_live_case(
         wire_variant,
         description_overlays,
         ranking_experiment,
+        capture.as_deref_mut(),
     );
+    if let Some(capture) = capture {
+        settle_live_replay_capture(capture, &document);
+    }
     live_rank_outcome(document, evidence, elapsed())
+}
+
+/// Cleanup can suppress a late ranked decision after the pipeline produced
+/// its capture. Preserve the settled unavailable outcome and its paid usage;
+/// never archive a successful historical decision the CLI did not publish.
+fn settle_live_replay_capture(
+    capture: &mut crate::pipeline::EvaluationReplayCapture,
+    document: &Result<OutputDocument, &'static str>,
+) {
+    let Ok(document) = document else {
+        capture.replay = None;
+        return;
+    };
+    let Some(replay) = capture.replay.as_mut() else {
+        return;
+    };
+    replay.historical_decision = document.as_value().clone();
+    let checked = crate::replay::frozen::FrozenReplayInputs::redact_history(replay)
+        .and_then(|()| crate::replay::frozen::FrozenReplayInputs::seal(replay))
+        .and_then(|()| replay.validate());
+    if let Err(error) = checked {
+        let kind = error.kind();
+        capture.replay = None;
+        capture.error = Some((kind.exit_code() as u8, kind.as_str(), error.to_string()));
+    }
 }
 
 /// Convert a settled live case without dropping observed stages on a bare
@@ -5485,6 +5610,20 @@ fn render_eval_report(
         Ok(format!("{}\n", String::from_utf8_lossy(&wire)))
     } else {
         let mut table = doc.render_table();
+        if let Some(archive) = &report.replay_archive {
+            table.push_str(&format!(
+                "\nReplay archive: {} / {} declared primary cases; {} missing; {} bytes\nArchive status: {}; publication: {}\nArtifact digest: {}\n",
+                archive.captured_cases, archive.declared_primary_cases, archive.missing_cases,
+                archive.bytes, if archive.complete { "complete" } else { "partial" },
+                archive.publication_status, archive.artifact_digest,
+            ));
+            if !archive.capture_failures.is_empty() {
+                table.push_str(&format!(
+                    "Capture failures: {:?}\n",
+                    archive.capture_failures
+                ));
+            }
+        }
         if let Some(overlay) = report
             .baselines
             .as_ref()
@@ -7488,11 +7627,31 @@ mod invocation_cleanup_tests {
             )
             .unwrap();
             assert_eq!(document.as_value()["usage"], usage);
-            let outcome = live_rank_outcome(
-                Ok(document),
-                crate::pipeline::StageEvidence::default(),
-                1_001,
+            let replay = crate::replay::ReplayCase::from_value(json!({
+                "schema_version": 1, "case_id": "cleanup-capture", "created_at_unix_ms": 1,
+                "manifest": {"evidence_origin":"recorded", "adapter":"claude_code", "stages_recorded":[]},
+                "captured_request": {"candidate_options":[]},
+                "recorded_responses": {},
+                "local_evidence": {"as_of_unix_ms":1, "active_snoozes":[], "loaded_references":[],
+                    "scoring_profile":{"gate_threshold":0.3,"fit_threshold":0.3,"w_fit":1.0,"w_prior":0.0,"w_phase":0.0,"top_k":5}},
+                "historical_decision": ranked.clone(),
+            })).unwrap();
+            let mut capture = crate::pipeline::EvaluationReplayCapture {
+                replay: Some(replay),
+                error: None,
+            };
+            let settled = Ok(document);
+            settle_live_replay_capture(&mut capture, &settled);
+            assert!(capture.error.is_none());
+            let captured = capture.replay.unwrap();
+            assert_eq!(captured.historical_decision["usage"], usage);
+            assert_eq!(
+                captured.historical_decision["decision"],
+                if expired { "unavailable" } else { "ranked" }
             );
+            captured.validate().unwrap();
+            let outcome =
+                live_rank_outcome(settled, crate::pipeline::StageEvidence::default(), 1_001);
             assert_eq!(
                 outcome.decision,
                 if expired { "unavailable" } else { "ranked" }
@@ -7518,6 +7677,80 @@ mod invocation_cleanup_tests {
             );
             assert!(!outcome.attempts_unknown);
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn live_archive_publication_failure_and_timeout_retain_paid_evaluation_accounting() {
+        use std::os::unix::fs::DirBuilderExt;
+        let root = std::fs::canonicalize("/tmp").unwrap().join(format!(
+            "sr-archive-publication-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let clock = EntryClock::capture_with(
+            DurationMillis::new("archive_test_total", 30_000, 30_000).unwrap(),
+            DurationMillis::new("archive_test_cleanup", 200, 30_000).unwrap(),
+        )
+        .unwrap();
+        let mut report = crate::evaluation::batch::execute_evaluation_batch(
+            std::io::Cursor::new(b""),
+            &crate::evaluation::batch::BatchConfig::default(),
+            &clock,
+        )
+        .unwrap();
+        report.accounting.http_attempts = 3;
+        report.accounting.requests = 2;
+        report.accounting.input_tokens = 101;
+        report.accounting.unknown_usage_attempts = 1;
+        let matches = command()
+            .try_get_matches_from(["sr", "eval", "--dataset", "unused", "--json"])
+            .unwrap();
+        let eval = matches.subcommand_matches("eval").unwrap();
+
+        let raced = root.join("raced.jsonl");
+        let archive = crate::evaluation::replay_archive::ReplayArchive::new(&raced, &[]).unwrap();
+        std::fs::write(&raced, "other publisher").unwrap();
+        let (code, kind, message) =
+            publish_live_replay_archive(report.clone(), archive, eval, &clock).unwrap_err();
+        assert_eq!((code, kind), (9, "storage-failure"));
+        let failed: Value = serde_json::from_str(&message).unwrap();
+        assert_eq!(failed["run_status"], "partial");
+        assert_eq!(failed["accounting"]["http_attempts"], 3);
+        assert_eq!(failed["accounting"]["input_tokens"], 101);
+        assert_eq!(
+            failed["replay_archive"]["publication_status"],
+            "unconfirmed"
+        );
+        assert_eq!(std::fs::read_to_string(&raced).unwrap(), "other publisher");
+
+        let expired = EntryClock::capture_with(
+            DurationMillis::new("archive_test_total", 20, 30_000).unwrap(),
+            DurationMillis::new("archive_test_cleanup", 2, 30_000).unwrap(),
+        )
+        .unwrap();
+        let destination = root.join("too-late.jsonl");
+        let archive =
+            crate::evaluation::replay_archive::ReplayArchive::new(&destination, &[]).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        let (code, kind, message) =
+            publish_live_replay_archive(report, archive, eval, &expired).unwrap_err();
+        assert_eq!((code, kind), (6, "timeout"));
+        let failed: Value = serde_json::from_str(&message).unwrap();
+        assert_eq!(failed["accounting"]["http_attempts"], 3);
+        assert_eq!(failed["accounting"]["unknown_usage_attempts"], 1);
+        assert_eq!(
+            failed["replay_archive"]["publication_status"],
+            "not-published"
+        );
+        assert!(!destination.exists());
     }
 
     #[test]

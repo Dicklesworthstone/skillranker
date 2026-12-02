@@ -168,16 +168,21 @@ pub fn calibration_case_from_replay(
             .map(|item| item.probability)
     });
     let phase = frozen.phase();
-    if history["needs_skill"].as_f64() != gate
-        || history["none_probability"].as_f64() != none_probability
-        || history["phase"].as_str() != phase.as_deref()
+    let operationally_unavailable = decision == "unavailable";
+    // Cleanup can withhold completed advice and null its display estimates.
+    // Its validated frozen answers still establish observed stage evidence.
+    // Present estimates must agree; successful outcomes cannot omit them.
+    let omitted_on_failure = |field: &str| operationally_unavailable && history[field].is_null();
+    if (!omitted_on_failure("needs_skill") && history["needs_skill"].as_f64() != gate)
+        || (!omitted_on_failure("none_probability")
+            && history["none_probability"].as_f64() != none_probability)
+        || (!omitted_on_failure("phase") && history["phase"].as_str() != phase.as_deref())
         || record.gate_score.is_some_and(|value| Some(value) != gate)
     {
         return Err(invalid(
             "calibration outcome metrics differ from frozen stage estimates",
         ));
     }
-    let operationally_unavailable = decision == "unavailable";
     if !operationally_unavailable && (gate.is_none() || phase.is_none()) {
         return Err(invalid(
             "calibration cannot invent an unobserved wide answer",

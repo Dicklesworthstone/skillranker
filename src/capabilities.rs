@@ -214,9 +214,20 @@ pub fn registry() -> Value {
             "frozen_replay_inputs": crate::replay::frozen::FORMAT_VERSION,
             "replay_computation": crate::replay::frozen::COMPUTATION_VERSION,
             "description_overlay": crate::experiments::DESCRIPTION_OVERLAY_SCHEMA,
+            "description_diagnostics": crate::experiments::DESCRIPTION_DIAGNOSTICS_SCHEMA,
             "monitor": crate::learning::BOUND_MONITOR_SCHEMA,
         },
         "evaluation": {
+            "replay_archive": {
+                "implemented": true,
+                "flag": "--save-replay-evidence",
+                "requires": ["dataset", "labels", "online", "max-requests"],
+                "default_enabled": false,
+                "private_no_clobber": true,
+                "canonical_primary_cases_only": true,
+                "max_bytes": crate::limits::EVALUATION_DATASET_BYTES.max(),
+                "receipt_schema": "sr.replay_archive.v1",
+            },
             "ranking_experiments": {
                 "implemented": true,
                 "flag": "--ranking-experiment",
@@ -255,6 +266,16 @@ pub fn registry() -> Value {
             "roster_previews": "separate wide request and complete local inventory bindings",
         },
         "features": {
+            "description_diagnostics": {
+                "implemented": true,
+                "command": "doctor --descriptions",
+                "history": "retained-ledger",
+                "current_revision_only": true,
+                "event_limit": crate::experiments::DESCRIPTION_HISTORY_EVENT_LIMIT,
+                "correction_example_limit": 3,
+                "read_only": true,
+                "provider_calls": false,
+            },
             "tui": {
                 "compiled": cfg!(feature = "tui"),
                 "implemented": true,
