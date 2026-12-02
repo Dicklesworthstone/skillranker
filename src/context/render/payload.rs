@@ -293,7 +293,8 @@ impl<'a> Default for RenderContextOptions<'a> {
             redactor: Redactor::default(),
             project_signals: None,
             loaded_references: Vec::new(),
-            loaded_state: "observed".to_string(),
+            // Without explicit evidence, rendering cannot attest a load.
+            loaded_state: "unknown".to_string(),
             explicit_exclusions: Vec::new(),
             fail_on_unsupported_context: false,
             essential_tool_missing: false,

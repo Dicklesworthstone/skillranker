@@ -300,11 +300,7 @@ fn configured_exclusions_use_exact_bindings_and_preserve_alias_closure() {
     let unrelated = skills.join("unrelated");
     std::fs::create_dir_all(&alias).unwrap();
     std::fs::create_dir_all(&unrelated).unwrap();
-    std::os::unix::fs::symlink(
-        skills.join("alpha/SKILL.md"),
-        alias.join("SKILL.md"),
-    )
-    .unwrap();
+    std::os::unix::fs::symlink(skills.join("alpha/SKILL.md"), alias.join("SKILL.md")).unwrap();
     // The human-facing title matches another skill's callable name. It must
     // not give that other name authority over this independent skill.
     std::fs::write(
@@ -333,8 +329,7 @@ fn configured_exclusions_use_exact_bindings_and_preserve_alias_closure() {
         assert_eq!(preview["kind"], "preview");
         assert!(preview["local_decision"].is_null(), "{preview}");
         let stage = &preview["provider_request"]["stages"][0];
-        let request: Value =
-            serde_json::from_str(stage["request"].as_str().unwrap()).unwrap();
+        let request: Value = serde_json::from_str(stage["request"].as_str().unwrap()).unwrap();
         let criteria = request["questions"]["which"]["criteria"]
             .as_object()
             .unwrap();

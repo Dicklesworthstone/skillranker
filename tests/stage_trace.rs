@@ -917,3 +917,164 @@ fn test_table_view_trace_rendering_and_recovery_hints() {
     assert!(table_str.contains("local-policy"));
     assert!(table_str.contains("publication"));
 }
+
+#[test]
+fn loaded_state_explanations_follow_actual_reference_admission() {
+    for case in [
+        "proven-reference",
+        "workflow",
+        "unknown-usage",
+        "changed-version",
+        "unversioned-read",
+        "dynamic-arguments",
+        "forked-reference",
+        "compacted",
+        "failed-load",
+    ] {
+        let (_root, workspace) = create_test_env();
+        let skill_path = create_skill(
+            &workspace.join(".claude/skills"),
+            "load_target",
+            "Diagnose failing Rust tests",
+            "Complete testing reference.",
+        );
+        let usage = match case {
+            "workflow" => "workflow",
+            "unknown-usage" => "unknown",
+            _ => "reference",
+        };
+        let fork = if case == "forked-reference" {
+            "context: fork\n"
+        } else {
+            ""
+        };
+        let source = format!(
+            "---\nname: load_target\ndescription: Diagnose failing Rust tests\nusage: {usage}\n{fork}---\nComplete testing reference.\n"
+        );
+        fs::write(&skill_path, &source).unwrap();
+        let context_file = create_context_file(&workspace, "Diagnose and repair the Rust tests");
+        let mut context: serde_json::Value =
+            serde_json::from_slice(&fs::read(&context_file).unwrap()).unwrap();
+        let (tool, arguments) = match case {
+            "unversioned-read" => (
+                "Read",
+                json!({"file_path":fs::canonicalize(&skill_path).unwrap()}),
+            ),
+            "dynamic-arguments" => ("Skill", json!({"skill":"load_target","args":"production"})),
+            _ => ("Skill", json!({"skill":"load_target"})),
+        };
+        let result = if case == "changed-version" {
+            "Earlier reference content."
+        } else {
+            source.as_str()
+        };
+        let status = if case == "failed-load" {
+            "failed"
+        } else {
+            "succeeded"
+        };
+        let mut events = vec![
+            context["events"][0].clone(),
+            json!({
+                "event_id":"invoke","parent_id":"request-1","turn_id":"turn-1",
+                "role":"assistant","kind":"tool_invocation","text":"",
+                "tool":{"call_id":"load-call","name":tool,"status":"attempted",
+                    "arguments":arguments.to_string(),"result":null}
+            }),
+            json!({
+                "event_id":"load","parent_id":"invoke","turn_id":"turn-1",
+                "role":"tool","kind":"tool_result","text":"",
+                "tool":{"call_id":"load-call","name":tool,"status":status,
+                    "arguments":null,"result":result}
+            }),
+        ];
+        let parent = if case == "compacted" {
+            events.push(json!({
+                "event_id":"compact","parent_id":"load",
+                "role":"system","kind":"compaction","text":"","tool":null
+            }));
+            "compact"
+        } else {
+            "load"
+        };
+        let mut next = context["events"][0].clone();
+        next["event_id"] = json!("next");
+        next["parent_id"] = json!(parent);
+        next["turn_id"] = json!("turn-2");
+        events.push(next);
+        context["events"] = json!(events);
+        context["current_request"]["event_id"] = json!("next");
+        fs::write(&context_file, serde_json::to_vec(&context).unwrap()).unwrap();
+
+        let gate = EffectGate::new(
+            EffectFlags {
+                allow_network: true,
+                no_cache: true,
+                no_ledger: true,
+                no_persist: true,
+                ..EffectFlags::default()
+            },
+            Scope::Rank,
+        )
+        .unwrap();
+        let mut sources = ConfigSources::default();
+        sources
+            .environment
+            .push(("TYPESAFE_API_KEY".into(), "test-key-123".into()));
+        let invocation = ProcessInvocation::from_clock(test_clock()).unwrap();
+        let cx = invocation.request_cx().unwrap();
+        let transport = MockJevTransport::new(mock_generators());
+        let args = RankArgs {
+            workspace,
+            user_config_root: None,
+            home: None,
+            cache_dir: Some(support::private_store_dir("cache")),
+            sources,
+            gate,
+            source_options: SourceOptions {
+                context: Some(LocalPath::new(context_file)),
+                ..Default::default()
+            },
+            require_skills: Vec::new(),
+            shortlist_ids: Vec::new(),
+            roster_file: None,
+            explain: true,
+            why_not: Some(SkillId::new("load_target").unwrap()),
+            cursor: None,
+            output_json: true,
+            output_table: false,
+            dry_run: false,
+            save_case: None,
+            ledger_dir: Some(support::private_store_dir("ledger")),
+        };
+        let document = invocation
+            .runtime()
+            .block_on(async { execute_pipeline(&invocation, &cx, args, Some(&transport)).await })
+            .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        let value = document.as_value();
+        let entries = value["trace"]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 8, "{case}: {value}");
+        assert_eq!(entries[2]["stage"], "local-policy");
+        let calls = transport.recorded_requests.lock().unwrap().len();
+        if case == "proven-reference" {
+            assert_eq!(value["decision"], "abstain", "{case}: {value}");
+            assert_eq!(value["reason"], "already-loaded");
+            assert_eq!(entries[2]["status"], "excluded");
+            assert_eq!(entries[2]["reason"], "already-loaded");
+            assert!(
+                entries[3..]
+                    .iter()
+                    .all(|entry| entry["status"] == "not-evaluated")
+            );
+            assert_eq!(calls, 0);
+        } else {
+            assert_eq!(value["decision"], "ranked", "{case}: {value}");
+            assert_eq!(value["skills"][0]["invocation_name"], "load_target");
+            assert_eq!(entries[2]["reason"], "policy-admitted", "{case}: {value}");
+            for entry in entries {
+                assert_eq!(entry["status"], "passed", "{case}: {entry}");
+            }
+            assert_eq!(calls, 2);
+        }
+    }
+}

@@ -101,7 +101,10 @@ fn directive_conflicts_preserve_exact_target_identity_across_turns() {
         assert_eq!(anchor.directives[0].target, required);
         assert_eq!(anchor.directives[1].target, excluded);
 
-        let conflict = context(input.events.clone(), &format!("Do not use skill {required}"));
+        let conflict = context(
+            input.events.clone(),
+            &format!("Do not use skill {required}"),
+        );
         assert!(matches!(
             resolve(&conflict),
             AnchorResolution::ConflictingDirectives { .. }

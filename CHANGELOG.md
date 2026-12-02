@@ -102,6 +102,13 @@
 
 ### Fixed
 
+- Ranking requests now include proven loaded-reference summaries and resolved
+  active-task/configuration exclusions through the existing bounded, redacted
+  session renderer. Native, supplied, and unknown load evidence keep their
+  provenance, including with no-tools/minimal profiles and partial histories.
+- `--why-not` now reports already-loaded exclusions only for references that
+  admission actually suppressed. Repeatable workflows and stale, unversioned,
+  dynamic, or compacted loads retain their real ranking-stage explanations.
 - Configured exclusions now use the shared exact binding resolver once. A skill
   with a colliding display title remains eligible, while exclusions by callable
   name or opaque ID still cover every alias of the same physical skill.

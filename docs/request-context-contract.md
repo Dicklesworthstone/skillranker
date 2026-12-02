@@ -54,6 +54,15 @@ SkillRanker captures and normalizes session history into an internal, privacy-pr
 - The `--no-tools` flag removes tool arguments and results from remote context.
 - Local load evidence and observations are extracted before remote filtering, ensuring local learning and suppression remain intact even when remote tool context is disabled.
 
+### Invariant 9: Locally Resolved Session Evidence
+
+- Production ranking supplies reference metadata only for the exact skills that local admission proved already loaded: successful loads on the active branch, in the current epoch, with matching content and no dynamic or turn-scoped invocation. Workflows remain eligible rather than being presented as reusable reference context.
+- Reference names are the selected invocation names. Summaries come from full descriptions and pass through the same whole-field redaction, bounded session allocation, and disclosure receipt as other context; skill bodies, local opaque IDs, and filesystem paths are not added by this projection.
+- Explicit exclusions are the locally resolved active-task and configuration exclusions, expressed as invocation names. A task boundary retires historical user exclusions before rendering.
+- `loaded_state` defaults to `unknown`. It is `observed` only for proven native reference evidence without known source gaps, windowed or truncated lineage, or compaction. Normalized imports containing load evidence or producer claims are labeled `supplied`; claims alone never create reusable references. Other uncertain or absent evidence remains `unknown`.
+- The reference list is a bounded subset of proven availability, never an exhaustive inventory of the agent's context. A source gap can leave a valid individual reference in the list while the aggregate provenance remains unknown.
+- `--no-tools` and the minimal profile continue to remove raw tool context while retaining this bounded local session projection. The serialized evidence participates in the existing provider request fingerprint and causes no additional provider calls.
+
 ## 3. Payload Schema
 
 The resulting internal payload conforms to the documented schema:

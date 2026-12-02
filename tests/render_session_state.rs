@@ -106,7 +106,8 @@ fn full_field_redaction_precedes_reference_summary_truncation() {
 
 #[test]
 fn mandatory_exclusions_are_preserved_before_optional_reference_allocation() {
-    let exclusion = "z".repeat(SESSION_STATE_SCALARS - "observed".len());
+    let exclusion =
+        "z".repeat(SESSION_STATE_SCALARS - RenderContextOptions::default().loaded_state.len());
     let options = RenderContextOptions {
         explicit_exclusions: vec![exclusion.clone()],
         loaded_references: vec![reference("docs", "Optional evidence")],
@@ -302,5 +303,14 @@ fn partial_session_disclosure_never_upgrades_insufficient_context() {
             .truncated_count,
         1
     );
+    receipt.verify_against_payload(&payload).unwrap();
+}
+
+#[test]
+fn default_rendering_does_not_invent_independent_load_evidence() {
+    let (payload, receipt) =
+        render_context_and_receipt(&context(), &RenderContextOptions::default()).unwrap();
+    assert_eq!(payload.session_state.loaded_state, "unknown");
+    assert!(payload.session_state.loaded_references.is_empty());
     receipt.verify_against_payload(&payload).unwrap();
 }

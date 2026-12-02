@@ -54,6 +54,18 @@ impl Fixture {
         Self { root, workspace }
     }
 
+    fn workflow(&self, name: &str) {
+        let directory = self.workspace.join(".claude/skills").join(name);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            directory.join("SKILL.md"),
+            format!(
+                "---\nname: {name}\ndescription: Repair failing Rust tests\nusage: workflow\n---\nRun and repair the tests.\n"
+            ),
+        )
+        .unwrap();
+    }
+
     fn row(&self, id: &str, parent: Option<&str>, role: &str, content: Value) -> Value {
         json!({
             "type": role, "uuid": id, "parentUuid": parent,
@@ -356,5 +368,109 @@ fn anonymous_legacy_user_keeps_its_identity_before_later_assistant_work() {
         request["state"]
             .to_string()
             .contains("LEGACY_ASSISTANT_AFTER_REQUEST")
+    );
+}
+
+#[test]
+fn native_preview_passes_proven_references_and_active_exclusions_to_the_provider() {
+    let fixture = Fixture::new();
+    fixture.workflow("repair");
+    fixture.workflow("avoid");
+    fixture.write(&[
+        fixture.user(
+            "u",
+            None,
+            "Find and repair the failing Rust tests. Do not use skill avoid.",
+        ),
+        fixture.call("a", "u", "load", "Skill", json!({"skill":"reference"})),
+        fixture.result("r", "a", "load", REFERENCE),
+        fixture.user("next", Some("r"), "Continue with the repair."),
+    ]);
+    for extra in [
+        &[][..],
+        &["--no-tools"][..],
+        &["--context-profile", "minimal"][..],
+    ] {
+        let request = fixture.preview(extra);
+        assert_eq!(
+            request["state"]["session_state"],
+            json!({
+                "loaded_state":"observed",
+                "loaded_references":[{
+                    "name":"reference",
+                    "summary":"Explain Rust test failures"
+                }],
+                "explicit_exclusions":["avoid"]
+            }),
+            "{request}"
+        );
+        if !extra.is_empty() {
+            assert!(
+                !request["state"]
+                    .to_string()
+                    .contains("Complete reference for diagnosing Rust test failures."),
+                "{request}"
+            );
+        }
+    }
+}
+
+#[test]
+fn native_provider_state_requires_current_matching_successful_loads() {
+    let fixture = Fixture::new();
+    fixture.workflow("repair");
+    let loaded = || {
+        vec![
+            fixture.user("u", None, PROMPT),
+            fixture.call("a", "u", "load", "Skill", json!({"skill":"reference"})),
+            fixture.result("r", "a", "load", REFERENCE),
+        ]
+    };
+    let mut stale = loaded();
+    stale[2]["message"]["content"][0]["content"] = json!("Earlier reference version.");
+    let mut failed = loaded();
+    failed[2]["message"]["content"][0]["is_error"] = json!(true);
+    let mut dynamic = loaded();
+    dynamic[1]["message"]["content"][0]["input"]["args"] = json!("production");
+    let mut compacted = loaded();
+    compacted.push(json!({
+        "type":"system","subtype":"compact_boundary","uuid":"boundary",
+        "parentUuid":null,"logicalParentUuid":"r",
+        "sessionId":"claude-native-session","cwd":fixture.workspace,
+        "content":"Conversation compacted"
+    }));
+    compacted.push(fixture.user("next", Some("boundary"), PROMPT));
+    for (case, rows) in [
+        ("version changed", stale),
+        ("failed load", failed),
+        ("dynamic invocation", dynamic),
+        ("compacted load", compacted),
+    ] {
+        fixture.write(&rows);
+        let request = fixture.preview(&["--no-tools"]);
+        assert_eq!(
+            request["state"]["session_state"],
+            json!({
+                "loaded_state":"unknown",
+                "loaded_references":[],
+                "explicit_exclusions":[]
+            }),
+            "{case}: {request}"
+        );
+    }
+
+    // A complete successful event still proves its reference, but a source
+    // gap must not turn the observed subset into an attested session state.
+    fixture.write(&loaded());
+    let path = fixture.workspace.join("session.jsonl");
+    let mut partial = fs::read(&path).unwrap();
+    partial.extend_from_slice(br#"{"uuid":"unfinished"#);
+    fs::write(path, partial).unwrap();
+    let request = fixture.preview(&["--no-tools"]);
+    assert_eq!(request["state"]["session_state"]["loaded_state"], "unknown");
+    assert_eq!(
+        request["state"]["session_state"]["loaded_references"],
+        json!([{"name":"reference","summary":"Explain Rust test failures"}]),
+        "{request}"
     );
 }

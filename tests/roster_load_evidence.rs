@@ -115,6 +115,27 @@ impl Fixture {
         .unwrap();
     }
 
+    fn preview(&self) -> Value {
+        let preview = self.ok(&[
+            "rank",
+            "--context",
+            "context.json",
+            "--dry-run",
+            "--no-persist",
+            "--no-tools",
+            "--timeout-ms",
+            "10000",
+        ]);
+        assert_eq!(preview["kind"], "preview", "{preview}");
+        assert_eq!(preview["effects"]["network"]["state"], "blocked");
+        serde_json::from_str(
+            preview["provider_request"]["stages"][0]["request"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
     fn rank(&self) -> (Output, Value) {
         self.run(&[
             "rank",
@@ -400,4 +421,104 @@ fn forbidden_callable_names_do_not_gain_authority_from_success_shaped_tool_event
     f.init_ledger();
     assert_eq!(f.observe()["observations_recorded"], 0);
     assert!(f.observed().is_empty());
+}
+
+#[test]
+fn provider_session_projection_preserves_import_provenance_and_local_task_scope() {
+    let f = Fixture::new();
+    let secret = "ghp_123456789012345678901234567890123456";
+    let summary = format!("{} {secret} END", "x".repeat(750));
+    let bytes = format!(
+        "---\nname: Pretty Reference\ndescription: {summary}\nusage: reference\n---\nComplete Rust testing reference.\n"
+    );
+    f.skill("workspace/.claude/skills", "docs", &bytes);
+    for name in ["repair", "avoid"] {
+        f.skill(
+            "workspace/.claude/skills",
+            name,
+            &format!(
+                "---\nname: {name}\ndescription: Repair failing Rust tests\nusage: workflow\n---\nRepair the failing tests.\n"
+            ),
+        );
+    }
+    let reference_id = f
+        .records()
+        .into_iter()
+        .find(|record| record["invocation_name"] == "docs")
+        .unwrap()["skill_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.context("provider-import", "Skill", json!({"skill":"docs"}), &bytes);
+    let context_path = f.root.join("workspace/context.json");
+    let mut input: Value = serde_json::from_slice(&fs::read(&context_path).unwrap()).unwrap();
+    input["events"][0]["text"] = json!(format!("{TASK}. Do not use skill avoid."));
+    fs::write(&context_path, serde_json::to_vec(&input).unwrap()).unwrap();
+
+    let request = f.preview();
+    let session = &request["state"]["session_state"];
+    assert_eq!(session["loaded_state"], "supplied", "{request}");
+    assert_eq!(session["explicit_exclusions"], json!(["avoid"]));
+    let references = session["loaded_references"].as_array().unwrap();
+    assert_eq!(references.len(), 1, "{request}");
+    assert_eq!(references[0]["name"], "docs");
+    let rendered_summary = references[0]["summary"].as_str().unwrap();
+    assert!(
+        rendered_summary.chars().count()
+            <= skillranker::context::render::SESSION_REFERENCE_SUMMARY_SCALARS
+    );
+    assert!(rendered_summary.contains("[REDACTED]"), "{request}");
+    assert!(!request.to_string().contains(secret));
+    assert!(!request.to_string().contains("1234567890"));
+    assert!(!session.to_string().contains(&reference_id));
+    assert!(!session.to_string().contains("Pretty Reference"));
+
+    // A new task ends the prior exclusion's authority even though the source
+    // still contains the earlier user instruction.
+    input["events"][3]["parent_id"] = json!("new-task");
+    input["events"].as_array_mut().unwrap().insert(
+        3,
+        json!({
+            "event_id":"new-task","parent_id":"load","branch_id":"main",
+            "role":"system","kind":"task_boundary","text":"","tool":null
+        }),
+    );
+    fs::write(&context_path, serde_json::to_vec(&input).unwrap()).unwrap();
+    let next = f.preview();
+    assert_eq!(
+        next["state"]["session_state"]["explicit_exclusions"],
+        json!([]),
+        "{next}"
+    );
+
+    // Producer-supplied claims retain their provenance without creating load
+    // proof or a reusable reference. Without any evidence, state is unknown.
+    input["events"] = json!([]);
+    input["current_request"]["event_id"] = Value::Null;
+    input["supplied_loads"] = json!([{
+        "skill_id":reference_id,"source_content":null,"rendered_content":null
+    }]);
+    fs::write(&context_path, serde_json::to_vec(&input).unwrap()).unwrap();
+    let claimed = f.preview();
+    assert_eq!(
+        claimed["state"]["session_state"],
+        json!({
+            "loaded_state":"supplied",
+            "loaded_references":[],
+            "explicit_exclusions":[]
+        }),
+        "{claimed}"
+    );
+    input["supplied_loads"] = json!([]);
+    fs::write(&context_path, serde_json::to_vec(&input).unwrap()).unwrap();
+    let unknown = f.preview();
+    assert_eq!(
+        unknown["state"]["session_state"],
+        json!({
+            "loaded_state":"unknown",
+            "loaded_references":[],
+            "explicit_exclusions":[]
+        }),
+        "{unknown}"
+    );
 }

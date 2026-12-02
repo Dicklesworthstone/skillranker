@@ -2539,7 +2539,6 @@ async fn rank_once(
     // The exact resolver expands physical aliases without treating a display
     // label as an invocation or introducing unrelated candidate identities.
     let excluded_refs: BTreeSet<&SkillId> = excluded_skills.iter().collect();
-    let loaded_refs: BTreeSet<&SkillId> = loaded_records.iter().map(|r| &r.skill_id).collect();
 
     // Trusted advisory snoozes for this session's scope (I04). They are read
     // like configuration, also with the ledger or persistence disabled, never
@@ -2575,11 +2574,6 @@ async fn rank_once(
     let snooze_check = SnoozeCheck {
         scope: snooze_scope.as_ref(),
         used: &snooze_controls,
-    };
-    let policy_view = PolicyView {
-        excluded: &excluded_refs,
-        snoozed: &snoozed_refs,
-        already_loaded: &loaded_refs,
     };
 
     // Roster skills as AdvisorySkills: one per physical skill. Bindings of one
@@ -2660,6 +2654,15 @@ async fn rank_once(
         excluded: excluded_skills.clone(),
         snoozed: snoozed_skills.clone(),
         already_loaded: suppressed_content.clone(),
+    };
+    // Explanations describe the admission decision, not merely a successful
+    // historical load. Workflows and unproven reference versions remain
+    // eligible even when they have load records.
+    let loaded_refs: BTreeSet<&SkillId> = historical_eligibility.already_loaded.iter().collect();
+    let policy_view = PolicyView {
+        excluded: &excluded_refs,
+        snoozed: &snoozed_refs,
+        already_loaded: &loaded_refs,
     };
     if let Some(verdict) = admission.verdict {
         match verdict {
@@ -2991,6 +2994,55 @@ async fn rank_once(
         Some(signals) => signals,
         None => crate::context::signals::collect(cx, clock, &args.workspace, &tool_roots).await,
     };
+    // Describe only the locally proven reusable references that admission
+    // removed. Successful-looking tool text, supplied load claims and opaque
+    // IDs are not a separate source of reference availability. Full metadata
+    // fields pass through the shared bounded redaction/receipt renderer below.
+    let provider_references: Vec<_> = initial_advisory
+        .iter()
+        .filter(|skill| {
+            historical_eligibility
+                .already_loaded
+                .contains(&skill.binding.id)
+        })
+        .map(|skill| crate::context::render::RenderedLoadedReference {
+            name: skill.binding.invocation.as_str().to_owned(),
+            summary: skill.record.description_full.as_str().to_owned(),
+        })
+        .collect();
+    // Use the same active-task/configuration exclusions as local admission,
+    // translated to actual selected invocation names, never local opaque IDs.
+    let provider_exclusions = initial_advisory
+        .iter()
+        .filter(|skill| {
+            excluded_refs.contains(&skill.binding.id) || excluded_refs.contains(&skill.record.id)
+        })
+        .map(|skill| skill.binding.invocation.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let provider_loaded_state = match source_selection.target() {
+        SourceTarget::NormalizedFile(_) | SourceTarget::NormalizedStdin
+            if !loaded_records.is_empty() || !normalized_context.supplied_loads.is_empty() =>
+        {
+            "supplied"
+        }
+        SourceTarget::ClaudeTranscript(_)
+        | SourceTarget::PiTranscript(_)
+        | SourceTarget::CodexTranscript(_)
+        | SourceTarget::ClaudeHookStdin
+            if !provider_references.is_empty()
+                && !transcript_gaps
+                && !transcript_windowed
+                && active_branch.is_some_and(|branch| {
+                    !branch.ancestor_chain_truncated && branch.compaction_count == 0
+                }) =>
+        {
+            "observed"
+        }
+        _ => "unknown",
+    };
     let render_opts = RenderContextOptions {
         no_tools: effective.no_tools(),
         context_profile: effective.context_profile(),
@@ -2998,6 +3050,9 @@ async fn rank_once(
         max_total_scalars: effective.budget_chars() as usize,
         redactor,
         project_signals: Some(&signals),
+        loaded_references: provider_references,
+        loaded_state: provider_loaded_state.to_owned(),
+        explicit_exclusions: provider_exclusions,
         ..Default::default()
     };
     let (rendered_context, disclosure_receipt) =
