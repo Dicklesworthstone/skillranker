@@ -329,25 +329,25 @@ fn evaluation_metrics_computes_honest_rates_and_denominators() {
     assert_eq!(metrics.judged_cases, 6);
     assert_eq!(metrics.unjudged_cases, 1);
     assert_eq!(metrics.operational_failures, 1);
-    assert_eq!(metrics.advisory_cases, 5); // c1, c2, c3, c4, c5
-    assert_eq!(metrics.positive_advisory_cases, 3); // c1 (TP), c2 (FP), c5 (FA)
+    assert_eq!(metrics.advisory_cases, 6); // c1 through c6, including the failure
+    assert_eq!(metrics.positive_advisory_cases, 4); // c1 (TP), c2 (FP), c5 (FA), c6 (failure)
     assert_eq!(metrics.no_match_advisory_cases, 2); // c3 (TA), c4 (Needless)
 
-    // Candidate coverage rate on positive advisory cases: c1 and c2 covered, c5 not covered -> 2/3 ≈ 0.667
-    assert!((metrics.candidate_coverage_rate.unwrap() - (2.0 / 3.0)).abs() < 1e-4);
+    // c1 and c2 are covered; c5 and the unavailable c6 remain misses -> 2/4.
+    assert_eq!(metrics.candidate_coverage_rate, Some(0.5));
 
     // Top-1 precision on emitted advisory suggestions:
     // Emitted suggestions: c1 (TP), c2 (FP), c4 (Needless) = 3 total. TP = 1. -> 1/3 ≈ 0.333
     assert!((metrics.top1_precision.unwrap() - (1.0 / 3.0)).abs() < 1e-4);
 
-    // Positive suggestion rate on positive advisory cases: 1/3
-    assert!((metrics.positive_suggestion_rate.unwrap() - (1.0 / 3.0)).abs() < 1e-4);
+    // Positive suggestion rate includes the unavailable positive case: 1/4.
+    assert_eq!(metrics.positive_suggestion_rate, Some(0.25));
 
     // Needless suggestion rate on no-match advisory cases: 1 / 2 = 0.50
     assert_eq!(metrics.needless_suggestion_rate, Some(0.50));
 
-    // False abstention rate on positive advisory cases: 1 / 3 ≈ 0.333
-    assert!((metrics.false_abstention_rate.unwrap() - (1.0 / 3.0)).abs() < 1e-4);
+    // A failure is a positive-case miss, but never a relevance abstention: 1/4.
+    assert_eq!(metrics.false_abstention_rate, Some(0.25));
 }
 
 #[test]

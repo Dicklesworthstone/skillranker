@@ -334,7 +334,9 @@ pub struct EvaluationMetrics {
     pub judged_cases: usize,
     pub unjudged_cases: usize,
     pub operational_failures: usize,
+    /// Independently judged explicit cases, including operational failures.
     pub explicit_cases: usize,
+    /// Independently judged advisory cases, including operational failures.
     pub advisory_cases: usize,
     pub positive_advisory_cases: usize,
     pub no_match_advisory_cases: usize,
@@ -753,38 +755,36 @@ pub fn compute_metrics(resolved: &[ResolvedEvaluationCase]) -> EvaluationMetrics
 
     for c in resolved {
         total_cases += 1;
-
-        if matches!(
-            c.label_status,
-            LabelStatus::Unmatched | LabelStatus::NullKey
-        ) {
-            unjudged_cases += 1;
-            if c.record.operational_failure {
-                operational_failures += 1;
-            }
-            continue;
-        }
-
-        judged_cases += 1;
-
         if c.record.operational_failure {
             operational_failures += 1;
-            continue;
         }
 
-        if matches!(
-            c.relevance_class,
-            RelevanceClass::ExplicitMatch | RelevanceClass::ExplicitMismatch
-        ) {
+        let LabelStatus::Resolved { label } = &c.label_status else {
+            unjudged_cases += 1;
+            continue;
+        };
+        judged_cases += 1;
+
+        // Cohort membership comes from the independent label, not the ranking
+        // outcome. In particular, an unavailable case retains its positive or
+        // no-match denominator without becoming a relevance abstention. This
+        // is the same fixed-cohort convention used by the baseline comparisons.
+        if label.explicit_directive.is_some() {
             explicit_cases += 1;
             continue;
         }
-
         advisory_cases += 1;
+        if !label.no_skill_needed && !label.acceptable_skills.is_empty() {
+            positive_advisory_cases += 1;
+        } else {
+            no_match_advisory_cases += 1;
+        }
+        if c.record.operational_failure {
+            continue;
+        }
 
         match c.relevance_class {
             RelevanceClass::TruePositive => {
-                positive_advisory_cases += 1;
                 emitted_advisory_suggestions += 1;
                 emitted_true_positives += 1;
                 positive_suggestions_emitted += 1;
@@ -793,26 +793,20 @@ pub fn compute_metrics(resolved: &[ResolvedEvaluationCase]) -> EvaluationMetrics
                 }
             }
             RelevanceClass::FalsePositive => {
-                positive_advisory_cases += 1;
                 emitted_advisory_suggestions += 1;
                 if c.candidate_coverage {
                     covered_positive_cases += 1;
                 }
             }
             RelevanceClass::FalseAbstain => {
-                positive_advisory_cases += 1;
                 false_abstentions += 1;
                 if c.candidate_coverage {
                     covered_positive_cases += 1;
                 }
             }
             RelevanceClass::NeedlessSuggestion => {
-                no_match_advisory_cases += 1;
                 emitted_advisory_suggestions += 1;
                 needless_suggestions += 1;
-            }
-            RelevanceClass::TrueAbstain => {
-                no_match_advisory_cases += 1;
             }
             _ => {}
         }
