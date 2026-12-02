@@ -106,6 +106,9 @@
 
 ### Fixed
 
+- Completed single-flight leases now preserve a rival refresher's live
+  ownership. A follower that loses refresh joins the normal bounded wait and
+  exact-cache lookup instead of issuing duplicate paid provider requests.
 - Native Claude, Codex, and Pi ranking now revalidates its captured transcript
   generation before publishing a decision. New completed activity, rewritten or
   replaced input, compaction, and changed native branch/rollback state supersede

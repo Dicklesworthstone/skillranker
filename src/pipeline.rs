@@ -1476,6 +1476,21 @@ fn resolve_loaded_reference_aliases(roster: &ResolvedRoster, records: &mut [Load
     }
 }
 
+/// A completed lease is only an observation, not permission to refresh.
+/// Reacquisition may discover a rival that already became the new leader.
+/// Return that current disposition to the same follower path as an ordinary
+/// acquire; only an actual storage failure permits uncoordinated fallback.
+fn refresh_completed_lease(
+    observed: Option<LeaseAcquisition>,
+    cache_hit: bool,
+    refresh: impl FnOnce() -> Option<LeaseAcquisition>,
+) -> Option<LeaseAcquisition> {
+    match observed {
+        Some(LeaseAcquisition::AlreadyCompleted) if !cache_hit => refresh(),
+        current => current,
+    }
+}
+
 async fn rank_once(
     invocation: &ProcessInvocation,
     clock: &EntryClock,
@@ -3667,7 +3682,14 @@ async fn rank_once(
     {
         let leases = dir.join(persistent::LEASES_FILE);
         let key = CoordinationKey::compute(&cache_key, &cache_ns, &wide_req_fp);
-        match persistent::acquire(invocation, cx, clock, &leases, key).await {
+        let acquired = persistent::acquire(invocation, cx, clock, &leases, key).await;
+        if matches!(acquired, Some(LeaseAcquisition::AlreadyCompleted)) {
+            cached = lookup_pair(&mut store);
+        }
+        let acquired = refresh_completed_lease(acquired, cached.is_some(), || {
+            persistent::force_reacquire(invocation, cx, &leases, key)
+        });
+        match acquired {
             Some(LeaseAcquisition::Leading(leader)) => progress.lease = Some((leases, leader)),
             Some(LeaseAcquisition::Following(follower)) => {
                 persistent::wait_for_leader(
@@ -3692,16 +3714,7 @@ async fn rank_once(
                 }
                 deferred_to_leader = cached.is_none() && progress.lease.is_none();
             }
-            Some(LeaseAcquisition::AlreadyCompleted) => {
-                cached = lookup_pair(&mut store);
-                if cached.is_none()
-                    && let Some(LeaseAcquisition::Leading(leader)) =
-                        persistent::force_reacquire(invocation, cx, &leases, key)
-                {
-                    progress.lease = Some((leases, leader));
-                }
-            }
-            None => {}
+            Some(LeaseAcquisition::AlreadyCompleted) | None => {}
         }
     }
     // Armed before any send. A run that fails after paying for an attempt unwinds
@@ -7750,3 +7763,6 @@ mod breaker_outcome_tests {
         );
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod coordination_refresh_tests;
