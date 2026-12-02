@@ -102,6 +102,10 @@
 
 ### Fixed
 
+- Configured exclusions now use the shared exact binding resolver once. A skill
+  with a colliding display title remains eligible, while exclusions by callable
+  name or opaque ID still cover every alias of the same physical skill.
+
 - Explicit skill directives preserve case-sensitive invocation names and opaque
   IDs when checking conflicts, including instructions inherited from the active
   task. Distinct names such as `Build` and `build` no longer block one another;

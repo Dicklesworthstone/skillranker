@@ -291,3 +291,87 @@ fn cli_distinguishes_case_sensitive_names_without_weakening_real_conflicts() {
     assert_eq!(value["decision"], "unavailable");
     assert_eq!(value["error"]["kind"], "unresolved-explicit");
 }
+
+#[test]
+fn configured_exclusions_use_exact_bindings_and_preserve_alias_closure() {
+    let fixture = Fixture::new();
+    let skills = fixture.0.join("workspace/.claude/skills");
+    let alias = skills.join("alpha_alias");
+    let unrelated = skills.join("unrelated");
+    std::fs::create_dir_all(&alias).unwrap();
+    std::fs::create_dir_all(&unrelated).unwrap();
+    std::os::unix::fs::symlink(
+        skills.join("alpha/SKILL.md"),
+        alias.join("SKILL.md"),
+    )
+    .unwrap();
+    // The human-facing title matches another skill's callable name. It must
+    // not give that other name authority over this independent skill.
+    std::fs::write(
+        unrelated.join("SKILL.md"),
+        "---\nname: alpha\ndescription: Review an independent API\n---\nCheck API compatibility.\n",
+    )
+    .unwrap();
+    let original = success(fixture.run(
+        "/use-skill alpha",
+        &["--offline", "--no-persist", "--timeout-ms", "10000"],
+    ));
+    let original_id = original["skills"][0]["skill_id"].as_str().unwrap();
+    let config_dir = fixture.0.join("config/sr");
+    std::fs::create_dir_all(&config_dir).unwrap();
+
+    for target in ["alpha", "alpha_alias", original_id] {
+        std::fs::write(
+            config_dir.join("config.toml"),
+            format!("[ranking]\nexclude_skills = [{target:?}]\n"),
+        )
+        .unwrap();
+        let preview = success(fixture.run(
+            "Review the public API changes.",
+            &["--dry-run", "--timeout-ms", "10000"],
+        ));
+        assert_eq!(preview["kind"], "preview");
+        assert!(preview["local_decision"].is_null(), "{preview}");
+        let stage = &preview["provider_request"]["stages"][0];
+        let request: Value =
+            serde_json::from_str(stage["request"].as_str().unwrap()).unwrap();
+        let criteria = request["questions"]["which"]["criteria"]
+            .as_object()
+            .unwrap();
+        let candidates: Vec<&str> = criteria
+            .iter()
+            .filter(|(id, _)| id.as_str() != "__none__")
+            .map(|(_, text)| text.as_str().unwrap())
+            .collect();
+        assert_eq!(stage["candidates"], 2, "{target}: {preview}");
+        assert_eq!(candidates.len(), 2);
+        assert!(
+            candidates.iter().any(|text| text.starts_with("beta: ")),
+            "{target}: {candidates:?}"
+        );
+        assert!(
+            candidates
+                .iter()
+                .any(|text| text.starts_with("unrelated: ")),
+            "{target}: {candidates:?}"
+        );
+
+        // Excluding either binding or its opaque ID still excludes the whole
+        // physical skill. Asking by another alias cannot bypass the preference.
+        for name in ["alpha", "alpha_alias"] {
+            let output = fixture.run(
+                &format!("/use-skill {name}"),
+                &["--offline", "--no-persist", "--timeout-ms", "10000"],
+            );
+            assert_eq!(output.status.code(), Some(5));
+            let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(value["error"]["kind"], "unresolved-explicit");
+            assert_eq!(value["usage"]["http_attempts"], 0);
+        }
+        let independent = success(fixture.run(
+            "/use-skill unrelated",
+            &["--offline", "--no-persist", "--timeout-ms", "10000"],
+        ));
+        assert_eq!(independent["skills"][0]["invocation_name"], "unrelated");
+    }
+}

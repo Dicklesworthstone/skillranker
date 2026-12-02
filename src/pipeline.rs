@@ -2535,24 +2535,9 @@ async fn rank_once(
         records: &loaded_records,
     };
 
-    for ex in effective.exclude_skills() {
-        if let Ok(id) = SkillId::new(ex.as_str()) {
-            excluded_skills.insert(id);
-        }
-        for skill in roster.skills() {
-            if skill.record().display_name.as_str() == ex.as_str()
-                || skill
-                    .bindings()
-                    .iter()
-                    .any(|b| b.invocation.as_str() == ex.as_str())
-            {
-                excluded_skills.insert(skill.record().id.clone());
-                for b in skill.bindings() {
-                    excluded_skills.insert(b.id.clone());
-                }
-            }
-        }
-    }
+    // Configuration and task exclusions were already resolved together above.
+    // The exact resolver expands physical aliases without treating a display
+    // label as an invocation or introducing unrelated candidate identities.
     let excluded_refs: BTreeSet<&SkillId> = excluded_skills.iter().collect();
     let loaded_refs: BTreeSet<&SkillId> = loaded_records.iter().map(|r| &r.skill_id).collect();
 
