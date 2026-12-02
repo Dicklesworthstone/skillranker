@@ -32,6 +32,7 @@ use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+pub mod description_diagnostics;
 pub mod inspection;
 
 pub const LEDGER_FILE: &str = "ledger.sqlite3";
@@ -344,6 +345,8 @@ const TABLES: [(&str, &str); 11] = [
 pub enum LedgerAccess {
     Disabled,
     ExistingOnly,
+    /// Inspect compatible retained evidence without reopening SQLite writable.
+    ReadOnly,
     Initialize,
     Migrate,
 }
@@ -2434,13 +2437,28 @@ impl PrivateLedgerDirectory {
         clock: EntryClock,
         cx: &Cx,
     ) -> Result<File, StoreError> {
+        self.open_database_file_with_access(create, false, clock, cx)
+    }
+
+    fn open_database_file_with_access(
+        &self,
+        create: bool,
+        read_only: bool,
+        clock: EntryClock,
+        cx: &Cx,
+    ) -> Result<File, StoreError> {
         self.revalidate(clock, cx)?;
         if create {
             self.admit_space()?;
         } else {
             self.inspect_files()?;
         }
-        let flags = OFlag::O_RDWR | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+        let access = if read_only {
+            OFlag::O_RDONLY
+        } else {
+            OFlag::O_RDWR
+        };
+        let flags = access | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
         let fd = match openat(&self.handle, LEDGER_FILE, flags, Mode::empty()) {
             Err(Errno::ENOENT) if create => match openat(
                 &self.handle,
@@ -2685,7 +2703,12 @@ fn open_blocking(
         Err(StoreError::Missing) if !create => return Ok(LedgerOpen::Missing),
         result => result?,
     };
-    let file = match directory.open_database_file(create, clock, cx) {
+    let file = match directory.open_database_file_with_access(
+        create,
+        access == LedgerAccess::ReadOnly,
+        clock,
+        cx,
+    ) {
         Err(StoreError::Missing) if !create => return Ok(LedgerOpen::Missing),
         result => result?,
     };
@@ -2711,7 +2734,7 @@ fn open_blocking(
         })));
     }
 
-    // ExistingOnly or Migrate: probe first with SQLITE_OPEN_READ_ONLY
+    // Inspect existing stores before deciding whether writable access is needed.
     let probe_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let probe = match Connection::open_with_flags(&database_path, probe_flags) {
         Err(rusqlite::Error::SqliteFailure(err, _))
@@ -2721,6 +2744,7 @@ fn open_blocking(
         }
         result => result?,
     };
+    configure_read_only(&probe, clock, cx)?;
     let app: i64 = probe.pragma_query_value(None, "application_id", |row| row.get(0))?;
     if app != LEDGER_APPLICATION_ID {
         return Err(StoreError::WrongStore);
@@ -2732,8 +2756,12 @@ fn open_blocking(
     check_work(clock, cx)?;
     directory.verify_database_file(&file, clock, cx)?;
 
-    if user_ver > i64::from(LEDGER_TARGET_SCHEMA_VERSION) {
-        // Unsupported newer schema: open read-only where safe
+    if user_ver < i64::from(LEDGER_SCHEMA_VERSION) && access != LedgerAccess::Migrate {
+        return Err(StoreError::IncompatibleSchema);
+    }
+
+    if access == LedgerAccess::ReadOnly || user_ver > i64::from(LEDGER_TARGET_SCHEMA_VERSION) {
+        // Explicit inspection and unsupported newer schemas never enable writes.
         let read_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let connection = Connection::open_with_flags(&database_path, read_flags)?;
         configure_read_only(&connection, clock, cx)?;
@@ -2746,10 +2774,6 @@ fn open_blocking(
             engine,
             read_only: true,
         })));
-    }
-
-    if user_ver < i64::from(LEDGER_SCHEMA_VERSION) && access != LedgerAccess::Migrate {
-        return Err(StoreError::IncompatibleSchema);
     }
 
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;

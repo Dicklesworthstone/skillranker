@@ -48,6 +48,14 @@ fn command() -> Command {
                 .action(ArgAction::SetTrue),
         )
         .arg(
+            Arg::new("dir")
+                .long("dir")
+                .value_name("DIR")
+                .requires("descriptions")
+                .help("Ledger directory for recorded description disagreements")
+                .action(ArgAction::Set),
+        )
+        .arg(
             Arg::new("roster")
                 .long("roster")
                 .value_name("FILE")
@@ -5686,12 +5694,69 @@ fn doctor_command(clock: &EntryClock, doctor: &clap::ArgMatches) -> Result<Strin
                     .collect(),
             })
             .collect();
-        let diag = crate::experiments::inspect_roster_descriptions(&entries);
+        let mut diag = crate::experiments::inspect_roster_descriptions(&entries);
+        let location = doctor
+            .get_one::<String>("dir")
+            .map_or(crate::storage::LedgerLocation::Platform, |directory| {
+                crate::storage::LedgerLocation::Directory(PathBuf::from(directory))
+            });
+        let revisions = entries
+            .iter()
+            .map(|entry| crate::experiments::DescriptionRevision {
+                skill_id: entry.skill_id.clone(),
+                invocation_name: entry.invocation_name.clone(),
+                content_hash: entry.content_hash.clone(),
+            })
+            .collect();
+        let invocation = crate::runtime::ProcessInvocation::from_clock(*clock)
+            .map_err(|_| (6u8, "timeout", "Local runtime unavailable".into()))?;
+        let history = invocation
+            .request_cx()
+            .map_err(|_| (6u8, "timeout", "Local runtime unavailable".into()))
+            .and_then(|cx| {
+                crate::storage::ledger::description_diagnostics::inspect_description_history(
+                    &invocation,
+                    &cx,
+                    location.clone(),
+                    workspace.to_string_lossy().into_owned(),
+                    revisions,
+                )
+                .map_err(|error| match error {
+                    crate::storage::StoreError::Cancelled
+                    | crate::storage::StoreError::Runtime(_) => (
+                        6u8,
+                        "timeout",
+                        "Description history inspection exceeded its deadline".into(),
+                    ),
+                    error => (
+                        9u8,
+                        "storage-failure",
+                        storage_failure("Cannot inspect description history", &error, &location),
+                    ),
+                })
+            });
+        let history = finish_invocation(invocation, history)?;
+        if history.is_none() && doctor.get_one::<String>("dir").is_some() {
+            return Err((
+                9u8,
+                "storage-failure",
+                "No ledger exists at the requested location; use an initialized ledger for recorded description comparisons".into(),
+            ));
+        }
+        diag.ranking_history =
+            Some(history.unwrap_or_else(crate::experiments::DescriptionRankingHistory::missing));
         timely(clock)?;
         if json_output {
             let val =
                 serde_json::to_value(&diag).map_err(|e| (9u8, "storage-failure", e.to_string()))?;
-            return Ok(format!("{val:#}\n"));
+            let bytes = crate::output::encode(&val).map_err(|_| {
+                (
+                    7u8,
+                    "output-limit",
+                    "Description diagnostics exceed the output limit".into(),
+                )
+            })?;
+            return Ok(format!("{}\n", String::from_utf8_lossy(&bytes)));
         }
         let mut output = format!(
             "Description diagnostics: inspected={} duplicate_wide_prefixes={} short_or_missing={} missing_tags={}\n",
@@ -5706,6 +5771,51 @@ fn doctor_command(clock: &EntryClock, doctor: &clap::ArgMatches) -> Result<Strin
                 finding.skill_id, finding.invocation_name, finding.kind, finding.detail
             ));
         }
+        if let Some(history) = &diag.ranking_history {
+            if history.status == "missing-ledger" {
+                output.push_str("Recorded disagreements: unavailable (no ledger); local description checks are complete.\n");
+            } else {
+                output.push_str(&format!(
+                    "Recorded comparisons: events={} paired={} corrections={} rank_reversals={} fit_rejections={} none_rejections={}\n",
+                    history.events_inspected, history.paired_events, history.correction_events,
+                    history.rank_reversal_events, history.fit_rejection_events, history.none_rejection_events,
+                ));
+                output.push_str(&format!(
+                    "Evidence limits: missing_stages={} partial_stages={} stale_revision_candidates={} unmatched_candidates={} paired_unknown_context={} paired_incomplete_context={} missing_fits={} truncated={}\n",
+                    history.missing_stage_events, history.partial_stage_events,
+                    history.stale_revision_candidates, history.unmatched_candidates,
+                    history.unknown_context_events, history.incomplete_context_events,
+                    history.missing_fit_observations, history.events_truncated,
+                ));
+                for correction in &history.corrections {
+                    output.push_str(&format!(
+                        "  {}\t{}\trerank-correction-candidate\t{} / {} paired observations; order={} fit={} none={}\n",
+                        correction.skill_id, correction.invocation_name,
+                        correction.correction_events, correction.paired_observations,
+                        correction.rank_reversal_events, correction.fit_rejection_events,
+                        correction.none_rejection_events,
+                    ));
+                    for example in &correction.examples {
+                        output.push_str(&format!(
+                            "    event={} wide={:.3} rerank={:.3} fit={} exclusion={} overtaken_by={}\n",
+                            example.event_id, example.wide_probability, example.rerank_probability,
+                            example.fit.map_or_else(|| "unknown".into(), |fit| format!("{fit:.3}")),
+                            example.exclusion_reason.as_deref().unwrap_or("none"),
+                            example.overtaken_by.as_ref().map_or("none", |peer| peer.invocation_name.as_str()),
+                        ));
+                    }
+                }
+                output.push_str(&format!("{}\n", history.notice));
+            }
+        }
+        if output.len() > crate::output::MAX_OUTPUT_BYTES {
+            return Err((
+                7u8,
+                "output-limit",
+                "Description diagnostics exceed the output limit".into(),
+            ));
+        }
+        timely(clock)?;
         return Ok(crate::output::table::sanitize_terminal_text(&output));
     }
     if !doctor.get_flag("config") {

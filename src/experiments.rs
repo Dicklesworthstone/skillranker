@@ -710,7 +710,7 @@ pub struct DescriptionDiagnosticFinding {
     pub detail: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct DescriptionDiagnosticsReport {
     pub schema: String,
     pub inspected_skills: usize,
@@ -718,6 +718,282 @@ pub struct DescriptionDiagnosticsReport {
     pub duplicate_wide_prefixes: usize,
     pub missing_or_short_descriptions: usize,
     pub missing_tags: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranking_history: Option<DescriptionRankingHistory>,
+}
+
+pub const DESCRIPTION_HISTORY_EVENT_LIMIT: usize = 1_000;
+const DESCRIPTION_CORRECTION_EXAMPLE_LIMIT: usize = 3;
+
+/// Only locally observed comparisons, never a judgment that a description is bad.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DescriptionRankingHistory {
+    pub status: String,
+    pub schema_version: Option<u32>,
+    pub as_of_unix_ms: Option<i64>,
+    pub cutoff_unix_ms: Option<i64>,
+    pub event_limit: usize,
+    pub events_inspected: usize,
+    pub events_truncated: bool,
+    pub paired_events: usize,
+    pub paired_candidate_observations: usize,
+    pub missing_stage_events: usize,
+    pub partial_stage_events: usize,
+    pub stale_revision_candidates: usize,
+    pub unmatched_candidates: usize,
+    pub missing_fit_observations: usize,
+    pub unknown_context_events: usize,
+    pub incomplete_context_events: usize,
+    pub correction_events: usize,
+    pub rank_reversal_events: usize,
+    pub fit_rejection_events: usize,
+    pub none_rejection_events: usize,
+    pub corrections: Vec<DescriptionSkillCorrection>,
+    pub notice: String,
+}
+
+impl DescriptionRankingHistory {
+    pub fn missing() -> Self {
+        Self {
+            status: "missing-ledger".into(),
+            schema_version: None,
+            as_of_unix_ms: None,
+            cutoff_unix_ms: None,
+            event_limit: DESCRIPTION_HISTORY_EVENT_LIMIT,
+            events_inspected: 0,
+            events_truncated: false,
+            paired_events: 0,
+            paired_candidate_observations: 0,
+            missing_stage_events: 0,
+            partial_stage_events: 0,
+            stale_revision_candidates: 0,
+            unmatched_candidates: 0,
+            missing_fit_observations: 0,
+            unknown_context_events: 0,
+            incomplete_context_events: 0,
+            correction_events: 0,
+            rank_reversal_events: 0,
+            fit_rejection_events: 0,
+            none_rejection_events: 0,
+            corrections: Vec::new(),
+            notice: "Comparisons use only retained paired candidates in this workspace with matching current skill revisions. Strict relative-order reversals and recorded fit/none exclusions are review candidates, not proof of a defective description or model error. Missing stages and context stay unknown. The report makes no provider requests, edits no skills, and does not measure independently judged usefulness.".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DescriptionSkillCorrection {
+    pub skill_id: String,
+    pub invocation_name: String,
+    pub content_hash: String,
+    pub paired_observations: usize,
+    pub correction_events: usize,
+    pub rank_reversal_events: usize,
+    pub fit_rejection_events: usize,
+    pub none_rejection_events: usize,
+    pub examples: Vec<DescriptionCorrectionExample>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DescriptionCorrectionExample {
+    pub event_id: String,
+    pub recorded_at_unix_ms: i64,
+    pub context_complete: Option<bool>,
+    pub wide_probability: f64,
+    pub rerank_probability: f64,
+    pub fit: Option<f64>,
+    pub exclusion_reason: Option<String>,
+    pub overtaken_by: Option<DescriptionCorrectionPeer>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DescriptionCorrectionPeer {
+    pub skill_id: String,
+    pub invocation_name: String,
+    pub wide_probability: f64,
+    pub rerank_probability: f64,
+}
+
+/// Storage receives only current identity metadata, never copied descriptions.
+#[derive(Clone, Debug)]
+pub struct DescriptionRevision {
+    pub skill_id: String,
+    pub invocation_name: String,
+    pub content_hash: String,
+}
+
+pub(crate) struct DescriptionStageEstimate {
+    pub skill_id: String,
+    pub content_hash: String,
+    pub probability: Option<f64>,
+    pub fit: Option<f64>,
+    pub exclusion_reason: Option<String>,
+}
+
+pub(crate) struct DescriptionHistoryEvent {
+    pub event_id: String,
+    pub recorded_at_unix_ms: i64,
+    pub context_complete: Option<bool>,
+    pub wide: Vec<DescriptionStageEstimate>,
+    pub rerank: Vec<DescriptionStageEstimate>,
+}
+
+/// Incremental pure reduction keeps memory bounded by the current roster and
+/// one retained shortlist, rather than cloning a month of candidate history.
+pub(crate) struct DescriptionHistoryAccumulator {
+    report: DescriptionRankingHistory,
+    skills: BTreeMap<String, DescriptionSkillCorrection>,
+}
+
+impl DescriptionHistoryAccumulator {
+    pub(crate) fn new(
+        revisions: Vec<DescriptionRevision>,
+        schema_version: u32,
+        as_of_unix_ms: i64,
+        cutoff_unix_ms: i64,
+        events_truncated: bool,
+    ) -> Self {
+        let mut report = DescriptionRankingHistory::missing();
+        report.status = "available".into();
+        report.schema_version = Some(schema_version);
+        report.as_of_unix_ms = Some(as_of_unix_ms);
+        report.cutoff_unix_ms = Some(cutoff_unix_ms);
+        report.events_truncated = events_truncated;
+        let skills = revisions
+            .into_iter()
+            .map(|revision| {
+                (
+                    revision.skill_id.clone(),
+                    DescriptionSkillCorrection {
+                        skill_id: revision.skill_id,
+                        invocation_name: revision.invocation_name,
+                        content_hash: revision.content_hash,
+                        paired_observations: 0,
+                        correction_events: 0,
+                        rank_reversal_events: 0,
+                        fit_rejection_events: 0,
+                        none_rejection_events: 0,
+                        examples: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        Self { report, skills }
+    }
+
+    pub(crate) fn observe(&mut self, event: DescriptionHistoryEvent) {
+        self.report.events_inspected += 1;
+        if event.wide.is_empty() || event.rerank.is_empty() {
+            self.report.missing_stage_events += 1;
+            return;
+        }
+        let wide: BTreeMap<_, _> = event
+            .wide
+            .iter()
+            .map(|estimate| (estimate.skill_id.as_str(), estimate))
+            .collect();
+        let mut paired = Vec::new();
+        let mut partial = false;
+        for rerank in &event.rerank {
+            let Some(current) = self.skills.get(&rerank.skill_id) else {
+                self.report.unmatched_candidates += 1;
+                partial = true;
+                continue;
+            };
+            let Some(wide) = wide.get(rerank.skill_id.as_str()) else {
+                partial = true;
+                continue;
+            };
+            if wide.content_hash != current.content_hash
+                || rerank.content_hash != current.content_hash
+            {
+                self.report.stale_revision_candidates += 1;
+                partial = true;
+                continue;
+            }
+            let (Some(wide_probability), Some(rerank_probability)) =
+                (wide.probability, rerank.probability)
+            else {
+                partial = true;
+                continue;
+            };
+            paired.push((rerank, wide_probability, rerank_probability));
+            self.report.missing_fit_observations += usize::from(rerank.fit.is_none());
+        }
+        self.report.partial_stage_events += usize::from(partial);
+        if paired.is_empty() {
+            return;
+        }
+        self.report.paired_events += 1;
+        self.report.paired_candidate_observations += paired.len();
+        self.report.unknown_context_events += usize::from(event.context_complete.is_none());
+        self.report.incomplete_context_events += usize::from(event.context_complete == Some(false));
+        let mut reversal_event = false;
+        let mut fit_event = false;
+        let mut none_event = false;
+        for (estimate, wide_probability, rerank_probability) in &paired {
+            // Different Choice candidate sets change absolute probabilities.
+            // Compare only strict ordering of the same two measured candidates.
+            let overtaken_by = paired.iter().find(|(_, other_wide, other_rerank)| {
+                wide_probability > other_wide && rerank_probability < other_rerank
+            });
+            let rank_reversal = overtaken_by.is_some();
+            let fit_rejected = estimate.exclusion_reason.as_deref() == Some("low-fit");
+            let none_rejected = estimate.exclusion_reason.as_deref() == Some("not-above-none");
+            let peer = overtaken_by.map(|(other, wide, rerank)| DescriptionCorrectionPeer {
+                skill_id: other.skill_id.clone(),
+                invocation_name: self.skills[&other.skill_id].invocation_name.clone(),
+                wide_probability: *wide,
+                rerank_probability: *rerank,
+            });
+            let skill = self
+                .skills
+                .get_mut(&estimate.skill_id)
+                .expect("paired current revision");
+            skill.paired_observations += 1;
+            if !rank_reversal && !fit_rejected && !none_rejected {
+                continue;
+            }
+            skill.correction_events += 1;
+            skill.rank_reversal_events += usize::from(rank_reversal);
+            skill.fit_rejection_events += usize::from(fit_rejected);
+            skill.none_rejection_events += usize::from(none_rejected);
+            reversal_event |= rank_reversal;
+            fit_event |= fit_rejected;
+            none_event |= none_rejected;
+            if skill.examples.len() < DESCRIPTION_CORRECTION_EXAMPLE_LIMIT {
+                skill.examples.push(DescriptionCorrectionExample {
+                    event_id: event.event_id.clone(),
+                    recorded_at_unix_ms: event.recorded_at_unix_ms,
+                    context_complete: event.context_complete,
+                    wide_probability: *wide_probability,
+                    rerank_probability: *rerank_probability,
+                    fit: estimate.fit,
+                    exclusion_reason: estimate.exclusion_reason.clone(),
+                    overtaken_by: peer,
+                });
+            }
+        }
+        self.report.correction_events += usize::from(reversal_event || fit_event || none_event);
+        self.report.rank_reversal_events += usize::from(reversal_event);
+        self.report.fit_rejection_events += usize::from(fit_event);
+        self.report.none_rejection_events += usize::from(none_event);
+    }
+
+    pub(crate) fn finish(mut self) -> DescriptionRankingHistory {
+        self.report.corrections = self
+            .skills
+            .into_values()
+            .filter(|skill| skill.correction_events > 0)
+            .collect();
+        self.report.corrections.sort_by(|left, right| {
+            right
+                .correction_events
+                .cmp(&left.correction_events)
+                .then_with(|| left.skill_id.cmp(&right.skill_id))
+        });
+        self.report
+    }
 }
 
 pub fn apply_description_overlay(
@@ -820,6 +1096,7 @@ pub fn inspect_roster_descriptions(
         duplicate_wide_prefixes,
         missing_or_short_descriptions,
         missing_tags,
+        ranking_history: None,
     }
 }
 

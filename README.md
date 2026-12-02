@@ -380,7 +380,7 @@ schemas, and optional features available in the installed build.
 | `sr eval --calibration-output FILE` | Prepare calibration from a complete labeled frame and frozen replay evidence | `sr eval --dataset scratch/frame.jsonl --labels scratch/labels.jsonl --replay-evidence scratch/replays.jsonl --calibration-output scratch/calibration.json` |
 | `sr calibrate` | Preview a policy using separated training, validation, and holdout evidence | `sr calibrate --evaluation scratch/calibration.json` |
 | `sr calibrate --rollback REVISION` | Preview restoration of managed policy fields | `sr calibrate --rollback POLICY_REVISION` |
-| `sr doctor --descriptions` | Check description quality locally | `sr doctor --descriptions` |
+| `sr doctor --descriptions` | Check descriptions and recorded rerank corrections locally | `sr doctor --descriptions --dir /path/to/ledger --json` |
 | `sr gaps` | Report suspected coverage gaps | `sr gaps` |
 | `sr ledger init` | Initialize local history explicitly | `sr ledger init` |
 | `sr ledger migrate` | Preview a supported schema upgrade | `sr ledger migrate --apply` |
@@ -1557,8 +1557,36 @@ last 30 days, cap events at 1,000 and proposals at 200, and identify truncation.
 Missing or unreadable storage produces an error. Supplied JSON is limited to
 16 MiB and 10,000 unique observations; rendered reports are bounded to 2 MiB.
 
-Description diagnostics flag missing metadata, duplicate visible prefixes, and
-rerank disagreements. Gap reports identify **suspected** missing coverage while
+`sr doctor --descriptions` flags missing metadata and duplicate visible prefixes,
+then reads the current workspace's retained ranking history to identify **rerank
+correction candidates**. Use `--dir DIR` to select an initialized ledger, or omit
+it to inspect the platform ledger when one exists. The default command still
+provides local description checks when no ledger has been initialized; JSON
+reports this as `ranking_history.status: missing-ledger`. A missing explicit
+ledger or an unreadable store is an error.
+
+The historical comparison considers the same skill IDs and exact content
+revisions that are visible now. A strict ordering reversal means that the wide
+pass preferred A over B, while the detailed pass preferred B over A. Ties and
+changes in absolute probability scale do not count. The report also counts
+recorded low-fit and none-option exclusions, using the original recorded
+reason rather than today's thresholds. Each affected skill shows its correction
+count, paired-observation denominator, and up to three event examples with the
+measured probabilities, fit, and any overtaking skill. These are review signals,
+not proof of a defective description, model error, or independently judged
+usefulness.
+
+History inspection covers up to 1,000 completed advisory events from the last
+30 days in the current workspace. It compares only candidates whose measurements
+were retained in both stages, and reports missing stages, partial comparisons,
+changed or absent skill revisions, missing fits, and truncation. Unknown and
+incomplete context counts refer to the paired events; each example preserves its
+own context status. Older compatible ledgers remain readable with unknown context
+where that measurement was not retained. Inspection opens SQLite read-only,
+does not initialize or migrate storage, and makes no provider requests. JSON and
+table reports share the 2 MiB output limit.
+
+Gap reports identify **suspected** missing coverage while
 showing retrieval and context quality. Text clustering requires separately enabled
 retention of redacted excerpts; metadata cannot reconstruct a private request.
 Quill retrieves retained examples and candidate neighbors; optional local

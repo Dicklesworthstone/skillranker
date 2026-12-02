@@ -25,6 +25,17 @@ The implemented subcommands are `rank`, `roster`, `doctor`, `capabilities`,
 plus help and version. All 19 roadmap commands and `doctor --descriptions` are
 implemented.
 
+`doctor --descriptions [--dir DIR]` also compares recorded wide/rerank estimates
+for current skill revisions in the current workspace. Its bounded
+`ranking_history` report identifies strict pairwise order reversals and recorded
+fit/none exclusions, with per-skill observation counts and at most three examples.
+It inspects at most 1,000 completed advisory events from the last 30 days through
+a read-only ledger connection. Missing stages, unknown context among paired
+events, changed revisions, and truncation remain explicit. Default missing
+history leaves local checks available; an explicit missing or unreadable ledger
+fails. The report does not certify description quality or usefulness, send
+requests, initialize/migrate a ledger, or edit skills.
+
 The registry states what this binary runs. It claims no phase acceptance,
 provider availability, native harness support or installed-version
 compatibility. The Claude adapter stays unverified with no tested version, so
