@@ -4,6 +4,10 @@
 
 ### Added
 
+- Bare `sr` and `sr rank` can explicitly select among this workspace's local
+  sessions through a foreground terminal. The bounded chooser supports pages,
+  cancellation, and the existing invocation deadline while keeping source stdin
+  and machine-readable output separate; hooks and library calls remain noninteractive.
 - Self-contained Codex paginated rollouts now support canonical user requests,
   native turn/item ownership, assistant and tool context, defensive status
   updates, late completions, and readable compaction. Exact repeated snapshots

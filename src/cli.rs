@@ -5966,7 +5966,12 @@ fn rank_command(
         .and_then(|cx| {
             invocation.block_on_cancellable(
                 &cx,
-                crate::pipeline::execute_pipeline_with_recording(&invocation, &cx, args, None),
+                crate::pipeline::execute_pipeline_with_terminal_selection(
+                    &invocation,
+                    &cx,
+                    args,
+                    None,
+                ),
             )
         });
     let ledger_recorded = outcome

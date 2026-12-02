@@ -5,6 +5,9 @@
 //! resolved workspace. They remain responsible for filesystem authorization,
 //! native parsing and cass capability checks; selection grants none of those.
 
+#[cfg(unix)]
+pub(crate) mod chooser;
+
 use crate::adapter::{AdapterError, SelectedSource, SourceRequest, select_source};
 use crate::identity::{HarnessId, SessionIdentity, SourceProvenance, WorkspaceId};
 use crate::limits::{DISCOVERY_FILES, DISCOVERY_PARSED_BYTES};
@@ -177,6 +180,9 @@ pub enum SourceError {
     IncompleteInventory,
     DiscoveryDeadline,
     DiscoveryCancelled,
+    SelectionCancelled,
+    SelectionDeadline,
+    SelectionUnavailable,
     InventoryLimit,
     InvalidInventory,
     RemoteSource,
@@ -194,9 +200,13 @@ impl SourceError {
             Self::UnsupportedHarness | Self::RemoteSource => ErrorKind::UnsupportedInput,
             Self::CassUnavailableInMode => ErrorKind::UnsupportedSourceMode,
             Self::MissingSession => ErrorKind::MissingSession,
-            Self::AmbiguousSession => ErrorKind::AmbiguousSession,
+            Self::AmbiguousSession | Self::SelectionCancelled | Self::SelectionUnavailable => {
+                ErrorKind::AmbiguousSession
+            }
             Self::IncompleteInventory => ErrorKind::InsufficientContext,
-            Self::DiscoveryDeadline | Self::DiscoveryCancelled => ErrorKind::Timeout,
+            Self::DiscoveryDeadline | Self::DiscoveryCancelled | Self::SelectionDeadline => {
+                ErrorKind::Timeout
+            }
             Self::InventoryLimit => ErrorKind::OversizedInput,
             Self::InvalidInventory => ErrorKind::MalformedInput,
         }
@@ -210,7 +220,10 @@ impl SourceError {
             Self::CassUnavailableInMode => {
                 "Choose a direct transcript or normalized context in this mode."
             }
-            Self::AmbiguousSession | Self::InvalidChoice => {
+            Self::AmbiguousSession
+            | Self::InvalidChoice
+            | Self::SelectionCancelled
+            | Self::SelectionUnavailable => {
                 "Select an exact source; use --latest only to request recency selection."
             }
             Self::IncompleteInventory | Self::InventoryLimit => {
@@ -218,6 +231,9 @@ impl SourceError {
             }
             Self::DiscoveryDeadline | Self::DiscoveryCancelled => {
                 "Select an exact source or retry within the invocation budget."
+            }
+            Self::SelectionDeadline => {
+                "Select an exact source or explicitly allow more selection time with --timeout-ms."
             }
             _ => "Use one supported explicit source with its required source options.",
         }
@@ -238,6 +254,11 @@ impl fmt::Display for SourceError {
             Self::IncompleteInventory => "session discovery is incomplete",
             Self::DiscoveryDeadline => "session discovery reached its work deadline",
             Self::DiscoveryCancelled => "session discovery was cancelled",
+            Self::SelectionCancelled => "session selection was cancelled; no conversation selected",
+            Self::SelectionDeadline => "session selection reached the invocation work deadline",
+            Self::SelectionUnavailable => {
+                "controlling terminal selection is unavailable; select an exact source"
+            }
             Self::InventoryLimit => "session inventory exceeds its bound",
             Self::InvalidInventory => "invalid or duplicate session inventory entry",
             Self::RemoteSource => "remote session sources are not accepted",

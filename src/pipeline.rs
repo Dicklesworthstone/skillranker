@@ -242,6 +242,8 @@ struct CaseCapture {
 /// evaluated stages and incurred usage are never dropped.
 #[derive(Default)]
 struct Progress {
+    /// Only the ordinary CLI may resolve discovery ambiguity through its terminal.
+    interactive_source_selection: bool,
     description_overlays: Option<crate::experiments::DescriptionOverlays>,
     ranking_experiment: Option<RankingExperiment>,
     wire_variant: crate::jev::codec::WireVariant,
@@ -469,7 +471,18 @@ pub(crate) async fn execute_pipeline_with_recording(
     args: RankArgs,
     transport: Option<&dyn JevTransport>,
 ) -> Result<PipelineOutcome, PipelineFailure> {
-    execute_pipeline_supplied(invocation, cx, args, transport, None, None, None).await
+    execute_pipeline_supplied(invocation, cx, args, transport, None, None, None, false).await
+}
+
+/// Ordinary CLI source choice. Library, evaluation, and hook entry points
+/// retain their noninteractive behavior; source stdin is never a choice stream.
+pub(crate) async fn execute_pipeline_with_terminal_selection(
+    invocation: &ProcessInvocation,
+    cx: &Cx,
+    args: RankArgs,
+    transport: Option<&dyn JevTransport>,
+) -> Result<PipelineOutcome, PipelineFailure> {
+    execute_pipeline_supplied(invocation, cx, args, transport, None, None, None, true).await
 }
 
 /// Owned normalized input; wire perturbations are set only by the evaluation
@@ -540,6 +553,7 @@ pub async fn execute_pipeline_with_context(
         Some(context.into()),
         Some(evidence),
         expected_wide_digest,
+        false,
     )
     .await
     .map(|outcome| outcome.document)
@@ -762,6 +776,7 @@ pub struct RerankEvidence {
     pub candidates: Vec<(String, f64, f64)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_pipeline_supplied(
     invocation: &ProcessInvocation,
     cx: &Cx,
@@ -770,8 +785,13 @@ async fn execute_pipeline_supplied(
     supplied_context: Option<EvaluationInput>,
     evidence: Option<&mut StageEvidence>,
     expected_wide_digest: Option<WidePreview>,
+    interactive_source_selection: bool,
 ) -> Result<PipelineOutcome, PipelineFailure> {
     let clock = &invocation.clock();
+    let interactive_source_selection = interactive_source_selection
+        && !args.source_options.claude_hook
+        && evidence.is_none()
+        && supplied_context.is_none();
     // Every effect restriction comes from the gate; `args.dry_run` can only add
     // the dry-run restriction, never remove one.
     if args.dry_run && !args.gate.policy().flags().dry_run {
@@ -834,6 +854,7 @@ async fn execute_pipeline_supplied(
         .as_ref()
         .map(|overlays| overlays.digest().to_owned());
     let mut progress = Progress {
+        interactive_source_selection,
         supplied_context,
         wire_variant,
         description_overlays,
@@ -1515,7 +1536,7 @@ async fn rank_once(
         .resolve(
             workspace_id.clone(),
             source_policy,
-            false, // non-interactive by default
+            progress.interactive_source_selection,
             |workspace, _| {
                 let (roots, path, id) = (
                     transcript_roots.clone(),
@@ -1554,15 +1575,21 @@ async fn rank_once(
 
     let source_selection = match selection_outcome {
         SelectionOutcome::Selected(sel) => sel,
-        SelectionOutcome::NeedsChoice(_) => {
-            // Ambiguity is a session condition, so it exits 3, the same code the typed site a few
-            // lines above derives for `SourceError::AmbiguousSession`. Exit 2 reported it as a
-            // usage error while the published envelope's `error.code` still said 3, because that
-            // field comes from `kind.exit_code()`.
-            return Err(failure(
-                ErrorKind::AmbiguousSession,
-                "Multiple sessions available; selection required",
-            ));
+        SelectionOutcome::NeedsChoice(choices) => {
+            #[cfg(unix)]
+            {
+                crate::context::source::chooser::choose(choices, cx, clock)
+                    .await
+                    .map_err(|error| failure(error.kind(), error.to_string()))?
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = choices;
+                return Err(failure(
+                    ErrorKind::AmbiguousSession,
+                    "Multiple sessions available; select an exact source",
+                ));
+            }
         }
     };
     // A discovered session is disclosed with how it was chosen and how many
@@ -1578,7 +1605,12 @@ async fn rank_once(
             "count": source_selection.candidate_count(),
             "message": "--latest chose the most recently active of this workspace's Claude sessions by recorded time; recency does not prove it is the live session",
         })),
-        SelectionReason::Explicit | SelectionReason::InteractiveChoice => None,
+        SelectionReason::InteractiveChoice => Some(json!({
+            "kind": "selected-session",
+            "count": source_selection.candidate_count(),
+            "message": "Used the session explicitly selected from this workspace's complete inventory",
+        })),
+        SelectionReason::Explicit => None,
     };
 
     // Ingest normalized context or native transcript. A transcript read only

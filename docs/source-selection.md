@@ -113,7 +113,7 @@ never runs cass or another child process.
 | Empty | `missing-session`, exit 3 |
 | One entry | Select it with `UniqueInWorkspace` |
 | Several, no controlling terminal | `ambiguous-session`, exit 3 |
-| Several, controlling terminal | `NeedsChoice`; UI must obtain an explicit index |
+| Several, foreground controlling terminal | CLI obtains an explicit numbered choice through `NeedsChoice` |
 | Explicit latest request | Select a uniquely newest timestamp with `LatestRequested` |
 
 Latest selection requires known timestamps and a unique maximum. Ties or unknown
@@ -121,6 +121,29 @@ recency fail as ambiguous, including in a TTY. Its reason and eligible candidate
 count remain available for disclosure; it never claims that recency proves a
 session is live. Interactive choices retain an immutable candidate inventory;
 out-of-range choices fail. UI rendering and terminal reads are separate effects.
+
+Ordinary `sr` and `sr rank` enable the bounded controlling-terminal chooser.
+Library calls, evaluation, and hooks remain noninteractive. The chooser opens
+`/dev/tty` only after a complete multiple-session inventory is available and
+requires the invocation's process group to own the foreground terminal. It
+never reads source stdin, writes prompts to stdout/stderr, or changes terminal
+modes. JSON can stay piped to another program. An unavailable or background
+terminal retains `ambiguous-session` (exit 3), without choosing a candidate.
+
+Session identifiers are sanitized and bounded, numbered in stable identity
+order, and shown 16 per page with descriptive recorded activity. `n`/`p` change
+pages; an explicit number selects; `q`, EOF, or cancellation selects nothing.
+Empty and invalid answers have no default. Input is bounded to 32 bytes per
+answer and 4 KiB total; terminal output is bounded to 2 MiB. Reads and writes
+are nonblocking, with cancellation and deadline checks between 20 ms waits.
+Selection consumes the existing process-entry deadline and leaves the output
+reserve untouched. `--timeout-ms` can explicitly increase that same deadline;
+selection never resets it. Expiry is `timeout` (exit 6).
+
+The returned selection preserves the chosen session's expected identity, which
+the reader rechecks; a changed or invalid chosen source never falls through to
+another session. Successful manual choice adds a bounded `selected-session`
+warning with the inventory count. No session text is included in the menu.
 
 Remote candidates in the selected workspace are rejected. Cass `source_id`,
 when present in discovered provenance, remains attached to the chosen session.

@@ -768,6 +768,16 @@ transcript has not yet recorded it. Context, cursors, and feedback belong to a
 specific workspace, session, agent branch, and source adapter/producer. An
 explicit source that fails does not silently fall through to another conversation.
 
+With no source flag, `sr` and `sr rank` discover Claude sessions for this exact
+workspace. A single session is selected directly. When several sessions exist,
+a foreground controlling terminal offers a numbered choice with `n`/`p` pages
+and `q` to cancel. The chooser has no default and does not infer the active
+session from recency. Its prompts use the controlling terminal, keeping JSON
+stdout and normalized-input stdin separate. Without a usable terminal, supply
+`--transcript FILE --harness claude_code`, or explicitly request `--latest`.
+Selection shares the ranking deadline; use `sr rank --timeout-ms 30000` when you
+want more time to choose. The chosen transcript is checked again before use.
+
 Native JSONL reads process complete records within a bounded tail. Replacement,
 truncation, compaction, and incomplete final lines are handled explicitly. An
 empty first transcript can still yield prompt-only context; malformed existing
