@@ -3,13 +3,28 @@
 //! Real CLI journeys: configured roster export/import, native branch previews,
 //! isolated persistence, repeated observation, and lifecycle-aware ranking.
 
+use asupersync::Cx;
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use skillranker::config::ConfigSources;
+use skillranker::context::source::SourceOptions;
+use skillranker::effects::{EffectGate, Scope};
+use skillranker::identity::HarnessId;
+use skillranker::jev::OriginScopedCredential;
+use skillranker::jev::client::{TransportError, TransportErrorKind, TransportFuture};
+use skillranker::jev::codec::{Question, Request};
+use skillranker::jev::retry::RetryAfter;
+use skillranker::limits::DurationMillis;
+use skillranker::output::ErrorKind;
+use skillranker::pipeline::{JevTransport, RankArgs, execute_pipeline};
+use skillranker::privacy::{EffectFlags, NetworkConsent};
+use skillranker::roster::LocalPath;
+use skillranker::runtime::{EntryClock, ProcessInvocation};
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const STAMP: &str = "2026-01-01T00:00:00Z";
 
@@ -153,6 +168,62 @@ impl Fixture {
         ];
         arguments.extend_from_slice(more);
         self.ok(&arguments)
+    }
+
+    fn rank_with_provider(&self, provider: &PublicationProvider, cache: bool) -> Value {
+        let clock = EntryClock::capture_with(
+            DurationMillis::new("test", 20_000, 30_000).unwrap(),
+            DurationMillis::new("cleanup", 500, 30_000).unwrap(),
+        )
+        .unwrap();
+        let invocation = ProcessInvocation::from_clock(clock).unwrap();
+        let cx = invocation.request_cx().unwrap();
+        let mut sources = ConfigSources::default();
+        sources
+            .environment
+            .push(("TYPESAFE_API_KEY".into(), "pi-test-key".into()));
+        let gate = EffectGate::new(
+            EffectFlags {
+                allow_network: true,
+                no_cache: !cache,
+                no_ledger: true,
+                no_persist: !cache,
+                ..EffectFlags::default()
+            },
+            Scope::Rank,
+        )
+        .unwrap();
+        let args = RankArgs {
+            workspace: self.workspace.clone(),
+            user_config_root: Some(self.root.join("config")),
+            home: Some(self.root.join("home")),
+            cache_dir: Some(self.root.join("cache")),
+            ledger_dir: Some(self.root.join("data/sr")),
+            sources,
+            gate,
+            source_options: SourceOptions {
+                transcript: Some(LocalPath::new(self.workspace.join("session.jsonl"))),
+                harness: Some(HarnessId::new("pi_agent_rust").unwrap()),
+                ..Default::default()
+            },
+            require_skills: Vec::new(),
+            shortlist_ids: Vec::new(),
+            roster_file: Some(self.workspace.join("pi-roster.json")),
+            explain: false,
+            why_not: None,
+            cursor: None,
+            output_json: true,
+            output_table: false,
+            dry_run: false,
+            save_case: None,
+        };
+        let document = invocation
+            .runtime()
+            .block_on(async { execute_pipeline(&invocation, &cx, args, Some(provider)).await })
+            .expect("source invalidation retains an admitted unavailable document");
+        let value = document.as_value().clone();
+        assert!(invocation.shutdown());
+        value
     }
 
     fn observe(&self, more: &[&str]) -> Value {
@@ -759,4 +830,299 @@ fn normalized_pi_keeps_imported_provenance_and_configured_root_compatibility() {
     assert!(!key.starts_with("native:"));
     assert!(key.contains("external-normalizer"));
     assert_eq!(fixture.counts(), (0, 1, 1));
+}
+
+#[derive(Clone, Copy)]
+enum PublicationMutation {
+    None,
+    Leaf,
+    Prompt,
+    Selection,
+    HeaderFormat,
+    Missing,
+    Replaced,
+}
+
+/// Deterministic provider fixture: changes only the selected transcript while
+/// inference is in flight, then returns a valid, charged response.
+struct PublicationProvider {
+    path: PathBuf,
+    mutation: PublicationMutation,
+    mutate_call: usize,
+    low_need: bool,
+    choose_none: bool,
+    calls: AtomicUsize,
+}
+
+impl PublicationProvider {
+    fn new(fixture: &Fixture, mutation: PublicationMutation) -> Self {
+        Self {
+            path: fixture.workspace.join("session.jsonl"),
+            mutation,
+            mutate_call: 2,
+            low_need: false,
+            choose_none: false,
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn mutate(&self) {
+        if matches!(self.mutation, PublicationMutation::None) {
+            return;
+        }
+        let original = fs::read_to_string(&self.path).unwrap();
+        match self.mutation {
+            PublicationMutation::None => {}
+            PublicationMutation::Leaf => {
+                let changed = original.replacen(
+                    "\"leafId\":\"leaf-a\"",
+                    "\"leafId\":\"leaf-b\"",
+                    1,
+                );
+                assert_ne!(changed, original);
+                assert_eq!(changed.len(), original.len(), "same-length header rewrite");
+                fs::write(&self.path, changed).unwrap();
+            }
+            PublicationMutation::Prompt => {
+                let changed = original.replacen("for defects", "for regressions", 1);
+                assert_ne!(changed, original);
+                fs::write(&self.path, changed).unwrap();
+            }
+            PublicationMutation::Selection => {
+                let workspace = self.path.parent().unwrap();
+                let before = skillranker::context::pi::parse_pi_transcript(
+                    original.as_bytes(),
+                    workspace,
+                    skillranker::context::CursorKind::Ranking,
+                )
+                .unwrap();
+                let mut records: Vec<Value> = original
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                let selected = records
+                    .iter_mut()
+                    .find(|record| record["id"] == "leaf-a")
+                    .unwrap();
+                selected["message"]["content"] = json!(skill_expansion(
+                    "rust-review",
+                    &workspace.join("skills/rust-review/SKILL.md"),
+                    "Inspect ownership and error paths.",
+                    "Assess the Rust code change for defects",
+                ));
+                let changed = records
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n";
+                let after = skillranker::context::pi::parse_pi_transcript(
+                    changed.as_bytes(),
+                    workspace,
+                    skillranker::context::CursorKind::Ranking,
+                )
+                .unwrap();
+                assert_eq!(before.context, after.context);
+                assert!(before.skill_selections.is_empty());
+                assert_eq!(after.skill_selections.len(), 1);
+                fs::write(&self.path, changed).unwrap();
+            }
+            PublicationMutation::HeaderFormat => {
+                let before = fs::metadata(&self.path).unwrap();
+                let (header, records) = original.split_once('\n').unwrap();
+                fs::write(&self.path, format!("  {header}  \n{records}")).unwrap();
+                let after = fs::metadata(&self.path).unwrap();
+                assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+                assert_ne!(before.len(), after.len());
+            }
+            PublicationMutation::Missing | PublicationMutation::Replaced => {
+                fs::rename(&self.path, self.path.with_extension("retained-backup")).unwrap();
+                if matches!(self.mutation, PublicationMutation::Replaced) {
+                    fs::write(&self.path, original).unwrap();
+                }
+            }
+        }
+    }
+}
+
+impl JevTransport for PublicationProvider {
+    fn send<'a>(
+        &'a self,
+        request: &'a Request,
+        _credential: Option<&'a OriginScopedCredential>,
+        _consent: NetworkConsent,
+        _cx: &'a Cx,
+        _clock: &'a EntryClock,
+    ) -> TransportFuture<'a> {
+        let count = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut answers = serde_json::Map::new();
+        for (id, question) in request.questions() {
+            let answer = match question {
+                Question::Noul { .. } => {
+                    let value = if id == "gate::context_suffices" {
+                        if self.low_need { 1.0 } else { 0.0 }
+                    } else if id.starts_with("gate::") && self.low_need {
+                        0.0
+                    } else {
+                        0.9
+                    };
+                    json!({"type":"noul","noul":value})
+                }
+                Question::Choice { criteria, .. } => {
+                    let favored = if id == "rerank" && self.choose_none {
+                        "__none__".to_owned()
+                    } else {
+                        criteria
+                            .keys()
+                            .find(|key| key.as_str() != "__none__")
+                            .unwrap()
+                            .clone()
+                    };
+                    let rest = 0.1 / criteria.len().saturating_sub(1).max(1) as f64;
+                    let probabilities: serde_json::Map<String, Value> = criteria
+                        .keys()
+                        .map(|key| {
+                            let value = if criteria.len() == 1 {
+                                1.0
+                            } else if *key == favored {
+                                0.9
+                            } else {
+                                rest
+                            };
+                            (key.clone(), json!(value))
+                        })
+                        .collect();
+                    json!({"type":"choice","choice":favored,
+                        "probabilities":probabilities,"confidence":0.9})
+                }
+            };
+            answers.insert(id.clone(), answer);
+        }
+        let response = request
+            .decode_response(
+                &serde_json::to_vec(&json!({
+                    "model":"jev-test","answers":answers,
+                    "usage":{"input_tokens":10,"output_tokens":5}
+                }))
+                .unwrap(),
+            )
+            .map_err(|error| TransportError {
+                kind: TransportErrorKind::Response(error),
+                http_attempt_started: true,
+                retry_after: RetryAfter::Absent,
+            });
+        if count == self.mutate_call {
+            self.mutate();
+        }
+        Box::pin(async move { response })
+    }
+}
+
+fn publication_forks(fixture: &Fixture) {
+    fixture.transcript(
+        Some("leaf-a"),
+        &[
+            user("root", None, "Review the current Rust changes."),
+            user("leaf-a", Some("root"), "Assess the Rust code change for defects"),
+            user("leaf-b", Some("root"), "Assess the release documentation"),
+        ],
+    );
+}
+
+fn assert_superseded(value: &Value, calls: usize) {
+    assert_eq!(value["decision"], "unavailable", "{value}");
+    assert_eq!(value["error"]["kind"], ErrorKind::Superseded.as_str(), "{value}");
+    assert!(value["skills"].as_array().unwrap().is_empty());
+    assert_eq!(value["usage"]["requests"], calls);
+    assert_eq!(value["usage"]["http_attempts"], calls);
+    assert_eq!(value["usage"]["input_tokens"], calls * 10);
+    assert_eq!(value["usage"]["output_tokens"], calls * 5);
+}
+
+#[test]
+fn a_pi_leaf_switch_during_inference_withholds_advice_and_preserves_paid_usage() {
+    for (low_need, choose_none, mutate_call, calls) in [
+        (false, false, 1, 2),
+        (false, false, 2, 2),
+        (true, false, 1, 1),
+        (false, true, 2, 2),
+    ] {
+        let fixture = Fixture::new();
+        publication_forks(&fixture);
+        let mut provider = PublicationProvider::new(&fixture, PublicationMutation::Leaf);
+        provider.low_need = low_need;
+        provider.choose_none = choose_none;
+        provider.mutate_call = mutate_call;
+        let value = fixture.rank_with_provider(&provider, false);
+        assert_superseded(&value, calls);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), calls);
+        assert_eq!(fixture.counts(), (0, 0, 0));
+    }
+}
+
+#[test]
+fn changed_or_lost_pi_source_cannot_publish_the_original_ranking() {
+    for mutation in [
+        PublicationMutation::Prompt,
+        // The shared fence captures source bytes, so even a semantically
+        // equivalent header rewrite is a new generation before publication.
+        PublicationMutation::HeaderFormat,
+        PublicationMutation::Missing,
+        PublicationMutation::Replaced,
+    ] {
+        let fixture = Fixture::new();
+        publication_forks(&fixture);
+        let provider = PublicationProvider::new(&fixture, mutation);
+        let value = fixture.rank_with_provider(&provider, false);
+        assert_superseded(&value, 2);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[test]
+fn unchanged_pi_context_remains_publishable() {
+    let fixture = Fixture::new();
+    publication_forks(&fixture);
+    let provider = PublicationProvider::new(&fixture, PublicationMutation::None);
+    let value = fixture.rank_with_provider(&provider, false);
+    assert_eq!(value["decision"], "ranked", "{value}");
+    assert_eq!(value["skills"][0]["invocation_name"], "rust-review");
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn appends_before_capture_and_a_complete_cached_pi_ranking_remain_valid() {
+    let fixture = Fixture::new();
+    fixture.transcript(
+        None,
+        &[
+            user("first", None, "Review the Rust code."),
+            user("next", Some("first"), "Assess the Rust error paths."),
+        ],
+    );
+    let provider = PublicationProvider::new(&fixture, PublicationMutation::None);
+    let fresh = fixture.rank_with_provider(&provider, true);
+    assert_eq!(fresh["decision"], "ranked", "{fresh}");
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    let cached = fixture.rank_with_provider(&provider, true);
+    assert_eq!(cached["decision"], "ranked", "{cached}");
+    assert_eq!(cached["usage"]["http_attempts"], 0, "{cached}");
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn pi_selection_authority_is_revalidated_even_when_normalized_context_is_identical() {
+    let fixture = Fixture::new();
+    fixture.transcript(
+        Some("leaf-a"),
+        &[user(
+            "leaf-a",
+            None,
+            "Selected skill: \"rust-review\"\n\nAssess the Rust code change for defects",
+        )],
+    );
+    let provider = PublicationProvider::new(&fixture, PublicationMutation::Selection);
+    let value = fixture.rank_with_provider(&provider, false);
+    assert_superseded(&value, 2);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
 }
