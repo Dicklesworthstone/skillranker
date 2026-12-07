@@ -357,7 +357,8 @@ schemas, and optional features available in the installed build.
 | `sr replay FILE` | Recompute a historical case offline | `sr replay scratch/case.json --compare-policy scratch/candidate.toml` |
 | `sr hook claude` | Handle the Claude prompt-hook protocol | `sr hook claude --shadow` |
 | `sr roster --json` | Inspect visibility, overrides, records, and exclusions | `sr roster --json` |
-| `sr roster --snapshot FILE` | Explicitly export a bounded private roster manifest | `sr roster --snapshot scratch/roster-snapshot.json` |
+| `sr roster --export-manifest FILE --harness NAME` | Prepare a file-backed roster for Codex or Pi from the configured roots | `sr roster --export-manifest codex-roster.json --harness codex` |
+| `sr roster --snapshot FILE` | Export a bounded private snapshot for later comparison | `sr roster --snapshot scratch/roster-snapshot.json` |
 | `sr roster --diff FILE` | Compare fresh discovery with a saved roster snapshot | `sr roster --diff scratch/roster-snapshot.json` |
 | `sr doctor --json` | Inspect local configuration and readiness | `sr doctor --json` |
 | `sr doctor --config` | Explain effective non-secret values and their sources | `sr doctor --config` |
@@ -1117,7 +1118,13 @@ always reports them as
 harness integration or a complete inventory. Without configured roots, a session
 from another harness needs an explicit `--roster FILE`.
 
-`sr roster --snapshot FILE` explicitly exports an owner-only manifest, bounded
+For manual Codex and Pi sessions, `sr roster --export-manifest FILE --harness NAME`
+creates an owner-only `sr.roster.v1` file for `rank --roster` and `observe --roster`.
+Use `codex` or `pi_agent_rust` and configure the session’s skill roots first.
+Repeat `--include-skill NAME` to export just the named invocations. An absent
+requested name fails the export. Review the inventory against the session before use.
+
+`sr roster --snapshot FILE` explicitly exports an owner-only snapshot, bounded
 to 32 MiB and 10,000 records, without implicitly overwriting an existing file.
 Manifests can contain private skill names. `sr roster --diff FILE` compares the
 snapshot with fresh authorized discovery in the same workspace, adapter, and

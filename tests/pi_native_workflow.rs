@@ -128,19 +128,14 @@ impl Fixture {
     }
 
     fn export_manifest(&self) {
-        // This is the documented setup path. No internal source digest or
-        // opaque skill ID must be calculated by the user.
-        self.ok(&["roster", "--snapshot", "configured-roster.json", "--json"]);
-        let snapshot: Value = serde_json::from_slice(
-            &fs::read(self.workspace.join("configured-roster.json")).unwrap(),
-        )
-        .unwrap();
-        let skills: Vec<_> = snapshot["records"].as_array().unwrap().iter()
-            .filter(|record| record["source"].as_str().unwrap().starts_with("configured."))
-            .map(|record| json!({"source":record["source"], "path":format!("{}/SKILL.md", record["invocation_name"].as_str().unwrap())}))
-            .collect();
-        assert_eq!(skills.len(), 1);
-        fs::write(self.workspace.join("pi-roster.json"), json!({"schema":"sr.roster.v1","harness":"pi_agent_rust","mode":"authorized_files","skills":skills}).to_string()).unwrap();
+        let receipt = self.ok(&[
+            "roster",
+            "--export-manifest",
+            "pi-roster.json",
+            "--harness",
+            "pi_agent_rust",
+        ]);
+        assert_eq!(receipt["records"], 1);
     }
 
     fn transcript(&self, leaf: Option<&str>, rows: &[Value]) {

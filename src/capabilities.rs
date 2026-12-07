@@ -144,6 +144,11 @@ pub fn registry() -> Value {
         "adapters": foundation.adapters,
         "adapter_contract_version": foundation.adapter_contract_version,
         "roster_discovery": {
+            "configured_manifest_export": {
+                "harnesses": ["codex", "pi_agent_rust"],
+                "sources": "configured-roots-only",
+                "name_filter": "--include-skill",
+            },
             "claude_code": {
                 "project_ancestors": cfg!(unix),
                 "max_ancestor_levels": crate::roster::discovery::MAX_CLAUDE_ANCESTOR_LEVELS,

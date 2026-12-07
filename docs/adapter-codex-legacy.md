@@ -16,38 +16,18 @@ roots = ["skills"]
 ```
 
 This authorizes the direct layout `skills/<invocation>/SKILL.md`. A path mentioned
-only inside a transcript does not grant filesystem access. Export the configured
-source identities and build a minimal manifest:
+only inside a transcript does not grant filesystem access. Prepare the
+file-backed manifest from those roots:
 
 ```bash
-sr roster --snapshot configured-roster.json
-python3 - <<'PY'
-import json
-from pathlib import Path
-
-snapshot = json.loads(Path("configured-roster.json").read_text())
-skills = [
-    {"source": record["source"], "path": record["invocation_name"] + "/SKILL.md"}
-    for record in snapshot["records"]
-    if record["source"].startswith("configured.")
-]
-if not skills:
-    raise SystemExit("No skills found in the configured roots")
-manifest = {
-    "schema": "sr.roster.v1",
-    "harness": "codex",
-    "mode": "authorized_files",
-    "skills": skills,
-}
-Path("codex-roster.json").write_text(json.dumps(manifest, indent=2) + "\n")
-PY
+sr roster --export-manifest codex-roster.json --harness codex
 ```
 
 Review the manifest and retain only the skills visible to that Codex session.
-The export command can inspect the usual Claude roots; the conversion selects
-only explicitly configured sources. Native Codex ranking and observation load
-only the supplied authorized inventory. The manifest declares visibility; it
-does not prove that an installed Codex instance exposes those files.
+The exporter reads only configured roots. Repeat `--include-skill NAME` to select
+exact invocations from those roots. Ranking and observation independently check
+the file-backed manifest when they use it. The reviewed manifest declares which
+skills the session can see.
 
 Run from the workspace named by the rollout's session metadata:
 

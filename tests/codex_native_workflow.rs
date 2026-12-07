@@ -103,36 +103,14 @@ impl Fixture {
     }
 
     fn export_manifest(&self) {
-        self.ok(&["roster", "--snapshot", "configured-roster.json", "--json"]);
-        let snapshot: Value = serde_json::from_slice(
-            &fs::read(self.workspace.join("configured-roster.json")).unwrap(),
-        )
-        .unwrap();
-        let skills: Vec<_> = snapshot["records"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|record| {
-                record["source"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("configured.")
-            })
-            .map(|record| {
-                assert_eq!(record["invocation_name"], SKILL_TOOL);
-                json!({"source":record["source"], "path":format!("{SKILL_TOOL}/SKILL.md")})
-            })
-            .collect();
-        assert_eq!(skills.len(), 1);
-        fs::write(
-            self.workspace.join("codex-roster.json"),
-            json!({
-                "schema":"sr.roster.v1", "harness":"codex",
-                "mode":"authorized_files", "skills":skills
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let receipt = self.ok(&[
+            "roster",
+            "--export-manifest",
+            "codex-roster.json",
+            "--harness",
+            "codex",
+        ]);
+        assert_eq!(receipt["records"], 1);
     }
 
     fn base(&self) -> Vec<Value> {

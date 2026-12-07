@@ -19,36 +19,16 @@ roots = ["skills"]
 ```
 
 This authorizes the direct layout `skills/<name>/SKILL.md`. It does not grant
-access to paths named only inside a transcript or manifest. To obtain the source
-identities without calculating internal hashes, export the configured files:
+access to paths named only inside a transcript or manifest. Prepare a manifest
+from the configured files:
 
 ```bash
-sr roster --snapshot configured-roster.json
-python3 - <<'PY'
-import json
-from pathlib import Path
-
-snapshot = json.loads(Path("configured-roster.json").read_text())
-skills = [
-    {"source": record["source"], "path": record["invocation_name"] + "/SKILL.md"}
-    for record in snapshot["records"]
-    if record["source"].startswith("configured.")
-]
-if not skills:
-    raise SystemExit("No skills found in the configured roots")
-manifest = {
-    "schema": "sr.roster.v1",
-    "harness": "pi_agent_rust",
-    "mode": "authorized_files",
-    "skills": skills,
-}
-Path("pi-roster.json").write_text(json.dumps(manifest, indent=2) + "\n")
-PY
+sr roster --export-manifest pi-roster.json --harness pi_agent_rust
 ```
 
-The export command also inspects its usual Claude roots; the conversion above
-selects only explicitly configured sources. Review `pi-roster.json` and retain
-only the skills visible to the target Pi session. The manifest is the supplied
+Review the file and retain the skills visible to the Pi session. Repeat
+`--include-skill NAME` during export to select exact invocations. The exporter
+inspects only configured roots. The manifest is the supplied
 visibility declaration. Skill IDs, invocation names, and content digests are
 optional claims, so the minimal records need only the exported source and
 relative file path; import independently derives and validates the rest.
