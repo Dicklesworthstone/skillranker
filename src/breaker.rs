@@ -24,8 +24,10 @@
 //! credential identity exists, so they stay invocation-local.
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 #[path = "breaker/store.rs"]
@@ -200,12 +202,60 @@ impl Row {
     }
 }
 
+/// Stages and cases in a batch construct separate breaker handles. Retain
+/// their process-local fallback by endpoint and storage scope so starting the
+/// next ranking cannot reset a cooldown or duplicate a half-open probe.
+struct LocalCircuit {
+    path: Option<PathBuf>,
+    origin: String,
+    row: Arc<Mutex<Row>>,
+}
+
+static LOCAL_CIRCUITS: LazyLock<Mutex<VecDeque<LocalCircuit>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+const MAX_IDLE_LOCAL_CIRCUITS: usize = 64;
+
+fn process_local_row(path: &Option<PathBuf>, origin: &str) -> Arc<Mutex<Row>> {
+    let mut rows = LOCAL_CIRCUITS.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(index) = rows
+        .iter()
+        .position(|entry| &entry.path == path && entry.origin == origin)
+    {
+        let entry = rows.remove(index).expect("matched circuit");
+        let row = Arc::clone(&entry.row);
+        rows.push_back(entry);
+        return row;
+    }
+    // Never evict an in-use handle. Retain at most this many idle scopes,
+    // even if a long-lived embedding changes endpoints between invocations.
+    let idle = rows
+        .iter()
+        .filter(|entry| Arc::strong_count(&entry.row) == 1)
+        .count();
+    let mut prune = idle.saturating_sub(MAX_IDLE_LOCAL_CIRCUITS - 1);
+    rows.retain(|entry| {
+        if prune > 0 && Arc::strong_count(&entry.row) == 1 {
+            prune -= 1;
+            false
+        } else {
+            true
+        }
+    });
+    let row = Arc::new(Mutex::new(Row::default()));
+    rows.push_back(LocalCircuit {
+        path: path.clone(),
+        origin: origin.to_owned(),
+        row: Arc::clone(&row),
+    });
+    row
+}
+
 /// A breaker over one origin, shared through `path` or local to this process.
 pub struct Breaker {
     path: Option<PathBuf>,
     origin: String,
     busy: Duration,
-    local: std::sync::Mutex<Row>,
+    local: Arc<Mutex<Row>>,
     degraded: std::sync::atomic::AtomicBool,
 }
 
@@ -216,13 +266,15 @@ impl Breaker {
             path,
             origin: origin.to_owned(),
             busy: Duration::from_millis(25),
-            local: std::sync::Mutex::new(Row::default()),
+            local: Arc::new(Mutex::new(Row::default())),
             degraded: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     pub fn for_cache_dir(cache_dir: Option<&Path>, origin: &str) -> Self {
-        Self::new(cache_dir.map(|dir| dir.join(BREAKER_FILE)), origin)
+        let mut breaker = Self::new(cache_dir.map(|dir| dir.join(BREAKER_FILE)), origin);
+        breaker.local = process_local_row(&breaker.path, origin);
+        breaker
     }
 
     /// Bounds each SQLite busy wait, e.g. by the invocation's remaining time.

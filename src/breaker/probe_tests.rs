@@ -234,3 +234,34 @@ fn shared_wal_reopen_preserves_successors_lease_after_stale_retry_after() {
     assert_eq!(reopened.admit(AT + LEASE + 4, LEASE).unwrap().probe, None);
     assert_eq!(reopened.protection(), Protection::Shared);
 }
+
+#[test]
+fn separate_rankings_share_a_stateless_cooldown_and_single_probe_per_origin() {
+    let origin = "https://batch.example";
+    for now in 0..u64::from(OPEN_AFTER_FAILURES) {
+        let stage = Breaker::for_cache_dir(None, origin);
+        let ticket = stage.admit(now, 100).unwrap();
+        stage.settle(
+            &ticket,
+            Outcome::Transient {
+                retry_after_ms: None,
+            },
+            now,
+        );
+    }
+    let next = Breaker::for_cache_dir(None, origin);
+    let until = match next.admit(10, 100) {
+        Err(Refusal::CoolingDown { until_unix_ms }) => until_unix_ms,
+        other => panic!("lost previous ranking failures: {other:?}"),
+    };
+    assert!(
+        Breaker::for_cache_dir(None, "https://other-batch.example")
+            .admit(10, 100)
+            .is_ok()
+    );
+    let probe = next.admit(until, 100).unwrap();
+    let rival = Breaker::for_cache_dir(None, origin);
+    assert_eq!(rival.admit(until, 100), Err(Refusal::ProbeInFlight));
+    next.settle(&probe, Outcome::Success, until + 1);
+    assert!(rival.admit(until + 2, 100).unwrap().probe.is_none());
+}
