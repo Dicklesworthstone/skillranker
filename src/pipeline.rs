@@ -6021,11 +6021,11 @@ async fn provider_stage(
         .with_busy_wait(std::time::Duration::from_millis(
             clock.remaining_before_cleanup().as_millis(),
         ));
-    let ticket = std::cell::RefCell::new(None);
     let now = || crate::allowance::wall_clock_ms().unwrap_or(0);
     let mut refusal = None;
+    let mut guard_refusal = None;
     let result = session
-        .send_stage_observed(
+        .send_stage_guarded(
             stage,
             request,
             cx,
@@ -6059,23 +6059,23 @@ async fn provider_stage(
                                 "Leader was superseded before its provider attempt",
                             ));
                         }
-                        // The breaker refuses before the allowance charges: a
-                        // cooldown refusal costs nothing.
-                        let lease = clock.remaining_before_cleanup().as_millis();
-                        let admitted = breaker.admit(now(), lease).map_err(cooldown_refusal)?;
-                        if let Err(failure) =
-                            debit_allowance(allowance, &origin, stage, gate, clock)
-                        {
-                            breaker.settle(&admitted, crate::breaker::Outcome::Neutral, now());
-                            return Err(failure);
-                        }
-                        *ticket.borrow_mut() = Some(admitted);
                         Ok(consent)
                     })
                     .map_err(|failure| refusal = Some(failure))
             },
-            |settled| {
-                if let Some(admitted) = ticket.borrow_mut().take() {
+            || {
+                let lease = clock.remaining_before_cleanup().as_millis();
+                let admitted = breaker.admit(now(), lease).map_err(|why| {
+                    guard_refusal = Some(cooldown_refusal(why));
+                })?;
+                debit_allowance(allowance, &origin, stage, gate, clock).map_err(|failure| {
+                    breaker.settle(&admitted, crate::breaker::Outcome::Neutral, now());
+                    guard_refusal = Some(failure);
+                })?;
+                Ok(admitted)
+            },
+            |ticket, settled| {
+                if let Some(admitted) = ticket {
                     breaker.settle(&admitted, breaker_outcome(settled), now());
                 }
             },
@@ -6093,7 +6093,7 @@ async fn provider_stage(
     metrics.unknown_usage_attempts = u64::from(cost.unknown_usage_attempts);
     match result {
         Ok(answer) => Ok(answer.response),
-        Err(error) => Err(match (error.kind, refusal) {
+        Err(error) => Err(match (error.kind, refusal.or(guard_refusal)) {
             (RetryErrorKind::PolicyChanged, Some(refusal)) => refusal,
             (kind, _) => retry_failure(kind, error.last_transport.map(|t| t.kind)),
         }),

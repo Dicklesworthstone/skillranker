@@ -827,6 +827,7 @@ pub fn admit(
     drop(_lock);
     // A completed debit is never refunded, even when it returned too late.
     budget.check()?;
+    verify_debit_window(window_start, wall_clock_ms())?;
     Ok(Admission::Debited(Debit {
         attempt_id,
         guard_generation: guard.generation,
@@ -836,9 +837,33 @@ pub fn admit(
     }))
 }
 
+/// A slow durable commit or a wall-clock adjustment can cross the charged
+/// UTC hour. The charge remains recorded, but cannot authorize this send.
+fn verify_debit_window(start: u64, now: Option<u64>) -> Result<(), AllowanceError> {
+    if now.is_some_and(|now| window_bounds(now).0 == start) {
+        Ok(())
+    } else {
+        Err(state("the charged UTC window changed before sending"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_charge_only_authorizes_its_own_utc_hour() {
+        let hour = 3_600_000;
+        for now in [Some(hour), Some(2 * hour - 1)] {
+            assert!(verify_debit_window(hour, now).is_ok());
+        }
+        for now in [None, Some(hour - 1), Some(2 * hour)] {
+            assert!(matches!(
+                verify_debit_window(hour, now),
+                Err(AllowanceError::State(_))
+            ));
+        }
+    }
 
     fn temp_paths() -> (PathBuf, AllowancePaths) {
         let root = std::fs::canonicalize("/tmp")

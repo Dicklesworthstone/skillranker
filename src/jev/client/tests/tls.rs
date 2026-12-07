@@ -422,6 +422,63 @@ fn native_transient_retry_is_reauthorized_and_each_attempt_is_accounted() {
 }
 
 #[test]
+fn shared_guard_only_charges_attempts_that_reach_the_send_boundary() {
+    let server = Server::new(&["429:0", "ok"], true);
+    let client = server.client(true, "localhost", true);
+    let key = credential(client.origin());
+    let invocation = invocation();
+    let cx = invocation.request_cx().unwrap();
+    let mut session = RetrySession::new(
+        &client,
+        Some(&key),
+        invocation.clock(),
+        AttemptBudget::new(2, 2).unwrap(),
+        "guard-admission-test",
+    )
+    .unwrap();
+    let mut charges = 0;
+    let mut charged = || {
+        charges += 1;
+        Ok(charges)
+    };
+    let mut settlements = Vec::new();
+    let mut settle = |ticket: Option<i32>, _: Result<(), &TransportError>| {
+        settlements.extend(ticket);
+    };
+    let req = request();
+    let wide = invocation
+        .runtime()
+        .block_on(session.send_stage_guarded(
+            RankingStage::Wide,
+            &req,
+            &cx,
+            || Ok(CONSENT),
+            &mut charged,
+            &mut settle,
+        ))
+        .unwrap();
+    assert_eq!(wide.attempts, 2);
+    let refused = invocation
+        .runtime()
+        .block_on(session.send_stage_guarded(
+            RankingStage::Rerank,
+            &req,
+            &cx,
+            || Ok(CONSENT),
+            &mut charged,
+            &mut settle,
+        ))
+        .err()
+        .unwrap();
+    assert!(matches!(refused.kind, RetryErrorKind::Admission(_)));
+    assert_eq!(charges, 2);
+    assert_eq!(settlements, [1, 2]);
+    assert_eq!(refused.receipt.sent_attempts, 2);
+    server.finish(2);
+    assert!(invocation.shutdown());
+}
+
+#[test]
 fn revoked_native_retry_authorization_prevents_another_send() {
     let server = Server::new(&["429:0"], true);
     let client = server.client(true, "localhost", true);

@@ -294,8 +294,31 @@ impl<'a> RetrySession<'a> {
         stage: RankingStage,
         request: &Request,
         cx: &Cx,
-        mut authorize: impl FnMut() -> Result<NetworkConsent, ()>,
+        authorize: impl FnMut() -> Result<NetworkConsent, ()>,
         mut settled: impl FnMut(Result<(), &TransportError>),
+    ) -> Result<StageResponse, RetryError> {
+        self.send_stage_guarded(
+            stage,
+            request,
+            cx,
+            authorize,
+            || Ok(()),
+            |_, outcome| settled(outcome),
+        )
+        .await
+    }
+
+    /// Acquire any shared spending permit at the transport's last pre-send
+    /// callback, after local stage limits and request preparation succeeded.
+    /// A refused guard discards this local permit without recording a send.
+    pub(crate) async fn send_stage_guarded<T: Send>(
+        &mut self,
+        stage: RankingStage,
+        request: &Request,
+        cx: &Cx,
+        mut authorize: impl FnMut() -> Result<NetworkConsent, ()>,
+        mut guard: impl FnMut() -> Result<T, ()> + Send,
+        mut settled: impl FnMut(Option<T>, Result<(), &TransportError>),
     ) -> Result<StageResponse, RetryError> {
         if stage == RankingStage::Rerank
             && self
@@ -332,8 +355,20 @@ impl<'a> RetrySession<'a> {
                 permit: Some(permit),
                 sent: None,
             };
+            let mut ticket = None;
+            let mut guard_refused = false;
             let result = {
-                let mut on_start = || flight.start();
+                let mut on_start = || {
+                    ticket = Some(guard().map_err(|()| {
+                        guard_refused = true;
+                        TransportError {
+                            kind: TransportErrorKind::Protocol,
+                            http_attempt_started: false,
+                            retry_after: RetryAfter::Absent,
+                        }
+                    })?);
+                    flight.start()
+                };
                 self.client
                     .send_stage_accounted(
                         stage,
@@ -351,8 +386,11 @@ impl<'a> RetrySession<'a> {
                 result.as_ref().err(),
             );
             drop(flight);
-            settled(result.as_ref().map(|_| ()));
+            settled(ticket, result.as_ref().map(|_| ()));
             accounting.map_err(|_| self.error(RetryErrorKind::Accounting, last_transport))?;
+            if guard_refused {
+                return Err(self.error(RetryErrorKind::PolicyChanged, last_transport));
+            }
             match result {
                 Ok(response) => {
                     let model = ModelObservation {
