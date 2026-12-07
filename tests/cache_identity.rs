@@ -273,8 +273,7 @@ impl Workspace {
             ..Default::default()
         }
     }
-    /// Rank with the persistent cache; returns whether it was a cache hit.
-    fn rank(&self, provider: &CountingProvider, source: SourceOptions) -> bool {
+    fn run(&self, provider: &dyn JevTransport, source: SourceOptions) -> Value {
         let flags = EffectFlags {
             offline: false,
             allow_network: false,
@@ -320,9 +319,14 @@ impl Workspace {
         let document = invocation
             .runtime()
             .block_on(async { execute_pipeline(&invocation, &cx, args, Some(provider)).await })
-            .expect("ranked");
+            .expect("pipeline document");
         assert!(invocation.shutdown(), "owned runtime must shut down");
-        let value = document.as_value().clone();
+        document.as_value().clone()
+    }
+
+    /// Rank with the persistent cache; returns whether it was a cache hit.
+    fn rank(&self, provider: &CountingProvider, source: SourceOptions) -> bool {
+        let value = self.run(provider, source);
         assert_eq!(value["decision"], "ranked", "{value}");
         value["cache"]["hit"] == true
     }
@@ -365,4 +369,84 @@ fn native_forks_of_one_session_never_share_a_cached_answer() {
     // Same session ID and request bytes, a different active leaf.
     assert!(!w.rank(&provider, w.native("fork-b", "leaf-b")));
     assert_eq!(provider.served.load(Ordering::SeqCst), 4);
+}
+
+/// Installs a successor in the real coordinator between the chosen stage's
+/// send and its retryable reply. The first attempt was already charged.
+struct ReplacedOwner {
+    cache: PathBuf,
+    fail_stage: &'static str,
+    failed_attempts: AtomicUsize,
+    successful: CountingProvider,
+}
+
+impl JevTransport for ReplacedOwner {
+    fn send<'a>(
+        &'a self,
+        request: &'a Request,
+        credential: Option<&'a OriginScopedCredential>,
+        consent: NetworkConsent,
+        cx: &'a Cx,
+        clock: &'a EntryClock,
+    ) -> TransportFuture<'a> {
+        let stage = if request.questions().contains_key("which") {
+            "wide"
+        } else {
+            "rerank"
+        };
+        if stage != self.fail_stage {
+            return self
+                .successful
+                .send(request, credential, consent, cx, clock);
+        }
+        let count = self.failed_attempts.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(count, 0, "the former owner sent a paid retry");
+        let db = rusqlite::Connection::open(&self.cache).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE sr_coordination_leases SET fencing_generation=fencing_generation+1,
+                 owner_token=randomblob(16) WHERE is_completed=0",
+                [],
+            )
+            .unwrap(),
+            1,
+        );
+        Box::pin(async {
+            Err(TransportError {
+                kind: TransportErrorKind::HttpStatus(503),
+                http_attempt_started: true,
+                retry_after: RetryAfter::Absent,
+            })
+        })
+    }
+}
+
+#[test]
+fn superseded_owner_cannot_retry_either_paid_provider_stage() {
+    for (stage, expected_attempts) in [("wide", 1), ("rerank", 2)] {
+        let fixture = Workspace::new();
+        let provider = ReplacedOwner {
+            cache: fixture.cache().join("cache.sqlite3"),
+            fail_stage: stage,
+            failed_attempts: AtomicUsize::default(),
+            successful: CountingProvider::default(),
+        };
+        let output = fixture.run(&provider, fixture.native("session", "leaf"));
+        assert_eq!(output["decision"], "unavailable", "{output}");
+        assert_eq!(output["error"]["kind"], "timeout", "{output}");
+        assert_eq!(
+            output["usage"]["http_attempts"], expected_attempts,
+            "{output}"
+        );
+        assert_eq!(provider.failed_attempts.load(Ordering::SeqCst), 1);
+        let db = rusqlite::Connection::open(&provider.cache).unwrap();
+        let (generation, completed): (i64, bool) = db
+            .query_row(
+                "SELECT fencing_generation, is_completed FROM sr_coordination_leases",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((generation, completed), (2, false));
+    }
 }

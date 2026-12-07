@@ -4234,6 +4234,7 @@ async fn rank_once(
                 &gate,
                 allowance_paths.as_ref(),
                 progress.source_fence.as_ref(),
+                progress.lease.as_ref(),
                 &mut progress.metrics,
                 invocation,
                 cx,
@@ -4529,17 +4530,6 @@ async fn rank_once(
                     "Trace continuation requires exact cached evaluation evidence",
                 ));
             }
-            // The wide answer is held for one atomic publication (sr-ron8), so
-            // no fenced write has proven this leader current yet. A superseded
-            // leader must not pay for a rerank it can no longer publish.
-            if let Some((leases, leader)) = progress.lease.as_ref()
-                && !persistent::still_leads(invocation, cx, leases, leader)
-            {
-                return Err(failure(
-                    ErrorKind::Timeout,
-                    "Leader was superseded before its rerank; no result can be published",
-                ));
-            }
             let Some(active) = session.as_mut() else {
                 return Err(failure(
                     ErrorKind::CacheMiss,
@@ -4556,6 +4546,7 @@ async fn rank_once(
                 &gate,
                 allowance_paths.as_ref(),
                 progress.source_fence.as_ref(),
+                progress.lease.as_ref(),
                 &mut progress.metrics,
                 invocation,
                 cx,
@@ -5889,6 +5880,7 @@ async fn provider_stage(
     gate: &EffectGate,
     allowance: Option<&crate::allowance::AllowancePaths>,
     source: Option<&crate::context::freshness::SourceFence>,
+    lease: Option<&(PathBuf, LeaderContext)>,
     metrics: &mut ExecutionMetrics,
     invocation: &ProcessInvocation,
     cx: &Cx,
@@ -5931,6 +5923,17 @@ async fn provider_stage(
                                     "The transcript admission check exceeded the invocation deadline",
                                 ),
                             })?;
+                        }
+                        // A successor can take over while an attempt is in flight
+                        // or sleeping for Retry-After. Check every admission before
+                        // charging a retry for a result we can no longer publish.
+                        if let Some((path, leader)) = lease
+                            && !persistent::still_leads(invocation, cx, path, leader)
+                        {
+                            return Err(failure(
+                                ErrorKind::Timeout,
+                                "Leader was superseded before its provider attempt",
+                            ));
                         }
                         // The breaker refuses before the allowance charges: a
                         // cooldown refusal costs nothing.
