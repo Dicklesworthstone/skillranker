@@ -11,7 +11,8 @@ use skillranker::cache::{
 };
 use skillranker::identity::{HarnessId, SessionId};
 use skillranker::jev::codec::Usage;
-use skillranker::runtime::ProcessInvocation;
+use skillranker::limits::DurationMillis;
+use skillranker::runtime::{EntryClock, ProcessInvocation};
 use skillranker::storage::{
     CACHE_FILE, CacheAccess, CacheLocation, CacheOpen, CacheStore, open_cache,
 };
@@ -173,6 +174,36 @@ fn entry(stage: RequestStage) -> CachedResponseEntry {
             output_tokens: 3,
         },
         attempt_id: None,
+    }
+}
+
+#[test]
+fn acquired_and_refreshed_leases_cover_the_owners_remaining_work_budget() {
+    let path = private_tree("owner-budget");
+    let mut store = open(&path);
+    for (budget, refresh) in [(30_000, false), (3_000, true)] {
+        let clock = EntryClock::capture_with(
+            DurationMillis::new("owner", budget, 30_000).unwrap(),
+            DurationMillis::new("cleanup", 200, 30_000).unwrap(),
+        )
+        .unwrap();
+        let invocation = ProcessInvocation::from_clock(clock).unwrap();
+        let cx = invocation.request_cx().unwrap();
+        let before = clock.remaining_before_cleanup().as_millis();
+        let (owned, acquisition) = store.acquire_lease(&invocation, &cx, KEY, refresh).unwrap();
+        let after = clock.remaining_before_cleanup().as_millis();
+        let leader = leading(acquisition);
+        let (owned, record) = owned.lease(&invocation, &cx, KEY).unwrap();
+        let record = record.unwrap();
+        let ttl = record.expires_at_unix_ms - record.acquired_at_unix_ms;
+        assert!(
+            (after..=before).contains(&ttl),
+            "owner budget {after}..={before}, lease {ttl}"
+        );
+        let (completed, result) = owned.complete_lease(&invocation, &cx, leader).unwrap();
+        assert_eq!(result, PublishOutcome::Published);
+        assert!(invocation.shutdown());
+        store = completed;
     }
 }
 

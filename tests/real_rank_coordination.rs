@@ -363,7 +363,7 @@ fn ordinary_two_consumer_success_incurs_one_pair_and_subsequent_exact_offline_re
 ///
 /// 600ms dies in local inspection when the suite runs in parallel, before a
 /// usage envelope exists. 3.2s still ends before the leader's 4s provider
-/// hold and the 5s lease, so the follower cannot take over or see that answer.
+/// hold and its 10s invocation deadline, so the follower cannot take over or see that answer.
 /// The test then requires the coordination timeout, not the inspection one.
 const FOLLOWER_TIMEOUT_MS: u64 = 3_200;
 
@@ -373,7 +373,7 @@ const FOLLOWER_TIMEOUT_MS: u64 = 3_200;
 /// or the wait finished but runtime shutdown could not fit the 200 ms reserve, so the CLI
 /// replaced the document with its minimal cleanup receipt. Neither proves anything about
 /// coordination, so the attempt is retried, as sr-5n0b does for starved runtime construction.
-/// The budget cannot widen instead: the 5 s lease and the leader's 4 s provider hold bound it.
+/// The follower's budget must remain shorter than the leader's 4 s provider hold.
 const STARVED_FOLLOWER_ATTEMPTS: usize = 6;
 
 /// Follower messages that report host starvation rather than a coordination outcome.
@@ -402,7 +402,7 @@ fn follower_scenario_reached_coordination() -> bool {
     let f = Fixture::new(CONSENT);
     f.claude_session("session-coord-2", TASK);
     let marker = f.root.join("follower-wide-started");
-    // Longer than the follower's whole budget, shorter than the 5s lease.
+    // Longer than the follower's whole budget, shorter than the leader's work budget.
     let provider = Provider::start(
         &f,
         "slow-wide+write-on-wide",

@@ -881,8 +881,15 @@ impl CacheStore {
         key: crate::cache::CoordinationKey,
         force_refresh: bool,
     ) -> Result<(Self, crate::cache::LeaseAcquisition), StoreError> {
+        let clock = invocation.clock();
         self.lease_transaction(invocation, cx, move |tx| {
-            let policy = crate::cache::CoordinationPolicy::default();
+            // A live owner must be able to publish throughout its work budget.
+            // Sample after lock admission so contention cannot extend the lease.
+            let lease_ttl_ms = clock.remaining_before_cleanup().as_millis();
+            if lease_ttl_ms == 0 {
+                return Err(StoreError::Cancelled);
+            }
+            let policy = crate::cache::CoordinationPolicy { lease_ttl_ms };
             if force_refresh {
                 crate::cache::SqliteLeaseCoordinator::force_reacquire_in_transaction(
                     tx,

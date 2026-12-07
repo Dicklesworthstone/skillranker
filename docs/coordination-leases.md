@@ -28,6 +28,9 @@ exact session/request namespace
 
 A cache-missing completed lease can be reacquired with a new fencing generation.
 A concurrent refresh follows the active owner rather than preempting it.
+A new owner's lease lasts for its remaining invocation work budget, measured
+after it obtains the database lock. This lets a longer interactive ranking finish
+and bounds recovery time when a shorter invocation exits unexpectedly.
 A follower reaching its work deadline sends no provider attempt and returns
 unavailable. Optional storage failures have distinct warnings; they do not
 establish that an active leader exists.
