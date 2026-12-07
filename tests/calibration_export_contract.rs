@@ -251,6 +251,73 @@ fn calibration_export_round_trips_small_large_and_roster_clamped_shortlists() {
 }
 
 #[test]
+fn calibration_export_requires_compatible_inference_across_the_cohort() {
+    use skillranker::jev::codec::{Request, RequestFormat};
+
+    let mut mixed = cohort();
+    let replay = &mut mixed.replays[4];
+    replay.manifest.model = Some("another-model".into());
+    for stage in &mut replay.frozen_inputs.as_mut().unwrap().stages {
+        stage.request_json = stage.request_json.replace("jev-latest", "another-model");
+        stage.wire_request_json = stage
+            .wire_request_json
+            .replace("jev-latest", "another-model");
+    }
+    reseal(replay);
+    assert!(
+        prepare(&mixed)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("requested models")
+    );
+
+    let mut mixed = cohort();
+    let replay = &mut mixed.replays[4];
+    let frozen = replay.frozen_inputs.as_mut().unwrap();
+    frozen.provider = "cloudflare".into();
+    for stage in &mut frozen.stages {
+        stage.request_format = "cloudflare".into();
+        let request = Request::from_json(stage.request_json.as_bytes()).unwrap();
+        stage.wire_request_json =
+            String::from_utf8(request.to_wire_json(RequestFormat::Cloudflare).unwrap()).unwrap();
+    }
+    reseal(replay);
+    assert!(
+        prepare(&mixed)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("mixes providers")
+    );
+
+    // Consistent stage-specific routing is compatible. A single provider alias
+    // silently changing the rerank model between cases is a different policy.
+    let mut routed = cohort();
+    for replay in &mut routed.replays {
+        let rerank = &mut replay.frozen_inputs.as_mut().unwrap().stages[1];
+        let answer = rerank.response_json.as_mut().unwrap();
+        *answer = answer.replace("jev-latest", "rerank-001");
+        reseal(replay);
+    }
+    prepare(&routed).unwrap();
+    let replay = &mut routed.replays[4];
+    let answer = replay.frozen_inputs.as_mut().unwrap().stages[1]
+        .response_json
+        .as_mut()
+        .unwrap();
+    *answer = answer.replace("rerank-001", "rerank-002");
+    reseal(replay);
+    assert!(
+        prepare(&routed)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("mixes returned models")
+    );
+}
+
+#[test]
 fn calibration_export_rejects_mixed_shortlist_policies_even_with_identical_options() {
     let mut mixed = cohort_with_shortlist(Some(32), 3);
     mixed.replays[4].local_evidence.scoring_profile.shortlist_m = Some(3);

@@ -278,6 +278,58 @@ fn observed_live_frame(
     Ok(record)
 }
 
+/// The numeric artifact cannot distinguish the inference system that produced
+/// each probability. Check its identity while the frozen requests and answers
+/// are still present. A missing stage supplies no model observation.
+#[derive(Default)]
+struct InferenceBaseline {
+    request: Option<(String, String)>,
+    returned_models: BTreeMap<String, String>,
+}
+
+impl InferenceBaseline {
+    fn observe(&mut self, replay: &ReplayCase) -> Result<(), EvaluationError> {
+        let frozen = replay
+            .frozen_inputs
+            .as_ref()
+            .ok_or_else(|| invalid("calibration requires frozen inference inputs"))?;
+        if frozen.stages.is_empty() {
+            return Ok(());
+        }
+        let model = replay
+            .manifest
+            .model
+            .as_ref()
+            .ok_or_else(|| invalid("calibration stage is missing its requested model"))?;
+        let request = (frozen.provider.clone(), model.clone());
+        if self.request.get_or_insert(request.clone()) != &request {
+            return Err(invalid(
+                "calibration replay evidence mixes providers or requested models",
+            ));
+        }
+        #[derive(Deserialize)]
+        struct ResponseModel {
+            model: String,
+        }
+        for stage in &frozen.stages {
+            if let Some(answer) = &stage.response_json {
+                let response: ResponseModel = serde_json::from_str(answer)
+                    .map_err(|_| invalid("calibration response lacks its model identity"))?;
+                if self
+                    .returned_models
+                    .insert(stage.stage.clone(), response.model.clone())
+                    .is_some_and(|observed| observed != response.model)
+                {
+                    return Err(invalid(
+                        "calibration replay evidence mixes returned models for the same stage",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Prepare the complete declared cohort without selecting a policy or scoring
 /// holdout outcomes. Replay bodies are consumed one at a time, retaining only
 /// bounded numerical cases rather than the whole collection of provider bodies.
@@ -302,6 +354,7 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
 
     let mut extracted = BTreeMap::new();
     let mut recorded_events = BTreeSet::new();
+    let mut inference = InferenceBaseline::default();
     let mut baseline_policy = None;
     let mut baseline_prior_snapshot = None;
     let mut total = 0;
@@ -348,6 +401,7 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
             &row.record
         };
         let case = calibration_case_from_replay(record, label, row.near_miss, &replay)?;
+        inference.observe(&replay)?;
         let profile = &replay.local_evidence.scoring_profile;
         let policy = ManagedRankingPolicy {
             gate_threshold: profile.gate_threshold,
