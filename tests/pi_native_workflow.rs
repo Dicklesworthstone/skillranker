@@ -320,7 +320,7 @@ fn native_skill_command_resolves_offline_without_promoting_skill_body_directives
     let capabilities = fixture.ok(&["capabilities", "--json"]);
     assert_eq!(
         capabilities["native_transcript_inputs"]["pi_agent_rust"]["source_contract"],
-        "jsonl-v3-2"
+        "jsonl-v3-3"
     );
 }
 
@@ -514,7 +514,7 @@ fn native_rank_and_observe_share_isolated_identity_and_idempotent_complete_snaps
     assert_eq!(state, "loaded");
     assert!(key.starts_with("native:pi-v1:"));
     assert!(key.contains("pi_agent_rust"));
-    assert!(key.contains("jsonl-v3-2"));
+    assert!(key.contains("jsonl-v3-3"));
     // Native call time predates every emitted ranking in this fixture.
     assert!(attributed.is_none());
 
@@ -561,6 +561,34 @@ fn native_rank_and_observe_share_isolated_identity_and_idempotent_complete_snaps
     assert_eq!(claude["decision"], "explicit");
     assert_eq!(claude["event_id"], "request");
     assert_eq!(fixture.counts(), (3, 1, 1));
+}
+
+#[test]
+fn observing_pi_orphans_cannot_credit_a_named_skill_load() {
+    let fixture = Fixture::new();
+    let mut rows = fixture.read_rows("skill output", false);
+    // Use a direct roster-bound tool name: the resolver can identify this
+    // skill even without a file path or invocation arguments on the result.
+    rows[1]["message"]["content"][0]["name"] = json!("rust-review");
+    rows[2]["message"]["toolName"] = json!("rust-review");
+    let mut orphan = rows[2].clone();
+    orphan["id"] = json!("orphan");
+    orphan["parentId"] = json!("request");
+    orphan["message"]["toolCallId"] = json!("missing-call");
+    rows[1]["parentId"] = json!("orphan");
+    rows.insert(1, orphan);
+    fixture.transcript(None, &rows);
+    for _ in 0..2 {
+        fixture.observe(&[]);
+        let connection = fixture.connection();
+        let mut query = connection.prepare(
+            "SELECT evidence_state, attributed_event_id FROM observations ORDER BY evidence_state"
+        ).unwrap();
+        let evidence: Vec<(String, Option<String>)> = query.query_map([], |row|
+            Ok((row.get(0)?, row.get(1)?))
+        ).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(evidence, vec![("attempted".into(), None), ("loaded".into(), None)]);
+    }
 }
 
 #[test]

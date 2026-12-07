@@ -138,13 +138,14 @@ that the native tool ran twice or that lifetime observation totals are unique
 native executions.
 
 This is adapter-derived provenance under native adapter `pi_agent_rust`, version
-`jsonl-v3-2`; it is not a Pi-authored branch label. Session identity and workspace
+`jsonl-v3-3`; it is not a Pi-authored branch label. Session identity and workspace
 remain independent parts of the durable identity. An arbitrary `--branch` value
 cannot repair missing source proof.
 
-Earlier contract-version rows remain historical. The version-2 parser uses its
-own native observation and session namespace so earlier interpretations of
-expanded user text cannot be reused as current selection or loaded-state proof.
+Earlier contract-version rows remain historical. The version-3 parser uses its
+own native observation and session namespace. This prevents earlier
+interpretations of expanded user text or unpaired tool results from being
+reused as current selection or loaded-state proof.
 
 `PiSnapshot.attribution_complete` is false for a byte/record window or incomplete
 final line. Such snapshots carry no derived branch ID. Callers must refuse native
@@ -191,7 +192,9 @@ names are invalid. A later receipt cannot repair a conflicting call identity.
 Deterministic fragment IDs expand a multi-block record into one chain; its final
 fragment retains the native entry ID so child records continue to name the
 native parent. Duplicate normalized IDs remain an error. Tool results lacking a
-retained invocation expose an incomplete-tool flag.
+retained invocation expose an incomplete-tool flag and retain their output with
+unknown status. They cannot confirm a skill load. Other uniquely paired calls
+on that path still contribute their own evidence.
 
 An included `bashExecution` becomes a combined tool invocation/result with its
 exit status. `excludeFromContext: true` omits the command and output entirely.

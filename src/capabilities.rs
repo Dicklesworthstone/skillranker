@@ -181,7 +181,7 @@ pub fn registry() -> Value {
             "pi_agent_rust": {
                 "implemented": cfg!(unix),
                 "format": "jsonl-v3",
-                "source_contract": "jsonl-v3-2",
+                "source_contract": "jsonl-v3-3",
                 "commands": ["rank", "observe"],
                 "requires": ["explicit-transcript", "exact-workspace", "explicit-roster", "configured-roster-roots", "complete-branch-attribution"],
                 "visibility": "supplied-file-backed-roster",

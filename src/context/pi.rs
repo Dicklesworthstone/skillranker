@@ -29,8 +29,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
 pub const HARNESS_ID: &str = "pi_agent_rust";
-pub const CONTRACT_VERSION: &str = "jsonl-v3-2";
-pub const PARSER_VERSION: u32 = 2;
+pub const CONTRACT_VERSION: &str = "jsonl-v3-3";
+pub const PARSER_VERSION: u32 = 3;
 
 /// Persisted native IDs must not collide with another harness using the same
 /// opaque session name. Rank and observe share this framing; source event IDs
@@ -507,26 +507,7 @@ fn parse_window(
         attachments_omitted: current_attachment.is_some(),
         essential_attachment_missing: current_attachment.copied().unwrap_or(false),
     };
-    let mut pending = BTreeMap::new();
-    let mut missing_tool_counterpart = false;
-    for event in &events {
-        if event.kind == EventKind::Compaction {
-            pending.clear();
-        }
-        if let Some(tool) = &event.tool
-            && let Some(call) = &tool.call_id
-        {
-            match event.kind {
-                EventKind::ToolInvocation => {
-                    missing_tool_counterpart |= pending.insert(call, tool.name.as_str()).is_some();
-                }
-                EventKind::ToolResult => {
-                    missing_tool_counterpart |= pending.remove(call) != Some(tool.name.as_str());
-                }
-                _ => {}
-            }
-        }
-    }
+    let missing_tool_counterpart = mark_unpaired_results(&mut events);
     let context = NormalizedContext {
         schema_version: 1,
         harness: HarnessId::new(HARNESS_ID).expect("fixed harness ID"),
@@ -570,6 +551,45 @@ fn parse_window(
         missing_tool_counterpart,
         attribution_complete,
     })
+}
+
+/// A result can appear on the selected Pi path after its invocation was
+/// discarded by compaction or rewind. Keep its output for context, but only a
+/// unique preceding invocation can establish that a named skill was loaded.
+fn mark_unpaired_results(events: &mut [NormalizedEvent]) -> bool {
+    use std::collections::btree_map::Entry;
+    let mut calls = BTreeMap::new();
+    let mut missing = false;
+    for event in events {
+        if event.kind == EventKind::Compaction {
+            calls.clear();
+        }
+        let Some(tool) = &mut event.tool else { continue };
+        let Some(call) = &tool.call_id else { continue };
+        match event.kind {
+            EventKind::ToolInvocation => match calls.entry(call) {
+                Entry::Vacant(slot) => {
+                    slot.insert(tool.result.is_none().then_some(tool.name.as_str()));
+                }
+                Entry::Occupied(mut slot) => {
+                    // Reusing an ID cannot make either invocation unique.
+                    slot.insert(None);
+                    missing = true;
+                }
+            },
+            EventKind::ToolResult => {
+                // Keep consumed and orphaned keys until the next epoch. A
+                // second receipt cannot supply a missing invocation.
+                let expected = calls.entry(call).or_default().take();
+                if expected != Some(tool.name.as_str()) {
+                    missing = true;
+                    tool.status = ToolStatus::Unknown;
+                }
+            }
+            _ => {}
+        }
+    }
+    missing
 }
 
 fn validate_graph(
