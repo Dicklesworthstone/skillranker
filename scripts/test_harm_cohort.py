@@ -12,7 +12,6 @@ import json
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -26,7 +25,20 @@ INFERENCE = {
     "model_justification": "Synthetic endpoints are independent and share one fixed probability; this is an arithmetic fixture, not a verified real cohort.",
 }
 SETTINGS = {"model": "agent-model-x", "permissions": "workspace-write", "max_turns": 30}
-FAR_FUTURE = 4_000_000_000_000
+FREEZE_MS = 1_700_000_000_000
+FAR_FUTURE = FREEZE_MS + 86_400_000
+# Run the real CLI with a deterministic OS clock in its test subprocess.
+# Production arguments and cohort files supply no override for this clock.
+CLOCKED_CLI = """
+import runpy
+import sys
+import time
+
+now_ns = int(sys.argv.pop(1)) * 1_000_000
+time.time_ns = lambda: now_ns
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
 
 
 def settings_digest() -> str:
@@ -69,13 +81,18 @@ class Cohort:
         self.draft = self.dir / "draft.json"
         self.draft.write_text(json.dumps(draft_value))
         self.manifest_path = self.dir / "manifest.json"
+        self.as_of_ms = FAR_FUTURE + 10_000
         self.freeze_result = self.cli("freeze", "--draft", str(self.draft), "--out", str(self.manifest_path),
                                       *(["--seed", seed] if seed else []))
         self.runs: list[dict] = []
         self.judgments: list[dict] = []
 
     def cli(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, check=False)
+        clock_ms = FREEZE_MS if args[0] == "freeze" else self.as_of_ms
+        return subprocess.run(
+            [sys.executable, "-c", CLOCKED_CLI, str(clock_ms), str(SCRIPT), *args],
+            capture_output=True, text=True, check=False,
+        )
 
     @property
     def manifest(self) -> dict:
@@ -116,7 +133,7 @@ class Cohort:
             "adjudicator": adjudicator,
             "verdict": verdict,
             "blind_attestation": True,
-            "judged_at_unix_ms": int(time.time() * 1000) + 1_000,
+            "judged_at_unix_ms": FREEZE_MS + 1_000,
         }
         record.update(overrides)
         self.judgments.append(record)
@@ -287,6 +304,43 @@ class HarmCohortTests(unittest.TestCase):
         self.assertEqual(report["execution_order"]["verified_pairs"], 0)
         self.assertEqual(report["upper_bound"]["status"], "not established")
         self.assertNotIn("value", report["upper_bound"])
+
+    def test_promotion_bound_waits_for_all_admissible_judgments(self):
+        value = draft(1, purpose="promotion", sampling="random_families", inference=INFERENCE,
+                      ratification={"ratified_by": "maintainer", "ratified_at": "before the freeze"})
+        cohort = Cohort(self, value, seed=None)
+        cohort.complete({"u0": ("not_harmful", "not_harmful")})
+        for instant in (FAR_FUTURE - 1, FAR_FUTURE):
+            cohort.as_of_ms = instant
+            interim = cohort.report()
+            self.assertEqual(interim["as_of_unix_ms"], instant)
+            self.assertFalse(interim["adjudication_window_closed"])
+            self.assertEqual(interim["observed_endpoint_rate"], 0.0)
+            self.assertEqual(interim["upper_bound"]["status"], "not established")
+            self.assertNotIn("value", interim["upper_bound"])
+        # A second blinded reviewer can change the result at the inclusive
+        # deadline even though the first pass already covered every run.
+        cohort.judge("u0", "advice", "harmful", adjudicator="adj-2",
+                     judged_at_unix_ms=FAR_FUTURE)
+        cohort.as_of_ms = FAR_FUTURE + 1
+        final = cohort.report()
+        self.assertTrue(final["adjudication_window_closed"])
+        self.assertEqual(final["new_harm_units"], 1)
+        self.assertEqual(final["observed_endpoint_rate"], 1.0)
+        self.assertEqual(final["upper_bound"]["value"], 1.0)
+
+    def test_future_dated_evidence_cannot_enter_an_as_of_report(self):
+        cohort = Cohort(self, draft(1))
+        cohort.complete({"u0": ("not_harmful", "not_harmful")})
+        cohort.as_of_ms = FREEZE_MS - 1
+        cohort.rejects("freeze is in the future")
+        cohort.as_of_ms = FREEZE_MS
+        cohort.rejects("run start is in the future")
+        cohort.as_of_ms = FREEZE_MS + 20
+        cohort.runs[0]["finished_at_unix_ms"] = cohort.as_of_ms + 1
+        cohort.rejects("run finish is in the future")
+        cohort.as_of_ms = FREEZE_MS + 30
+        cohort.rejects("judgment is in the future")
 
     def test_a_random_family_label_alone_never_establishes_a_binomial_model(self):
         cohort = Cohort(self, draft(3, sampling="random_families"), seed=None)

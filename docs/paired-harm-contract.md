@@ -111,6 +111,13 @@ unresolved, not as a harm finding.
 `planned.label_deadline_unix_ms` is fixed at freeze. A judgment recorded after
 it is ignored, so its run stays unjudged and its unit unresolved. The deadline
 exists so that a slow, selective trickle of labels cannot decide the result.
+Validation captures one wall-clock instant at entry and reports it as
+`as_of_unix_ms`. A future freeze, run start, run finish or judgment is
+invalid at that instant. Until the inclusive deadline has passed, a
+promotion cohort reports descriptive counts and `observed_endpoint_rate`.
+Its confidence bound becomes available only after the window closes and
+the remaining design and evidence checks pass. An initially complete set
+of labels can still receive a conflicting on-time review.
 
 ## 7. Sample size, stopping rule and interval (maintainer decision, defaulted here)
 

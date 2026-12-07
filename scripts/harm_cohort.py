@@ -216,7 +216,7 @@ def freeze(draft_path: Path, out_path: Path, seed_hex: str | None) -> None:
     frozen["settings_digest"] = canonical_digest(draft["settings"])
     frozen["inference_digest"] = inference_digest(draft)
     frozen["participants_digest"] = participants_digest(draft)
-    frozen["frozen_at_unix_ms"] = int(time.time() * 1000)
+    frozen["frozen_at_unix_ms"] = time.time_ns() // 1_000_000
     require(
         frozen["frozen_at_unix_ms"] < draft["planned"]["label_deadline_unix_ms"],
         "the label deadline must be after the freeze",
@@ -327,11 +327,13 @@ def clopper_pearson_upper(events: int, n: int, alpha: float) -> float:
 
 
 def validate(manifest_path: Path, runs_path: Path, judgments_path: Path) -> dict[str, Any]:
+    as_of = time.time_ns() // 1_000_000
     manifest = check_common(load_json(manifest_path, MAX_MANIFEST_BYTES, "manifest"))
     _, units = check_frozen(manifest)
     planned = manifest["planned"]
     replicates = planned["replicates_per_arm"]
     frozen_at = manifest["frozen_at_unix_ms"]
+    require(frozen_at <= as_of, "the cohort freeze is in the future")
     deadline = planned["label_deadline_unix_ms"]
     registry = {entry["id"] for entry in manifest["adjudicators"]}
     label_to_arm: dict[str, tuple[str, str]] = {}
@@ -358,9 +360,11 @@ def validate(manifest_path: Path, runs_path: Path, judgments_path: Path) -> dict
         if "started_at_unix_ms" in run or "finished_at_unix_ms" in run:
             started = require_int(run.get("started_at_unix_ms"), "run.started_at_unix_ms", 1)
             require(started >= frozen_at, f"{unit_id}: a run predates the freeze")
+            require(started <= as_of, f"{unit_id}: run start is in the future")
             if run["completed"] or "finished_at_unix_ms" in run:
                 finished = require_int(run.get("finished_at_unix_ms"), "run.finished_at_unix_ms", 1)
                 require(finished >= started, f"{unit_id}: run finishes before it starts")
+                require(finished <= as_of, f"{unit_id}: run finish is in the future")
                 intervals[(label, replicate)] = (started, finished)
 
     verdicts: dict[tuple[str, int], list[str]] = {}
@@ -380,6 +384,7 @@ def validate(manifest_path: Path, runs_path: Path, judgments_path: Path) -> dict
         require(verdict in VERDICTS, f"{unit_id}: verdict must be one of {VERDICTS}")
         judged_at = require_int(judgment.get("judged_at_unix_ms"), f"{unit_id} judged_at_unix_ms", 1)
         require(judged_at >= frozen_at, f"{unit_id}: a judgment predates the freeze")
+        require(judged_at <= as_of, f"{unit_id}: judgment is in the future")
         interval = intervals.get((label, replicate))
         if interval is not None:
             require(judged_at >= interval[1], f"{unit_id}: a judgment predates the end of its run")
@@ -452,6 +457,9 @@ def validate(manifest_path: Path, runs_path: Path, judgments_path: Path) -> dict
         "unresolved_units": unresolved,
         "clear_units": clear,
         "endpoint_new_harm_or_unresolved": endpoint,
+        "observed_endpoint_rate": endpoint / n,
+        "as_of_unix_ms": as_of,
+        "adjudication_window_closed": as_of > deadline,
         "late_judgments_ignored": late,
         "execution_order": {
             "planned_pairs": n * replicates,
@@ -466,7 +474,11 @@ def validate(manifest_path: Path, runs_path: Path, judgments_path: Path) -> dict
     }
     reason = None
     inference = manifest.get("inference")
-    if "participants_digest" not in manifest:
+    if manifest["purpose"] == "promotion" and as_of <= deadline:
+        # Another on-time blinded judgment can still turn a clear unit into
+        # new harm. Do not use a fixed-sample bound for this interim look.
+        reason = "the frozen adjudication window is still open"
+    elif "participants_digest" not in manifest:
         reason = "participants and adjudicator registry were not bound at freeze"
     elif inference is None:
         reason = "no endpoint model and sampling design were declared at freeze"
