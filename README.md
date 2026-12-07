@@ -357,7 +357,7 @@ schemas, and optional features available in the installed build.
 | `sr replay FILE` | Recompute a historical case offline | `sr replay scratch/case.json --compare-policy scratch/candidate.toml` |
 | `sr hook claude` | Handle the Claude prompt-hook protocol | `sr hook claude --shadow` |
 | `sr roster --json` | Inspect visibility, overrides, records, and exclusions | `sr roster --json` |
-| `sr roster --export-manifest FILE --harness NAME` | Prepare a file-backed roster for Codex or Pi from the configured roots | `sr roster --export-manifest codex-roster.json --harness codex` |
+| `sr roster --export-manifest FILE --harness NAME` | Prepare a file-backed inventory for the context's exact harness from configured roots | `sr roster --export-manifest codex-roster.json --harness codex` |
 | `sr roster --snapshot FILE` | Export a bounded private snapshot for later comparison | `sr roster --snapshot scratch/roster-snapshot.json` |
 | `sr roster --diff FILE` | Compare fresh discovery with a saved roster snapshot | `sr roster --diff scratch/roster-snapshot.json` |
 | `sr doctor --json` | Inspect local configuration and readiness | `sr doctor --json` |
@@ -1148,14 +1148,21 @@ of an already opened directory are deduplicated. Reading a custom root does not
 prove that the harness can invoke its skills: `sr rank` can suggest them, but
 always reports them as
 `"visibility": "unverified"`. This local file layout does not establish native
-harness integration or a complete inventory. Without configured roots, a session
-from another harness needs an explicit `--roster FILE`.
+harness integration or a complete inventory. Other harnesses require configured
+roots even when an explicit `--roster FILE` selects their inventory.
 
-For manual Codex and Pi sessions, `sr roster --export-manifest FILE --harness NAME`
-creates an owner-only `sr.roster.v1` file for `rank --roster` and `observe --roster`.
-Use `codex` or `pi_agent_rust` and configure the session’s skill roots first.
-Repeat `--include-skill NAME` to export just the named invocations. An absent
-requested name fails the export. Review the inventory against the session before use.
+`sr roster --export-manifest FILE --harness NAME` creates an owner-only
+`sr.roster.v1` file for `rank --roster` and `observe --roster`. Configure the
+session's skill roots first, then use the exact `harness` from its normalized
+context, such as `omp`, `grok`, or a custom adapter ID. Manual native inputs use
+`codex` or `pi_agent_rust`. Repeat `--include-skill NAME` to export just the named
+invocations; an absent requested name fails the export. The manifest replaces
+candidate enumeration while retaining the context's harness, root authorization,
+invocation restrictions, and unverified visibility. A foreign harness declaration
+or an implicit root from another harness is rejected. Review the inventory
+against the session before use; exporting it does not add a native adapter.
+`sr doctor --descriptions --roster FILE` inspects the same authorized inventory
+without needing a transcript.
 
 `sr roster --snapshot FILE` explicitly exports an owner-only snapshot, bounded
 to 32 MiB and 10,000 records, without implicitly overwriting an existing file.

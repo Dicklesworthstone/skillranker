@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 mod eval_rosters;
 mod roster_manifest;
 
-const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--exclude-skill NAME_OR_ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--json] [--limit N] [--cursor TOKEN]\n       sr roster --snapshot FILE | --diff FILE\n       sr roster --export-manifest FILE --harness codex|pi_agent_rust [--include-skill NAME ...]\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S] | --sample-manifest FILE] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--complete-stages] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--min-split-cases N] [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr tui --live (--context FILE | --transcript FILE --harness NAME) [--offline | --allow-network] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
+const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--exclude-skill NAME_OR_ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--json] [--limit N] [--cursor TOKEN]\n       sr roster --snapshot FILE | --diff FILE\n       sr roster --export-manifest FILE --harness NAME [--include-skill NAME ...]\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S] | --sample-manifest FILE] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--complete-stages] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--min-split-cases N] [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr tui --live (--context FILE | --transcript FILE --harness NAME) [--offline | --allow-network] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
 
 const EVAL_HELP: &str = "sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S] | --sample-manifest FILE] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--complete-stages] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--min-split-cases N] [--json | --table]\n\nEvaluate recorded or synthetic replay batches against local or comparison policies with bounded runtime and explicit accounting.\nWith --labels, score a labeled case frame against independent judgments, optionally over a stratified sample frozen before labels are joined.\nWith --sample-manifest FILE, reuse the ordered sample from an earlier JSON report or its sample_manifest object after checking the frame and seed. A rerun makes no new draw.\nWith --description-overlay FILE, compare digest-bound description edits against untouched files on the same judged cases, using fresh requests and the shared budget. Requires --online --allow-network --max-requests; no source files or production defaults are changed.\nWith --ranking-experiment multiview|passages, pair the default policy with bounded multi-view overflow retrieval or heading-selected rerank body excerpts. Requires --online --allow-network --max-requests. Failed attempts remain in the fixed judged cohort; incomplete pairs have no full-cohort loss delta. This evaluates one intervention without promoting it.\nWith --complete-stages, measure rerank even below the production gate within the same request and runtime caps. Production low-need decisions still abstain; incomplete measurements are reported separately. Requires --labels --online --max-requests and trusted network authorization.\nWith --save-replay-evidence FILE, retain canonical primary live cases as private frozen replay JSONL at a new path. This opt-in export contains redacted request and skill prose; the report identifies missing evidence and the archive digest. Variants are excluded.\nWith --replay-evidence and --calibration-output, join independently judged labels to frozen replay evidence and publish a private schema-4 calibration artifact. The destination must not exist. Preparation uses no provider, applies no policy, and does not evaluate holdout quality; preview the artifact with sr calibrate --evaluation FILE.\n";
 
@@ -388,7 +388,7 @@ fn command() -> Command {
                 .arg(
                     Arg::new("harness")
                         .long("harness")
-                        .value_parser(["codex", "pi_agent_rust"])
+                        .value_name("NAME")
                         .requires("export-manifest"),
                 )
                 .arg(
@@ -3473,26 +3473,14 @@ fn observe_owned(
     let home = std::env::var_os("HOME")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from);
-    let plan = if matches!(
-        normalized_context.harness.as_str(),
-        crate::context::pi::HARNESS_ID | crate::context::codex::HARNESS_ID
-    ) {
-        crate::roster::discovery::configured_roots_plan(
-            &workspace,
-            &normalized_context.harness,
-            crate::roster::Visibility::Verified {
-                contract_version: crate::pipeline::PROVISIONAL_CONFIGURED_CONTRACT.into(),
-            },
-            config.effective().roster_roots(),
-        )
-    } else if roster_file.is_none()
-        && normalized_context.harness.as_str() != crate::adapter::CLAUDE_CODE_ID
-    {
+    // A supplied inventory cannot change the context's harness or authorize
+    // another harness's implicit directories. Match ranking's source plan.
+    let plan = if normalized_context.harness.as_str() != crate::adapter::CLAUDE_CODE_ID {
         if config.effective().roster_roots().is_empty() {
             return Err((
                 5u8,
                 "unusable-roster",
-                "No inventory adapter for this harness; configure roster.roots or supply --roster"
+                "This harness requires explicitly configured roster.roots, including when using --roster"
                     .into(),
             ));
         }
@@ -5000,12 +4988,20 @@ fn read_frozen_sample(path: &str) -> Result<crate::evaluation::FrozenSampleManif
             || value["actionable"] != false
             || !value["sample_manifest"].is_object()
         {
-            return Err((7, "malformed-input", "Expected an evaluation report with a frozen sample manifest".into()));
+            return Err((
+                7,
+                "malformed-input",
+                "Expected an evaluation report with a frozen sample manifest".into(),
+            ));
         }
         value = value["sample_manifest"].take();
     }
     serde_json::from_value(value).map_err(|_| {
-        (7, "malformed-input", "Invalid frozen evaluation sample manifest".into())
+        (
+            7,
+            "malformed-input",
+            "Invalid frozen evaluation sample manifest".into(),
+        )
     })
 }
 

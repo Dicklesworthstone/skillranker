@@ -81,7 +81,7 @@ pub enum ImportError {
     DuplicateKey,
     UnknownField,
     UnsupportedSchema,
-    /// No verified import layout exists for the selected adapter.
+    /// The selected harness has no authorized direct-file import layout.
     UnsupportedHarness,
     HarnessMismatch,
     ModeMismatch,
@@ -331,23 +331,18 @@ pub fn import_authorized(
     clock: &EntryClock,
 ) -> Result<ResolvedRoster, ImportError> {
     budget(cx, clock)?;
-    // Manual native input admits only explicit configured direct-layout roots.
-    // Its manifest remains a supplied visibility claim, not native discovery.
-    let configured_native = matches!(
-        plan.harness().as_str(),
-        crate::context::pi::HARNESS_ID | crate::context::codex::HARNESS_ID
-    );
-    if plan.harness().as_str() != crate::adapter::CLAUDE_CODE_ID && !configured_native {
-        return Err(ImportError::UnsupportedHarness);
-    }
-    if configured_native
-        && plan.roots().iter().any(|root| {
-            !root.spec().source().as_str().starts_with("configured.")
-                || !matches!(
-                    root.spec().kind(),
-                    super::discovery::SourceKind::Project | super::discovery::SourceKind::User
-                )
-        })
+    // Every non-Claude harness uses the existing portable direct-file layout.
+    // The caller must independently authorize configured roots; a manifest
+    // cannot add implicit native roots or establish native visibility.
+    if plan.harness().as_str() != crate::adapter::CLAUDE_CODE_ID
+        && (plan.roots().is_empty()
+            || plan.roots().iter().any(|root| {
+                !root.spec().source().as_str().starts_with("configured.")
+                    || !matches!(
+                        root.spec().kind(),
+                        super::discovery::SourceKind::Project | super::discovery::SourceKind::User
+                    )
+            }))
     {
         return Err(ImportError::UnsupportedHarness);
     }
@@ -434,7 +429,7 @@ pub fn import_authorized(
         });
     }
 
-    if !configured_native {
+    if plan.harness().as_str() == crate::adapter::CLAUDE_CODE_ID {
         verify_claude_precedence(&planned, plan, cx, clock)?;
     }
 

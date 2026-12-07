@@ -146,8 +146,12 @@ pub fn registry() -> Value {
         "roster_discovery": {
             "configured_manifest_export": {
                 "harnesses": ["codex", "pi_agent_rust"],
+                "additional_normalized_harnesses": "any-valid-harness-id",
+                "harness_match": "exact-context-harness",
                 "sources": "configured-roots-only",
                 "name_filter": "--include-skill",
+                "visibility": "unverified",
+                "native_discovery": false,
             },
             "claude_code": {
                 "project_ancestors": cfg!(unix),

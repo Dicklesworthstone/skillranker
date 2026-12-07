@@ -1,4 +1,6 @@
-//! Prepare an explicit native inventory from configured roots only.
+//! Prepare an explicit inventory from configured roots for an exact harness.
+//! Portable normalized input uses the same file contract as manual native
+//! adapters; this export does not discover or qualify native harness support.
 use super::{Failure, finish_invocation, timely};
 use crate::blocking::{BlockingLeafKind, run_blocking_leaf};
 use crate::identity::HarnessId;
@@ -118,7 +120,7 @@ pub(super) fn export(
     include: BTreeSet<String>,
     target: &Path,
 ) -> Result<String, Failure> {
-    let harness_id = HarnessId::new(harness).map_err(|_| unusable("Invalid native harness"))?;
+    let harness_id = HarnessId::new(harness).map_err(|_| unusable("Invalid harness identity"))?;
     let invocation = ProcessInvocation::from_clock(*clock).map_err(runtime_error)?;
     let outcome = invocation
         .request_cx()
@@ -177,50 +179,54 @@ pub(super) fn for_descriptions(
     }
 
     let runtime_failure = |error| match error {
-        RuntimeError::Deadline(_) | RuntimeError::Cancelled | RuntimeError::LateResultSuppressed => {
-            (6, "timeout", "Description roster inspection exceeded its deadline".into())
-        }
+        RuntimeError::Deadline(_)
+        | RuntimeError::Cancelled
+        | RuntimeError::LateResultSuppressed => (
+            6,
+            "timeout",
+            "Description roster inspection exceeded its deadline".into(),
+        ),
         _ => unusable("The description roster worker is unavailable"),
     };
     let invocation = ProcessInvocation::from_clock(*clock).map_err(runtime_failure)?;
-    let outcome = invocation.request_cx().map_err(runtime_failure).and_then(|cx| {
-        let name = if let Some(path) = manifest {
-            let path = workspace.join(path);
-            run_blocking_leaf(
-                &invocation,
-                &cx,
-                BlockingLeafKind::Filesystem,
-                false,
-                move || {
-                    let bytes = read_roster_file(&path)
-                        .map_err(|_| unusable("The description roster could not be read"))?;
-                    serde_json::from_slice::<Header>(&bytes)
-                        .map(|header| header.harness)
-                        .map_err(|_| unusable("The description roster header is malformed"))
-                },
-            )
-            .map_err(runtime_failure)?
-            .value?
-        } else {
-            crate::adapter::CLAUDE_CODE_ID.to_owned()
-        };
-        if !matches!(
-            name.as_str(),
-            crate::adapter::CLAUDE_CODE_ID
-                | crate::context::codex::HARNESS_ID
-                | crate::context::pi::HARNESS_ID
-        ) {
-            return Err(unusable("Unsupported harness in the description roster"));
-        }
-        let harness = HarnessId::new(name).map_err(|_| unusable("Invalid roster harness"))?;
-        let source = crate::pipeline::roster::Source {
-            workspace,
-            home,
-            configured: roots,
-            manifest,
-            harness: &harness,
-        };
-        invocation.runtime().block_on(source.load_concurrent(&cx, clock))
-    });
+    let outcome = invocation
+        .request_cx()
+        .map_err(runtime_failure)
+        .and_then(|cx| {
+            let name = if let Some(path) = manifest {
+                let path = workspace.join(path);
+                run_blocking_leaf(
+                    &invocation,
+                    &cx,
+                    BlockingLeafKind::Filesystem,
+                    false,
+                    move || {
+                        let bytes = read_roster_file(&path)
+                            .map_err(|_| unusable("The description roster could not be read"))?;
+                        serde_json::from_slice::<Header>(&bytes)
+                            .map(|header| header.harness)
+                            .map_err(|_| unusable("The description roster header is malformed"))
+                    },
+                )
+                .map_err(runtime_failure)?
+                .value?
+            } else {
+                crate::adapter::CLAUDE_CODE_ID.to_owned()
+            };
+            // The header selects inspection identity only. The ranking source
+            // still requires that harness's independently authorized roots and
+            // validates the full manifest before returning any descriptions.
+            let harness = HarnessId::new(name).map_err(|_| unusable("Invalid roster harness"))?;
+            let source = crate::pipeline::roster::Source {
+                workspace,
+                home,
+                configured: roots,
+                manifest,
+                harness: &harness,
+            };
+            invocation
+                .runtime()
+                .block_on(source.load_concurrent(&cx, clock))
+        });
     finish_invocation(invocation, outcome)
 }

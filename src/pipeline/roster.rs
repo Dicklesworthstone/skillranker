@@ -97,36 +97,14 @@ impl Source<'_> {
         if cx.is_cancel_requested() {
             return Err(resolution_error(ResolutionError::Cancelled));
         }
-        if matches!(
-            self.harness.as_str(),
-            crate::context::pi::HARNESS_ID | crate::context::codex::HARNESS_ID
-        ) {
+        // A manifest replaces enumeration, not the selected harness or its
+        // authorized roots. Portable normalized inputs and manual native
+        // adapters share the same explicitly configured direct-file contract.
+        if self.harness.as_str() != crate::adapter::CLAUDE_CODE_ID {
             if self.configured.is_empty() {
                 return Err(failure(
                     ErrorKind::UnusableRoster,
-                    "Native transcript input requires explicitly configured roster.roots",
-                ));
-            }
-            return configured_roots_plan(
-                self.workspace,
-                self.harness,
-                Visibility::Verified {
-                    contract_version: PROVISIONAL_CONFIGURED_CONTRACT.into(),
-                },
-                self.configured,
-            )
-            .map_err(|_| {
-                failure(
-                    ErrorKind::UnusableRoster,
-                    "Failed to create native transcript roster source plan",
-                )
-            });
-        }
-        if self.manifest.is_none() && self.harness.as_str() != crate::adapter::CLAUDE_CODE_ID {
-            if self.configured.is_empty() {
-                return Err(failure(
-                    ErrorKind::UnusableRoster,
-                    "No inventory adapter for this harness; configure roster.roots or supply --roster",
+                    "This harness requires explicitly configured roster.roots, including when using --roster",
                 ));
             }
             return configured_roots_plan(
