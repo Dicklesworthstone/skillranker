@@ -31,6 +31,9 @@ pub struct CalibrationExportReceipt {
     pub min_split_cases: usize,
     pub training_judgments: usize,
     pub training_sources: usize,
+    /// Only gate and fit thresholds may vary; no new prior labels are fitted.
+    #[serde(default)]
+    pub thresholds_only: bool,
     pub operational_failures: usize,
     pub policy_applied: bool,
     pub holdout_evaluated: bool,
@@ -40,6 +43,20 @@ pub struct PreparedCalibrationExport {
     pub artifact: CalibrationArtifact,
     frame_id: String,
     baseline_policy_id: String,
+    mode: CalibrationExportMode,
+}
+
+/// Which independent evidence the prepared calibration may fit. Both modes
+/// retain the same complete cohort, frozen baseline, and temporal holdout.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CalibrationExportMode {
+    /// Fit candidate priors from training labels with valid observation and
+    /// judgment chronology, then tune the declared default policy grid.
+    #[default]
+    FitTrainingPriors,
+    /// Reuse only the frozen baseline priors, if any. Pre-adjudicated labels
+    /// score the captured cases but cannot become newly fitted prior evidence.
+    ThresholdsOnly,
 }
 
 fn invalid(message: &str) -> EvaluationError {
@@ -354,8 +371,29 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
 pub fn prepare_calibration_export_with_minimum<C: BufRead, L: BufRead, R: BufRead>(
     cases: C,
     labels: L,
+    replays: R,
+    min_split_cases: usize,
+    clock: &EntryClock,
+) -> Result<PreparedCalibrationExport, EvaluationError> {
+    prepare_calibration_export_with_options(
+        cases,
+        labels,
+        replays,
+        min_split_cases,
+        CalibrationExportMode::FitTrainingPriors,
+        clock,
+    )
+}
+
+/// Prepare a calibration with an explicit training scope and prespecified
+/// minimum. Threshold-only preparation keeps judgment timestamps intact and
+/// emits no new prior labels; default prior-fitting chronology is unchanged.
+pub fn prepare_calibration_export_with_options<C: BufRead, L: BufRead, R: BufRead>(
+    cases: C,
+    labels: L,
     mut replays: R,
     min_split_cases: usize,
+    mode: CalibrationExportMode,
     clock: &EntryClock,
 ) -> Result<PreparedCalibrationExport, EvaluationError> {
     if !(1..=EVALUATION_CASE_RECORDS.max()).contains(&min_split_cases) {
@@ -514,7 +552,9 @@ pub fn prepare_calibration_export_with_minimum<C: BufRead, L: BufRead, R: BufRea
         let label = labels
             .get(&row.record.key.case_id)
             .ok_or_else(|| invalid("calibration label disappeared from the validated cohort"))?;
-        if case.split == CalibrationSplit::Training {
+        if mode == CalibrationExportMode::FitTrainingPriors
+            && case.split == CalibrationSplit::Training
+        {
             let start = artifact.training_judgments.len();
             for candidate in case
                 .candidates
@@ -544,6 +584,17 @@ pub fn prepare_calibration_export_with_minimum<C: BufRead, L: BufRead, R: BufRea
         }
         artifact.cases.push(case);
     }
+    if mode == CalibrationExportMode::ThresholdsOnly {
+        // A nonempty explicit grid prevents the consumer from introducing
+        // prior-weight candidates through its default broader search. Every
+        // other setting, including learned priors and phase weight, stays at
+        // the captured baseline; no additional provider response is assumed.
+        artifact.candidate_policies = artifact
+            .baseline_policy
+            .as_ref()
+            .ok_or_else(|| invalid("calibration lacks its frozen baseline policy"))?
+            .threshold_grid();
+    }
     validate_calibration_artifact(&artifact)
         .map_err(|error| invalid(&format!("calibration evidence is not ready: {error}")))?;
     check_clock(clock)?;
@@ -551,6 +602,7 @@ pub fn prepare_calibration_export_with_minimum<C: BufRead, L: BufRead, R: BufRea
         artifact,
         frame_id: frame[0].record.key.frame_id.clone(),
         baseline_policy_id: frame[0].record.key.policy_id.clone(),
+        mode,
     })
 }
 
@@ -610,6 +662,7 @@ impl PreparedCalibrationExport {
             min_split_cases: self.artifact.min_split_cases,
             training_judgments: self.artifact.training_judgments.len(),
             training_sources: self.artifact.training_case_bindings.len(),
+            thresholds_only: self.mode == CalibrationExportMode::ThresholdsOnly,
             operational_failures: self
                 .artifact
                 .cases

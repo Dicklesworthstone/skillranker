@@ -9,12 +9,18 @@ use calibration_fixture::{fixture, reseal, unavailable};
 use serde::Serialize;
 use serde_json::{Value, json};
 use skillranker::evaluation::batch::LiveEvaluationCase;
-use skillranker::evaluation::calibration::{PreparedCalibrationExport, prepare_calibration_export};
+use skillranker::evaluation::calibration::{
+    CalibrationExportMode, PreparedCalibrationExport, prepare_calibration_export,
+    prepare_calibration_export_with_options,
+};
 use skillranker::evaluation::replay_archive::{ReplayArchive, live_frame_digest};
 use skillranker::evaluation::{
     EvaluationCaseRecord, EvaluationError, EvaluationSplit, JudgedLabel,
 };
-use skillranker::learning::{CalibrationArtifact, run_calibration_from_bytes};
+use skillranker::learning::{
+    CURRENT_PRIOR_POLICY_VERSION, CalibrationArtifact, PriorJudgmentRecord, PriorSnapshot,
+    PriorTrainingEvidenceStatus, current_prior_delta, run_calibration_from_bytes,
+};
 use skillranker::limits::DurationMillis;
 use skillranker::pipeline::EvaluationReplayCapture;
 use skillranker::replay::ReplayCase;
@@ -108,6 +114,17 @@ fn prepare(cohort: &Cohort) -> Result<PreparedCalibrationExport, EvaluationError
     )
 }
 
+fn prepare_thresholds_only(cohort: &Cohort) -> Result<PreparedCalibrationExport, EvaluationError> {
+    prepare_calibration_export_with_options(
+        jsonl(&cohort.frame).as_slice(),
+        jsonl(&cohort.labels).as_slice(),
+        jsonl(&cohort.replays).as_slice(),
+        3,
+        CalibrationExportMode::ThresholdsOnly,
+        &clock(),
+    )
+}
+
 fn live_frame(cohort: &Cohort) -> Vec<LiveEvaluationCase> {
     cohort
         .frame
@@ -141,6 +158,45 @@ fn bind_live_frame(cohort: &mut Cohort) {
         .collect();
 }
 
+/// A fixed benchmark is judged before fresh captures. Both stages were
+/// measured, but the captured production policy correctly kept its low gate.
+fn prejudged_low_gate_cohort() -> Cohort {
+    use skillranker::jev::wide;
+
+    let mut cohort = cohort();
+    for (label, replay) in cohort.labels.iter_mut().zip(&mut cohort.replays) {
+        label.created_at_unix_ms = 500;
+        if !label.no_skill_needed {
+            label.acceptable_skills = BTreeSet::from(["s_00".into()]);
+        }
+        let need = if label.no_skill_needed { 0.1 } else { 0.28 };
+        let context_suffices = 1.0 - need;
+        let gate = wide::needs_skill(need, need, context_suffices);
+        let stage = &mut replay.frozen_inputs.as_mut().unwrap().stages[0];
+        let mut response: Value =
+            serde_json::from_str(stage.response_json.as_ref().unwrap()).unwrap();
+        for (question, answer) in [
+            (wide::GATE_SPECIALIZED_METHOD, need),
+            (wide::GATE_MATERIAL_HELP, need),
+            (wide::GATE_CONTEXT_SUFFICES, context_suffices),
+        ] {
+            response["answers"][question]["noul"] = json!(answer);
+        }
+        stage.response_json = Some(serde_json::to_string(&response).unwrap());
+        replay.recorded_responses.wide.as_mut().unwrap().gate_score = Some(gate);
+        let history = &mut replay.historical_decision;
+        history["needs_skill"] = json!(gate);
+        history["decision"] = json!("abstain");
+        history["reason"] = json!("low-need");
+        history["skills"] = json!([]);
+        history["roster"]["shortlist"] = json!(0);
+        history["omitted_rank_mass"] = Value::Null;
+        reseal(replay);
+    }
+    bind_live_frame(&mut cohort);
+    cohort
+}
+
 #[test]
 fn calibration_export_is_bound_consumable_and_does_not_score_the_holdout() {
     let prepared = prepare(&cohort()).unwrap();
@@ -151,6 +207,7 @@ fn calibration_export_is_bound_consumable_and_does_not_score_the_holdout() {
     assert_eq!(receipt.cases, 9);
     assert_eq!(receipt.training_judgments, 9);
     assert_eq!(receipt.training_sources, 3);
+    assert!(!receipt.thresholds_only);
     assert_eq!(receipt.frame_id, "frame-1");
     assert_eq!(receipt.baseline_policy_id, "policy-1");
     assert_eq!(
@@ -369,17 +426,23 @@ fn calibration_export_retains_attempted_failures_with_unknown_measurements() {
     unavailable(&mut record, &mut cohort.replays[4], false);
     cohort.frame[4] = serde_json::to_value(record).unwrap();
     cohort.frame[4]["near_miss"] = json!(false);
-    let prepared = prepare(&cohort).unwrap();
-    let bytes = prepared.encoded_artifact().unwrap();
-    assert_eq!(prepared.receipt(&bytes).cases, 9);
-    assert_eq!(prepared.receipt(&bytes).operational_failures, 1);
-    assert!(prepared.artifact.cases[4].operationally_unavailable);
-    assert_eq!(prepared.artifact.cases[4].needs_skill_gate, None);
-    assert_eq!(prepared.artifact.cases[4].none_probability, None);
-    let report = run_calibration_from_bytes(&bytes).unwrap();
-    assert_eq!(report.baseline_validation.total_cases, 3);
-    assert_eq!(report.baseline_validation.operational_failures, 1);
-    assert!(report.baseline_validation.total_loss >= 2);
+    for prepared in [
+        prepare(&cohort).unwrap(),
+        prepare_thresholds_only(&cohort).unwrap(),
+    ] {
+        let bytes = prepared.encoded_artifact().unwrap();
+        assert_eq!(prepared.receipt(&bytes).cases, 9);
+        assert_eq!(prepared.receipt(&bytes).operational_failures, 1);
+        assert!(prepared.artifact.cases[4].operationally_unavailable);
+        assert_eq!(prepared.artifact.cases[4].needs_skill_gate, None);
+        assert_eq!(prepared.artifact.cases[4].none_probability, None);
+        let report = run_calibration_from_bytes(&bytes).unwrap();
+        assert_eq!(report.baseline_validation.total_cases, 3);
+        assert_eq!(report.baseline_validation.operational_failures, 1);
+        assert!(report.baseline_validation.total_loss >= 2);
+        assert_eq!(report.selected_validation.total_cases, 3);
+        assert_eq!(report.selected_validation.operational_failures, 1);
+    }
 }
 
 #[test]
@@ -617,6 +680,65 @@ fn calibration_export_cli_enforces_the_declared_minimum_for_each_split() {
 }
 
 #[test]
+fn thresholds_only_cli_exports_prejudged_live_cases_without_rewriting_labels() {
+    let root = root();
+    let cohort = prejudged_low_gate_cohort();
+    write_inputs(&root, &cohort);
+    let labels_path = root.join("workspace/labels.jsonl");
+    let labels = fs::read(&labels_path).unwrap();
+
+    // The default continues to refuse fitting priors from an earlier label.
+    let output = run(export_command(&root, "default.json"));
+    assert_ne!(output.status.code(), Some(0));
+    assert!(!root.join("workspace/default.json").exists());
+
+    let mut command = export_command(&root, "thresholds.json");
+    command.arg("--calibration-thresholds-only");
+    let output = run(command);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["calibration_export"]["thresholds_only"], true);
+    assert_eq!(receipt["calibration_export"]["training_judgments"], 0);
+    assert_eq!(receipt["calibration_export"]["training_sources"], 0);
+    assert_eq!(receipt["calibration_export"]["holdout_evaluated"], false);
+    let destination = root.join("workspace/thresholds.json");
+    assert_eq!(
+        fs::metadata(&destination).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let bytes = fs::read(&destination).unwrap();
+    let report = run_calibration_from_bytes(&bytes).unwrap();
+    assert!(report.promotable);
+    assert_eq!(report.selected_policy.gate_threshold, 0.25);
+    assert!(report.prior_snapshot.is_none());
+    assert_eq!(fs::read(&labels_path).unwrap(), labels);
+
+    // The independent cohort minimum composes with the new scope.
+    let mut command = export_command(&root, "too-small.json");
+    command.args(["--calibration-thresholds-only", "--min-split-cases", "4"]);
+    let output = run(command);
+    assert_ne!(output.status.code(), Some(0));
+    assert!(!root.join("workspace/too-small.json").exists());
+}
+
+#[test]
+fn thresholds_only_cli_requires_an_explicit_calibration_destination() {
+    let root = root();
+    let mut command = command(&root);
+    command.args([
+        "eval",
+        "--dataset",
+        "missing-frame.jsonl",
+        "--labels",
+        "missing-labels.jsonl",
+        "--calibration-thresholds-only",
+        "--json",
+    ]);
+    let output = run(command);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+}
+
+#[test]
 fn calibration_export_cli_refuses_incomplete_frames_without_creating_an_artifact() {
     let root = root();
     let mut cohort = cohort();
@@ -822,6 +944,250 @@ fn live_frame_calibration_preserves_independent_label_chronology() {
         Err(error) => error,
     };
     assert!(error.to_string().contains("strictly predate"), "{error}");
+}
+
+#[test]
+fn thresholds_only_exports_prejudged_complete_stages_and_can_lower_the_gate() {
+    let cohort = prejudged_low_gate_cohort();
+    let original_labels = jsonl(&cohort.labels);
+    let error = match prepare(&cohort) {
+        Ok(_) => panic!("default prior fitting accepted judgments predating their source"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("predates source case"),
+        "{error}"
+    );
+
+    let prepared = prepare_thresholds_only(&cohort).unwrap();
+    let bytes = prepared.encoded_artifact().unwrap();
+    let receipt = prepared.receipt(&bytes);
+    assert_eq!(receipt.artifact_schema_version, 4);
+    assert!(receipt.thresholds_only);
+    assert_eq!(receipt.cases, 9);
+    assert_eq!(receipt.training_judgments, 0);
+    assert_eq!(receipt.training_sources, 0);
+    assert!(!receipt.holdout_evaluated);
+    assert!(prepared.artifact.training_judgments.is_empty());
+    assert!(prepared.artifact.training_case_bindings.is_empty());
+    assert_eq!(prepared.artifact.candidate_policies.len(), 16);
+    let baseline = prepared.artifact.baseline_policy.as_ref().unwrap();
+    for policy in &prepared.artifact.candidate_policies {
+        let mut frozen_non_thresholds = policy.clone();
+        frozen_non_thresholds.gate_threshold = baseline.gate_threshold;
+        frozen_non_thresholds.fit_threshold = baseline.fit_threshold;
+        assert_eq!(&frozen_non_thresholds, baseline);
+    }
+    assert!(
+        prepared
+            .artifact
+            .cases
+            .iter()
+            .all(|case| case.stage2_present)
+    );
+    let document = prepared.preparation_report(&bytes).unwrap();
+    assert_eq!(
+        document.as_value()["calibration_export"]["thresholds_only"],
+        true
+    );
+    assert!(document.as_value().get("selected_holdout").is_none());
+
+    let report = run_calibration_from_bytes(&bytes).unwrap();
+    assert_eq!(report.baseline_validation.total_loss, 2);
+    assert_eq!(report.selected_validation.total_loss, 0);
+    assert_eq!(report.baseline_holdout.total_loss, 2);
+    assert_eq!(report.selected_holdout.total_loss, 0);
+    assert_eq!(report.selected_policy.gate_threshold, 0.25);
+    assert_eq!(report.selected_policy.w_prior, 0.0);
+    assert_eq!(
+        report.prior_training_evidence.status,
+        PriorTrainingEvidenceStatus::NoJudgments
+    );
+    assert_eq!(report.prior_training_evidence.judgments_used, 0);
+    assert!(report.prior_snapshot.is_none());
+    assert!(report.promotable);
+    assert!(!report.applied);
+    assert_eq!(jsonl(&cohort.labels), original_labels);
+}
+
+#[test]
+fn thresholds_only_keeps_frozen_learned_priors_weights_and_shortlist() {
+    let mut cohort = prejudged_low_gate_cohort();
+    let snapshot = PriorSnapshot::from_judgments(
+        &[PriorJudgmentRecord {
+            event_id: "earlier-independent-case".into(),
+            skill_id: "s_00".into(),
+            content_hash: format!("{:064x}", 1),
+            policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
+            phase: Some("debugging".into()),
+            useful: true,
+            label_source: "independent_judgment".into(),
+            judged_at_unix_ms: 100,
+        }],
+        600,
+    )
+    .unwrap();
+    let serialized = snapshot.to_serialized();
+    assert!(!snapshot.is_empty());
+    for replay in &mut cohort.replays {
+        let profile = &mut replay.local_evidence.scoring_profile;
+        profile.w_fit = 0.8;
+        profile.w_prior = 0.4;
+        profile.w_phase = 0.1;
+        profile.top_k = 2;
+        profile.shortlist_m = Some(5);
+        let frozen = replay.frozen_inputs.as_mut().unwrap();
+        frozen.prior_snapshot = Some(serialized.clone());
+        for input in &mut frozen.numeric_inputs {
+            let member = frozen
+                .visible_roster
+                .iter()
+                .find(|member| member.skill_id == input.skill_id)
+                .unwrap();
+            input.prior_delta =
+                current_prior_delta(&snapshot, &input.skill_id, &member.content_hash);
+        }
+        reseal(replay);
+    }
+    let prepared = prepare_thresholds_only(&cohort).unwrap();
+    assert_eq!(
+        prepared.artifact.baseline_prior_snapshot.as_ref(),
+        Some(&serialized)
+    );
+    let baseline = prepared.artifact.baseline_policy.as_ref().unwrap();
+    assert_eq!(baseline.w_prior, 0.4);
+    for policy in &prepared.artifact.candidate_policies {
+        assert_eq!(policy.w_fit, baseline.w_fit);
+        assert_eq!(policy.w_prior, baseline.w_prior);
+        assert_eq!(policy.w_phase, baseline.w_phase);
+        assert_eq!(policy.top_k, baseline.top_k);
+        assert_eq!(policy.shortlist_m, baseline.shortlist_m);
+    }
+    let report = run_calibration_from_bytes(&prepared.encoded_artifact().unwrap()).unwrap();
+    assert!(report.promotable);
+    assert_eq!(report.selected_policy.gate_threshold, 0.25);
+    assert_eq!(report.selected_policy.w_prior, 0.4);
+    assert_eq!(report.selected_policy.shortlist_m, 5);
+    assert_eq!(report.baseline_prior_snapshot.as_ref(), Some(&serialized));
+    assert_eq!(report.prior_snapshot.as_ref(), Some(&serialized));
+    assert_eq!(report.selected_prior_digest, report.baseline_prior_digest);
+    assert_eq!(report.prior_training_evidence.judgments_used, 0);
+}
+
+#[test]
+fn thresholds_only_does_not_impute_an_unanswered_supplemental_stage() {
+    let mut cohort = prejudged_low_gate_cohort();
+    let replay = &mut cohort.replays[3];
+    replay.recorded_responses.rerank = None;
+    replay.frozen_inputs.as_mut().unwrap().stages[1].response_json = None;
+    replay.manifest.stages_recorded = vec!["wide".into()];
+    replay.historical_decision["choice_confidence"] = Value::Null;
+    replay.historical_decision["none_probability"] = Value::Null;
+    replay.historical_decision["usage"] = json!({
+        "requests":1, "http_attempts":2, "input_tokens":100,
+        "output_tokens":10, "unknown_usage_attempts":1,
+    });
+    reseal(replay);
+    let prepared = prepare_thresholds_only(&cohort).unwrap();
+    assert_eq!(prepared.artifact.cases.len(), 9);
+    let missing = &prepared.artifact.cases[3];
+    assert!(!missing.operationally_unavailable);
+    assert!(!missing.stage2_present);
+    assert!(missing.candidates.is_empty());
+    let report = run_calibration_from_bytes(&prepared.encoded_artifact().unwrap()).unwrap();
+    assert!(report.non_estimable_candidates > 0);
+    assert_eq!(report.selected_policy, report.baseline_policy);
+    assert_eq!(report.selected_validation.total_cases, 3);
+    assert!(!report.promotable);
+}
+
+#[test]
+fn thresholds_only_still_requires_complete_bound_evidence_and_a_later_holdout() {
+    use skillranker::jev::codec::{Request, RequestFormat};
+
+    for mutation in [
+        "missing-label",
+        "mixed-provider",
+        "mixed-requested-model",
+        "mixed-returned-model",
+        "changed-frame",
+        "holdout-before-validation",
+        "missing-priors",
+    ] {
+        let mut cohort = prejudged_low_gate_cohort();
+        match mutation {
+            "missing-label" => {
+                cohort.labels.pop();
+            }
+            "changed-frame" => {
+                cohort.frame[0]["context"]["current_request"]["text"] = json!("A different task.");
+            }
+            "mixed-provider" => {
+                let replay = &mut cohort.replays[4];
+                let frozen = replay.frozen_inputs.as_mut().unwrap();
+                frozen.provider = "cloudflare".into();
+                for stage in &mut frozen.stages {
+                    stage.request_format = "cloudflare".into();
+                    let request = Request::from_json(stage.request_json.as_bytes()).unwrap();
+                    stage.wire_request_json =
+                        String::from_utf8(request.to_wire_json(RequestFormat::Cloudflare).unwrap())
+                            .unwrap();
+                }
+                reseal(replay);
+            }
+            "mixed-requested-model" => {
+                let replay = &mut cohort.replays[4];
+                replay.manifest.model = Some("another-model".into());
+                for stage in &mut replay.frozen_inputs.as_mut().unwrap().stages {
+                    stage.request_json = stage.request_json.replace("jev-latest", "another-model");
+                    stage.wire_request_json = stage
+                        .wire_request_json
+                        .replace("jev-latest", "another-model");
+                }
+                reseal(replay);
+            }
+            "mixed-returned-model" => {
+                let replay = &mut cohort.replays[4];
+                let answer = replay.frozen_inputs.as_mut().unwrap().stages[1]
+                    .response_json
+                    .as_mut()
+                    .unwrap();
+                *answer = answer.replace("jev-latest", "rerank-002");
+                reseal(replay);
+            }
+            "holdout-before-validation" => {
+                cohort.replays[3].local_evidence.as_of_unix_ms = 3100;
+                cohort.replays[3].created_at_unix_ms = 3200;
+                reseal(&mut cohort.replays[3]);
+            }
+            "missing-priors" => {
+                for replay in &mut cohort.replays {
+                    replay.local_evidence.scoring_profile.w_prior = 0.5;
+                    reseal(replay);
+                }
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            prepare_thresholds_only(&cohort).is_err(),
+            "accepted {mutation}"
+        );
+    }
+    let cohort = prejudged_low_gate_cohort();
+    let error = prepare_calibration_export_with_options(
+        jsonl(&cohort.frame).as_slice(),
+        jsonl(&cohort.labels).as_slice(),
+        jsonl(&cohort.replays).as_slice(),
+        4,
+        CalibrationExportMode::ThresholdsOnly,
+        &clock(),
+    )
+    .err()
+    .expect("threshold-only mode must retain the prespecified split minimum");
+    assert!(
+        error.to_string().contains("minimum required is 4"),
+        "{error}"
+    );
 }
 
 #[test]

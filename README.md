@@ -1548,15 +1548,43 @@ stage remains unknown; a real admitted operational failure stays in the cohort.
 It never reconstructs
 missing measurements from the displayed top-K suggestions.
 
+For a benchmark adjudicated before fresh evaluation captures, prepare an
+explicit threshold-only calibration:
+
+```bash
+sr eval --dataset scratch/labeled-cases.jsonl --labels scratch/labels.jsonl \
+  --replay-evidence scratch/replays.jsonl \
+  --calibration-output scratch/thresholds.json --calibration-thresholds-only --json
+sr calibrate --evaluation scratch/thresholds.json
+```
+
+This mode tunes only the need gate and fit cutoff. It keeps the captured ranking
+weights, top-K, shortlist size, and existing learned prior snapshot fixed.
+Independent labels still score every declared case, but none becomes a newly
+fitted prior judgment and their timestamps are unchanged. The default export
+continues to require training judgments after their source observations and
+before validation or holdout. Both modes preserve the prespecified split
+minimum, independent families, temporal validation/holdout ordering, compatible
+provider and model evidence, and the complete cohort.
+
+The threshold-only candidate grid crosses gates 0.25, 0.30, 0.35, and 0.45 with
+fit cutoffs 0.25, 0.30, 0.40, and 0.50, while retaining the frozen baseline as a
+candidate. Lower gates need actual rerank evidence; use
+`--complete-stages --save-replay-evidence FILE` during the authorized live
+evaluation to collect it. An unanswered supplemental stage remains unknown,
+and a paid operational failure remains in the loss denominator. Export itself
+does not select a policy or score the holdout.
+
 The command creates a private file without replacing an existing destination.
 Its receipt identifies the artifact digest, source frame, case count, training
-sources, and retained failures. Preparing the artifact makes no provider calls,
+sources, threshold-only mode, and retained failures. Preparing the artifact
+makes no provider calls,
 changes no active policy, and does not score the holdout. Aggregate `sr eval`
 quality reports do not contain the candidate evidence needed by `sr calibrate`;
 use the artifact written by `--calibration-output`.
 
 Calibration uses independently judged positive, no-match, and near-miss cases,
-with separate training, validation, and final-test task families. Priors are fit
+with separate training, validation, and final-test task families. New priors are fit
 on training data, thresholds are chosen on validation data, and the frozen policy
 is evaluated once on the final holdout. Future labels cannot enter an earlier
 case's prior snapshot. The default tuning loss is:

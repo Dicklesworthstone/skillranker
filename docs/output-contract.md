@@ -379,6 +379,20 @@ withheld late advice. Completed frozen responses remain observed evidence; any
 present outcome estimate must still agree with those responses. Operational
 failure remains loss 2, with its usage and failure identity preserved.
 
+Calibration preparation reports include
+`calibration_export.thresholds_only`, defaulting to `false` when absent.
+With `--calibration-thresholds-only`, the schema-4 artifact contains no new
+`training_judgments` or `training_case_bindings`; its nonempty explicit
+`candidate_policies` vary only gate and fit thresholds. Ranking weights, top-K,
+shortlist size, and the validated frozen baseline prior snapshot remain fixed.
+The receipt reports zero newly fitted training judgments and sources. Labels
+adjudicated before fresh captures can score cases through this mode without
+being relabeled as later training evidence. The default export retains its
+training chronology requirement. Both modes keep the declared minimum split
+size and all frame, family, inference-identity, temporal and missing-evidence
+checks. Preparation reports expose no validation or holdout loss and apply no
+policy.
+
 ## Stateless dry-run previews
 
 `sr rank --dry-run` emits a `kind: preview` artifact

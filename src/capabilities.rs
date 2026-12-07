@@ -280,6 +280,18 @@ pub fn registry() -> Value {
                 "preparation_only": true,
                 "requires": ["dataset", "labels", "replay-evidence"],
                 "source": "independent-labels-and-frozen-replay-evidence",
+                "thresholds_only": {
+                    "implemented": true,
+                    "flag": "--calibration-thresholds-only",
+                    "default_enabled": false,
+                    "candidate_fields": ["gate_threshold", "fit_threshold"],
+                    "frozen_baseline_fields": [
+                        "w_fit", "w_prior", "w_phase", "top_k", "shortlist_m",
+                        "baseline_prior_snapshot",
+                    ],
+                    "fits_new_priors": false,
+                    "receipt_field": "calibration_export.thresholds_only",
+                },
                 "provider_calls": false,
                 "policy_applied": false,
                 "holdout_evaluated": false,

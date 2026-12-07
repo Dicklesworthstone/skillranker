@@ -575,6 +575,23 @@ impl ManagedRankingPolicy {
         hasher.finalize().to_hex().to_string()
     }
 
+    /// The prespecified gate/fit grid, retaining every non-threshold setting.
+    /// Calibration also keeps the frozen baseline as a candidate even when
+    /// its thresholds lie outside this grid.
+    pub(crate) fn threshold_grid(&self) -> Vec<Self> {
+        let mut candidates = Vec::with_capacity(16);
+        for gate_threshold in [0.25, 0.30, 0.35, 0.45] {
+            for fit_threshold in [0.25, 0.30, 0.40, 0.50] {
+                candidates.push(Self {
+                    gate_threshold,
+                    fit_threshold,
+                    ..self.clone()
+                });
+            }
+        }
+        candidates
+    }
+
     /// Verify existing revision receipts without using their rounded digest
     /// to decide whether today's scalar policy still matches the receipt.
     fn legacy_digest(&self) -> String {
@@ -1502,21 +1519,17 @@ fn calibrate_validated(
         }
     }
     if artifact.candidate_policies.is_empty() {
-        for gate in [0.25, 0.30, 0.35, 0.45] {
-            for fit in [0.25, 0.30, 0.40, 0.50] {
-                for w_prior in [0.0, 0.25, 0.50] {
-                    if w_prior > 0.0 && !can_use_candidate_priors {
-                        continue;
-                    }
-                    let p = ManagedRankingPolicy {
-                        gate_threshold: gate,
-                        fit_threshold: fit,
-                        w_prior,
-                        ..baseline.clone()
-                    };
-                    if !candidates.contains(&p) {
-                        candidates.push(p);
-                    }
+        for thresholds in baseline.threshold_grid() {
+            for w_prior in [0.0, 0.25, 0.50] {
+                if w_prior > 0.0 && !can_use_candidate_priors {
+                    continue;
+                }
+                let p = ManagedRankingPolicy {
+                    w_prior,
+                    ..thresholds.clone()
+                };
+                if !candidates.contains(&p) {
+                    candidates.push(p);
                 }
             }
         }
