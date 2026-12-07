@@ -327,6 +327,24 @@ fn associate_tool_event_iter<'a>(
             continue;
         }
 
+        // Name-only matching is sequential within one execution turn. Some
+        // adapters omit turn IDs, so a real user/lifecycle boundary must retire
+        // the old name table even when both records carry turn_id=None (or a
+        // reused label). Keep identified calls: an asynchronous completion can
+        // still prove a load by its exact call ID after a later prompt, and a
+        // new turn cannot authorize reusing that ID within the same epoch.
+        if (event.role == Role::User && event.kind == EventKind::Message)
+            || matches!(
+                event.kind,
+                EventKind::TurnBoundary
+                    | EventKind::TaskBoundary
+                    | EventKind::Resume
+                    | EventKind::SessionEnd
+            )
+        {
+            pending_by_name.retain(|(owner, _, _), _| *owner != scope);
+        }
+
         let Some(tool) = &event.tool else {
             continue;
         };

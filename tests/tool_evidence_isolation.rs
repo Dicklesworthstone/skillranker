@@ -125,6 +125,67 @@ fn name_fallback_does_not_cross_user_turns() {
 }
 
 #[test]
+fn an_unidentified_late_receipt_cannot_suppress_a_reference_for_the_next_request() {
+    for identified in [false, true] {
+        let mut events = [
+            event("first-request", None, EventKind::Message),
+            event("call", Some("first-request"), EventKind::ToolInvocation),
+            event("next-request", Some("call"), EventKind::Message),
+            event("receipt", Some("next-request"), EventKind::ToolResult),
+        ];
+        events[0].role = Role::User;
+        events[1].role = Role::Assistant;
+        events[2].role = Role::User;
+        events[2].text = PrivateText::new("Now inspect the next change.");
+        for event in &mut events {
+            event.turn_id = None;
+            if let Some(tool) = &mut event.tool {
+                tool.name = PrivateText::new("Skill");
+                if !identified {
+                    tool.call_id = None;
+                }
+            }
+        }
+        events[1].tool.as_mut().unwrap().arguments =
+            Some(PrivateText::new(r#"{"skill":"load-reference"}"#));
+        events[3].tool.as_mut().unwrap().result = Some(PrivateText::new("reference fixture"));
+        let resolved = resolve_active_branch(
+            &events,
+            &BranchResolutionTarget {
+                target_event_id: Some(EventId::new("receipt").unwrap()),
+                ..Default::default()
+            },
+        );
+        let branch = resolved.active_branch().unwrap();
+        let observations =
+            extract_load_observations(&events, &identity(), &resolver(), Some(branch));
+        assert_eq!(observations.len(), 1);
+        assert_eq!(
+            observations[0].state,
+            if identified {
+                LoadState::ObservedLoaded
+            } else {
+                LoadState::Attempted
+            }
+        );
+        let records =
+            extract_loaded_skill_records(&events, &resolver(), Some(branch), &branch.current_epoch);
+        assert_eq!(records.len(), usize::from(identified));
+        let hash = ContentHash::from_bytes(b"reference fixture");
+        let verdict = evaluate_loaded_skill_eligibility(
+            &SkillId::new("reference").unwrap(),
+            SkillUsageKind::Reference,
+            Some(&hash),
+            Some(&hash),
+            Some(branch),
+            &records,
+        );
+        assert_eq!(verdict.is_suppressed(), identified);
+        assert_eq!(verdict.is_eligible(), !identified);
+    }
+}
+
+#[test]
 fn sibling_result_without_branch_labels_cannot_certify_an_active_load() {
     let root = event("root", None, EventKind::Message);
     let call = event("call", Some("root"), EventKind::ToolInvocation);

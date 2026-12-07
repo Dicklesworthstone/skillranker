@@ -248,3 +248,129 @@ fn no_id_ambiguity_is_scoped_to_its_turn() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].skill_id.as_str(), "gamma");
 }
+
+fn boundary(kind: EventKind, role: Role) -> NormalizedEvent {
+    let mut event = invocation("boundary", None, "unused");
+    event.kind = kind;
+    event.role = role;
+    event.turn_id = None;
+    event.tool = None;
+    event.text = PrivateText::new("Work on the next request.");
+    event
+}
+
+#[test]
+fn name_fallback_cannot_cross_real_boundaries_without_fresh_turn_ids() {
+    for (kind, role) in [
+        (EventKind::Message, Role::User),
+        (EventKind::TurnBoundary, Role::System),
+        (EventKind::TaskBoundary, Role::System),
+        (EventKind::Resume, Role::System),
+        (EventKind::SessionEnd, Role::System),
+    ] {
+        for missing_turn in [true, false] {
+            let mut call = invocation("call", None, "alpha");
+            let mut reply = result("receipt", None);
+            if missing_turn {
+                call.turn_id = None;
+                reply.turn_id = None;
+            }
+            let events = [call, boundary(kind, role), reply];
+            let calls = associate_tool_events(&events, 200);
+            assert_eq!(calls.len(), 2, "{kind:?}, missing_turn={missing_turn}");
+            assert_eq!(calls[0].status, ToolStatus::Attempted);
+            assert!(calls[0].result_event_id.is_none());
+            assert!(
+                loaded(&events).is_empty(),
+                "a receipt cannot borrow old arguments"
+            );
+        }
+    }
+}
+
+#[test]
+fn name_fallback_keeps_same_turn_pairs_across_non_user_context() {
+    for role in [Role::Assistant, Role::System, Role::Tool] {
+        let mut call = invocation("call", None, "alpha");
+        let mut reply = result("receipt", None);
+        call.turn_id = None;
+        reply.turn_id = None;
+        let events = [call, boundary(EventKind::Message, role), reply];
+        let records = loaded(&events);
+        assert_eq!(records.len(), 1, "{role:?}");
+        assert_eq!(records[0].skill_id.as_str(), "alpha");
+        assert_eq!(records[0].event_id.as_ref().unwrap().as_str(), "call");
+    }
+}
+
+#[test]
+fn name_ambiguity_retires_at_a_real_turn_boundary_without_turn_ids() {
+    let mut events = [
+        invocation("old-alpha", None, "alpha"),
+        invocation("old-beta", None, "beta"),
+        result("old-receipt", None),
+        boundary(EventKind::Message, Role::User),
+        invocation("fresh-gamma", None, "gamma"),
+        result("fresh-receipt", None),
+    ];
+    for event in &mut events {
+        event.turn_id = None;
+    }
+    let records = loaded(&events);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].skill_id.as_str(), "gamma");
+    assert_eq!(
+        records[0].event_id.as_ref().unwrap().as_str(),
+        "fresh-gamma"
+    );
+}
+
+#[test]
+fn another_agent_or_branch_boundary_does_not_retire_this_turns_name_pairs() {
+    for by_agent in [false, true] {
+        let mut events = [
+            invocation("call", None, "alpha"),
+            boundary(EventKind::Message, Role::User),
+            result("receipt", None),
+        ];
+        for (index, event) in events.iter_mut().enumerate() {
+            event.turn_id = None;
+            let scope = if index == 1 { "other" } else { "owner" };
+            if by_agent {
+                event.agent_id = Some(AgentId::new(scope).unwrap());
+            } else {
+                event.branch_id = Some(BranchId::new(scope).unwrap());
+            }
+        }
+        assert_eq!(loaded(&events).len(), 1);
+    }
+}
+
+#[test]
+fn exact_call_ids_keep_late_completions_and_collision_detection_across_turns() {
+    for (kind, role) in [
+        (EventKind::Message, Role::User),
+        (EventKind::TurnBoundary, Role::System),
+        (EventKind::TaskBoundary, Role::System),
+        (EventKind::Resume, Role::System),
+        (EventKind::SessionEnd, Role::System),
+    ] {
+        let mut call = invocation("call", Some("exact-call"), "alpha");
+        let mut reply = result("receipt", Some("exact-call"));
+        call.turn_id = None;
+        reply.turn_id = None;
+        let mut events = vec![call, boundary(kind, role), reply];
+        let records = loaded(&events);
+        assert_eq!(records.len(), 1, "{kind:?}");
+        assert_eq!(records[0].skill_id.as_str(), "alpha");
+        let calls = associate_tool_events(&events, 200);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].result_event_id.as_ref().unwrap().as_str(),
+            "receipt"
+        );
+
+        events.insert(2, invocation("reused", Some("exact-call"), "beta"));
+        assert!(loaded(&events).is_empty(), "{kind:?} cannot reset call IDs");
+    }
+}
