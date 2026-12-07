@@ -104,7 +104,11 @@ fn prove_with_limit(
 /// Directory symlinks are never followed. A dangling SKILL.md link is not an
 /// absence: lstat it first, and follow file links only for an existing binding.
 #[allow(clippy::unnecessary_cast)] // dev_t/ino_t widths differ on macOS.
-fn slot_matches(root: &AuthorizedRoot, name: &str, expected: Option<FileIdentity>) -> bool {
+pub(in crate::roster) fn slot_matches(
+    root: &AuthorizedRoot,
+    name: &str,
+    expected: Option<FileIdentity>,
+) -> bool {
     let directory_stat = match fstatat(root.as_fd(), name, AtFlags::AT_SYMLINK_NOFOLLOW) {
         Ok(stat) => stat,
         Err(Errno::ENOENT) => return expected.is_none(),

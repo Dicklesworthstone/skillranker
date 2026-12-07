@@ -66,6 +66,8 @@ pub enum RecordProblem {
     Unreadable,
     ContentMismatch,
     EligibilityMismatch,
+    /// An omitted source could override the declared invocation name.
+    UnprovenPrecedence,
     Metadata,
 }
 
@@ -274,6 +276,50 @@ struct Planned {
     eligibility: (Option<bool>, Option<bool>),
 }
 
+/// A Claude manifest can restrict membership, but cannot redirect which file
+/// Claude loads for an invocation name. Probe only the competing slots for
+/// names it declares. Never enumerate or import records from omitted roots.
+fn verify_claude_precedence(
+    records: &[Planned],
+    plan: &DiscoveryPlan,
+    cx: &Cx,
+    clock: &EntryClock,
+) -> Result<(), ImportError> {
+    let mut names = BTreeMap::new();
+    for item in records {
+        let (winner, sources) = names
+            .entry(item.spec.invocation.as_str())
+            .or_insert_with(|| (item, BTreeSet::new()));
+        if item.spec.priority > winner.spec.priority {
+            *winner = item;
+        }
+        sources.insert(&item.spec.source);
+    }
+    for (name, (winner, sources)) in names {
+        for root in plan.roots() {
+            let spec = root.spec();
+            if sources.contains(spec.source())
+                || !matches!(
+                    spec.kind(),
+                    super::discovery::SourceKind::Project | super::discovery::SourceKind::User
+                )
+                || (spec.visibility() == &winner.spec.visibility
+                    && Some(spec.priority()) < winner.spec.priority)
+            {
+                continue;
+            }
+            budget(cx, clock)?;
+            if !root
+                .root()
+                .is_some_and(|opened| super::resolution::slot_matches(opened, name, None))
+            {
+                return Err(record(winner.index, RecordProblem::UnprovenPrecedence));
+            }
+        }
+    }
+    budget(cx, clock)
+}
+
 /// Import a file-backed roster for the selected adapter's plan. `overrides`
 /// are trusted restrict-only settings keyed by callable name, as in discovery.
 /// All-or-nothing: any failed record rejects the whole manifest.
@@ -386,6 +432,10 @@ pub fn import_authorized(
             content,
             eligibility: (wire.agent_invocable, wire.user_invocable),
         });
+    }
+
+    if !configured_native {
+        verify_claude_precedence(&planned, plan, cx, clock)?;
     }
 
     let mut entries = Vec::with_capacity(planned.len());

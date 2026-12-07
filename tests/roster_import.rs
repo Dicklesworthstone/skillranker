@@ -128,6 +128,56 @@ fn resolved_kind(roster: &ResolvedRoster, name: &str) -> Option<InvocationKind> 
 }
 
 #[test]
+fn a_manifest_cannot_redirect_an_invocation_by_omitting_its_winner() {
+    let f = Fixture::new();
+    f.project("review/SKILL.md", &skill("project", ""));
+    let project_only = files(json!([record(PROJECT, "review/SKILL.md")]));
+    assert!(f.import(&project_only).is_ok());
+
+    // A newly introduced override must also be noticed when the same manifest
+    // is reopened for final publication. Its contents need not be read.
+    f.user(
+        "review/SKILL.md",
+        &skill("personal", "disable-model-invocation: true\n"),
+    );
+    assert_eq!(
+        problem(f.import(&project_only)),
+        (0, RecordProblem::UnprovenPrecedence)
+    );
+
+    let user_only = files(json!([record(USER, "review/SKILL.md")]));
+    let roster = f.import(&user_only).unwrap();
+    assert_eq!(roster.skills().len(), 1);
+    assert_eq!(
+        resolved_kind(&roster, "review"),
+        Some(InvocationKind::ManualOnly)
+    );
+}
+
+#[test]
+fn omitted_equal_priority_ancestor_can_make_a_manifest_name_ambiguous() {
+    let f = Fixture::new();
+    fs::create_dir(f.workspace.join(".git")).unwrap();
+    let nested = f.workspace.join("package");
+    let nested_root = nested.join(".claude/skills");
+    write(&nested_root, "review/SKILL.md", &skill("nested", ""));
+    f.project("review/SKILL.md", &skill("outer", ""));
+    let plan = claude_code_plan(&nested, Some(&f.home), verified()).unwrap();
+    let (clock, _runtime, cx) = invocation();
+    let bytes = serde_json::to_vec(&files(json!([record(PROJECT, "review/SKILL.md")]))).unwrap();
+    assert_eq!(
+        problem(import_authorized(
+            &bytes,
+            &plan,
+            &BTreeMap::new(),
+            &cx,
+            &clock
+        )),
+        (0, RecordProblem::UnprovenPrecedence)
+    );
+}
+
+#[test]
 fn verified_inventory_replaces_discovery_with_discovery_identities() {
     let f = Fixture::new();
     let review = skill("review", "");

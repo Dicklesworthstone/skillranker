@@ -71,6 +71,13 @@ refused with `UnsupportedHarness`. For each record:
    manifest can neither grant eligibility the file or the settings withhold nor
    hide a restriction.
 
+For a Claude file inventory, import checks the exact invocation slot in any
+omitted root with competing precedence. If a project record names `review`
+and a personal `review/SKILL.md` exists, the project-only manifest fails
+with `UnprovenPrecedence`. Include the winner to resolve the name. Omitted
+lower-priority definitions and unrelated names stay outside the inventory.
+The same check runs when ranking reopens the manifest for publication.
+
 Import is all-or-nothing: the first failing record rejects the manifest. A
 successful import is a complete `ResolvedRoster` (`is_partial() == false`),
 with the adapter's visibility and personal-over-project precedence.

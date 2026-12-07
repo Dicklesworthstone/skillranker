@@ -2,6 +2,7 @@
 //! Inputs carrying harness visibility must come from a trusted adapter, never YAML.
 
 mod discovery_scope;
+pub(super) use discovery_scope::slot_matches;
 
 use super::discovery::{CandidateProblem, Diagnostic, DiscoveryLimits, DiscoveryPlan, SourceKind};
 use super::{
