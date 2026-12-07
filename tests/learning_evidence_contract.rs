@@ -82,6 +82,36 @@ fn complete_evidence_promotes_and_provider_rounding_remains_supported() {
     assert!(run(&rounded).unwrap().promotable);
 }
 
+#[test]
+fn calibration_requires_a_temporal_holdout_after_all_validation_cases() {
+    let original = artifact();
+    for last_validation in [299_u64, 300, 301] {
+        let mut value = original.clone();
+        let cases = value["cases"].as_array_mut().unwrap();
+        // Reordering the JSONL input cannot repair or invalidate the split.
+        cases.reverse();
+        let validation = cases
+            .iter_mut()
+            .find(|case| case["case_id"] == "validation-negative")
+            .unwrap();
+        validation["timestamp_unix_ms"] = json!(last_validation);
+        let input: CalibrationArtifact = serde_json::from_value(value.clone()).unwrap();
+        if last_validation < 300 {
+            validate_calibration_artifact(&input).unwrap();
+            assert!(run(&value).unwrap().promotable);
+        } else {
+            assert!(matches!(
+                validate_calibration_artifact(&input),
+                Err(LearningError::SplitContamination(_))
+            ));
+            assert!(matches!(
+                run(&value),
+                Err(LearningError::SplitContamination(_))
+            ));
+        }
+    }
+}
+
 fn artifact_with_shortlist(shortlist_m: u32) -> Value {
     let mut value = artifact();
     let baseline = ManagedRankingPolicy {

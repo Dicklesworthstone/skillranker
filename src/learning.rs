@@ -1364,6 +1364,24 @@ fn validate_calibration_inputs(
         )));
     }
 
+    // The final holdout measures a policy chosen on validation. Family
+    // separation alone cannot make an earlier observation a temporal holdout.
+    let validation_end = validation_cases
+        .iter()
+        .map(|case| case.timestamp_unix_ms)
+        .max()
+        .unwrap_or(0);
+    let holdout_start = holdout_cases
+        .iter()
+        .map(|case| case.timestamp_unix_ms)
+        .min()
+        .unwrap_or(0);
+    if validation_end >= holdout_start {
+        return Err(LearningError::SplitContamination(format!(
+            "validation timestamp cutoff ({validation_end}) must strictly predate the final holdout ({holdout_start})"
+        )));
+    }
+
     let baseline_priors = if baseline.w_prior > 0.0 {
         let raw = artifact.baseline_prior_snapshot.as_ref().ok_or_else(|| {
             LearningError::InsufficientCohort(
