@@ -559,6 +559,31 @@ fn verify_unique_case_keys(cases: &[EvaluationCaseRecord]) -> Result<(), Evaluat
     Ok(())
 }
 
+/// A judgment names only a case ID. It can cover repeated runs of that case,
+/// but cannot identify which of two different task families the reviewer saw.
+fn verify_label_families(
+    cases: &[EvaluationCaseRecord],
+    labels: &[JudgedLabel],
+) -> Result<(), EvaluationError> {
+    let labeled: BTreeSet<_> = labels.iter().map(|label| label.case_id.as_str()).collect();
+    let mut families = BTreeMap::new();
+    for case in cases {
+        let key = &case.key;
+        if key.is_null() || !labeled.contains(key.case_id.as_str()) {
+            continue;
+        }
+        if let Some(previous) = families.insert(key.case_id.as_str(), key.family_id.as_str())
+            && previous != key.family_id
+        {
+            return Err(EvaluationError::CardinalityViolation(format!(
+                "judged case '{}' belongs to multiple task families",
+                key.case_id
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Resolve ground-truth labels by case_id, selecting the latest valid revision.
 /// Detects duplicate labels at the same revision with conflicting contents (cardinality violation).
 pub fn resolve_label_revisions(
@@ -610,6 +635,7 @@ pub fn join_evaluation_frame(
 ) -> Result<(Vec<ResolvedEvaluationCase>, ReconciliationManifest), EvaluationError> {
     verify_split_isolation(cases)?;
     verify_unique_case_keys(cases)?;
+    verify_label_families(cases, labels)?;
     let resolved_labels = resolve_label_revisions(labels)?;
 
     let pre_join_case_count = cases.len();

@@ -573,7 +573,7 @@ pub fn execute_labeled_frame_evaluation<C: BufRead, L: BufRead>(
     let records = parse_case_records_streaming(cases)?;
     let labels = parse_labels_streaming(labels)?;
     verify_split_isolation(&records)?;
-    let (evaluated, manifest) = select_frame(records, sampling, created_at_unix_ms)?;
+    let (evaluated, manifest) = select_frame(records, &labels, sampling, created_at_unix_ms)?;
     score_frame(evaluated, &labels, manifest, FrameRun::recorded())
 }
 
@@ -581,6 +581,7 @@ pub fn execute_labeled_frame_evaluation<C: BufRead, L: BufRead>(
 /// sample froze (and verified) before any label or outcome is consulted.
 fn select_frame(
     records: Vec<crate::evaluation::EvaluationCaseRecord>,
+    labels: &[crate::evaluation::JudgedLabel],
     sampling: Option<FrameSampling>,
     created_at_unix_ms: u64,
 ) -> Result<
@@ -590,6 +591,8 @@ fn select_frame(
     ),
     EvaluationError,
 > {
+    // Validate the full frame before sampling can hide an ambiguous label ID.
+    super::verify_label_families(&records, labels)?;
     let Some(request) = sampling else {
         return Ok((records, None));
     };
@@ -1246,7 +1249,7 @@ fn execute_live_frame_variants<L: BufRead>(
             ));
         }
     }
-    let (selected, manifest) = select_frame(stubs, sampling, created_at_unix_ms)?;
+    let (selected, manifest) = select_frame(stubs, &labels, sampling, created_at_unix_ms)?;
     // Freeze the declared cohort before preflight, budget, or provider outcomes
     // can select a favorable subset. Off-roster and never-started arms remain
     // unknown in this fixed cohort.

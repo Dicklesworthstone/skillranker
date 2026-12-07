@@ -285,7 +285,52 @@ fn duplicate_observations_cannot_inflate_recorded_or_sampled_quality() {
 }
 
 #[test]
-fn direct_live_frames_refuse_duplicate_runs_before_any_provider_work() {
+fn a_case_only_judgment_cannot_cross_task_families() {
+    use skillranker::evaluation::{FrameSampling, execute_labeled_frame_evaluation};
+
+    let first = sample_case("frame", "family-a", "shared-id", 0, EvaluationSplit::Holdout);
+    let second = sample_case("frame", "family-b", "shared-id", 0, EvaluationSplit::Holdout);
+    let records = [first, second];
+    let labels = [sample_label("shared-id", 1, &["rust-test-triage"])];
+    let result = join_evaluation_frame(&records, &labels);
+    assert!(matches!(
+        result,
+        Err(EvaluationError::CardinalityViolation(_))
+    ));
+
+    // One selected family would hide the collision from a post-sampling join.
+    let rows = records.map(|case| serde_json::to_string(&case).unwrap());
+    let result = execute_labeled_frame_evaluation(
+        Cursor::new(rows.join("\n")),
+        Cursor::new(serde_json::to_string(&labels[0]).unwrap()),
+        Some(FrameSampling {
+            sample_size: 1,
+            seed: Some(7),
+        }),
+        1,
+    );
+    assert!(matches!(
+        result,
+        Err(EvaluationError::CardinalityViolation(_))
+    ));
+}
+
+#[test]
+fn unrelated_unlabeled_rows_and_incomplete_keys_remain_unknown() {
+    let mut unknown = sample_case("frame", "a", "shared-id", 0, EvaluationSplit::Holdout);
+    let known = sample_case("frame", "b", "shared-id", 0, EvaluationSplit::Holdout);
+    let (resolved, _) = join_evaluation_frame(&[unknown.clone(), known.clone()], &[]).unwrap();
+    assert_eq!(compute_metrics(&resolved).unjudged_cases, 2);
+
+    unknown.key.policy_id.clear();
+    let labels = [sample_label("shared-id", 1, &["rust-test-triage"])];
+    let (resolved, _) = join_evaluation_frame(&[unknown, known], &labels).unwrap();
+    assert_eq!(compute_metrics(&resolved).judged_cases, 1);
+    assert!(matches!(resolved[0].label_status, LabelStatus::NullKey));
+}
+
+#[test]
+fn direct_live_frames_refuse_ambiguous_identities_before_any_provider_work() {
     use skillranker::evaluation::{LiveBatchLimits, execute_live_frame_evaluation};
     use skillranker::runtime::EntryClock;
 
@@ -297,28 +342,32 @@ fn direct_live_frames_refuse_duplicate_runs_before_any_provider_work() {
         near_miss: None,
     };
     let label = serde_json::to_string(&sample_label("one", 1, &[])).unwrap();
-    let result = execute_live_frame_evaluation(
-        vec![case.clone(), case],
-        Cursor::new(label),
-        None,
-        &Default::default(),
-        LiveBatchLimits {
-            max_requests: 8,
-            attempts_per_case: 4,
-            max_runtime_ms: 60_000,
-            fit_threshold: 0.3,
-            gate_threshold: 0.3,
-            robustness_variants: false,
-        },
-        &EntryClock::capture().unwrap(),
-        1,
-        |_| panic!("duplicate input reached preflight"),
-        |_| panic!("duplicate input reached ranking"),
-    );
-    assert!(matches!(
-        result,
-        Err(EvaluationError::CardinalityViolation(_))
-    ));
+    let mut other_family = case.clone();
+    other_family.key.family_id = "other-family".into();
+    for other in [case.clone(), other_family] {
+        let result = execute_live_frame_evaluation(
+            vec![case.clone(), other],
+            Cursor::new(&label),
+            None,
+            &Default::default(),
+            LiveBatchLimits {
+                max_requests: 8,
+                attempts_per_case: 4,
+                max_runtime_ms: 60_000,
+                fit_threshold: 0.3,
+                gate_threshold: 0.3,
+                robustness_variants: false,
+            },
+            &EntryClock::capture().unwrap(),
+            1,
+            |_| panic!("ambiguous input reached preflight"),
+            |_| panic!("ambiguous input reached ranking"),
+        );
+        assert!(matches!(
+            result,
+            Err(EvaluationError::CardinalityViolation(_))
+        ));
+    }
 }
 
 #[test]
