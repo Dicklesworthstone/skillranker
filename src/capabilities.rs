@@ -174,6 +174,11 @@ pub fn registry() -> Value {
                     "scope": "current-request-or-proven-continuation-anchor",
                     "generic_mentions": false,
                 },
+                "structured_app_plugin_mentions": {
+                    "history_mode": "paginated",
+                    "target_schemes": ["app", "plugin"],
+                    "projection": "picker-metadata-omitted",
+                },
                 "discovery": false,
                 "hooks": false,
                 "installed_harness_qualified": false,

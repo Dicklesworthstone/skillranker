@@ -1979,9 +1979,9 @@ fn paginated_user_content(
                     serde_json::to_string(name).expect("string encoding")
                 ));
             }
-            // A connector/plugin mention is not a skill selection. Its own
-            // target semantics require a separate adapter contract.
-            "mention" => return Err(CodexError::UnsupportedRecord),
+            // Picker metadata identifies an app or plugin. Preserve the
+            // independently submitted text, including terse continuations.
+            "mention" => validate_paginated_mention(part)?,
             _ => return Err(CodexError::UnsupportedRecord),
         }
     }
@@ -1990,6 +1990,39 @@ fn paginated_user_content(
         media,
         skill_selections,
     })
+}
+
+/// Accept the two mention target families in the pinned UserInput contract.
+/// Neither the label nor the target is read as a skill, path, or directive.
+fn validate_paginated_mention(part: &Value) -> Result<(), CodexError> {
+    let name = text(part, "name")?;
+    let path = text(part, "path")?;
+    if name.len() > crate::identity::MAX_ID_BYTES || path.len() > crate::privacy::MAX_ROOT_BYTES {
+        return Err(CodexError::LimitExceeded);
+    }
+    if name.trim().is_empty() || name.chars().any(char::is_control) {
+        return Err(CodexError::InvalidField);
+    }
+    let valid_id = |id: &str| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let valid = if let Some(id) = path.strip_prefix("app://") {
+        valid_id(id)
+    } else if let Some(target) = path.strip_prefix("plugin://") {
+        target
+            .split_once('@')
+            .is_some_and(|(plugin, marketplace)| valid_id(plugin) && valid_id(marketplace))
+    } else {
+        return Err(CodexError::UnsupportedRecord);
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(CodexError::InvalidField)
+    }
 }
 
 type PaginatedEvent = (Role, EventKind, PrivateText, Option<ToolEvent>);

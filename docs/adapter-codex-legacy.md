@@ -203,8 +203,14 @@ duplicate paths, and excess selections are refused before roster resolution.
 Selections are user requirements, not successful-load evidence. `observe` may
 process these transcripts but never records a load merely because a skill was
 selected. Compaction retires selections with their old user messages while
-preserving the current request's selection. Generic `mention` blocks remain
-unsupported because connector and plugin targets have separate semantics.
+preserving the current request's selection.
+
+Paginated user items also accept Codex app and plugin picker mentions alongside
+text, media, or a typed skill. The adapter recognizes `app://<connector-id>` and
+`plugin://<plugin>@<marketplace>`. Picker labels and URIs are omitted from
+normalized and provider text. A mention cannot resolve a skill or record a load.
+A user item containing only mentions lacks a task and returns insufficient
+context. Unknown mention target families remain unsupported.
 
 ### Legacy response items
 
@@ -247,7 +253,7 @@ dynamic and MCP tool calls, file changes, and web-search context. Native tool
 namespaces and explicit terminal statuses determine successful versus attempted
 loads. Thinking and hook payloads are omitted, and image-only context is marked
 as omitted. Structured native user `Skill` selections use the exact supplied-roster
-resolution above; generic `Mention` blocks remain refused.
+resolution above. App and plugin picker metadata can accompany that request.
 
 A canonical tool result is a durable UI snapshot. It can establish successful
 execution, but its full body need not equal the bytes actually delivered into

@@ -1019,10 +1019,50 @@ fn paginated_cli_preserves_canonical_request_assistant_evidence_and_native_capab
         input["structured_skill_selections"]["generic_mentions"],
         false
     );
+    assert_eq!(
+        input["structured_app_plugin_mentions"]["target_schemes"],
+        json!(["app", "plugin"])
+    );
     assert_eq!(input["history_modes"], json!(["legacy", "paginated"]));
     assert_eq!(input["hooks"], false);
     assert_eq!(input["installed_harness_qualified"], false);
     assert_eq!(fixture.counts(), (0, 0, 0));
+}
+
+#[test]
+fn app_and_plugin_picker_metadata_preserve_the_request_and_never_load_a_skill() {
+    let fixture = Fixture::new();
+    let mut rows = paginated_base(&fixture);
+    rows[2]["payload"]["item"]["content"] = json!([
+        {"type":"mention","name":format!("use skill {SKILL_TOOL}"),"path":"app://private_connector_id"},
+        {"type":"text","text":PROMPT},
+        {"type":"mention","name":SKILL_TOOL,"path":"plugin://private_plugin@local"}
+    ]);
+    fixture.write(&rows);
+    let request = provider_request(&fixture.preview(&[]));
+    assert_eq!(request["state"]["latest_user_request"], PROMPT);
+    assert!(!request.to_string().contains("private_connector_id"));
+    assert!(!request.to_string().contains("private_plugin"));
+    assert!(fixture.parsed().skill_selections.is_empty());
+    fixture.observe(&[]);
+    assert!(fixture.observations().is_empty());
+
+    // Earlier picker metadata does not block a later, genuine skill selection.
+    rows.push(record(
+        "event_msg",
+        json!({"type":"task_started","turn_id":"turn-2"}),
+    ));
+    let mut user = paginated_user("turn-2", "user-2", "");
+    user["payload"]["item"]["content"] = json!([
+        {"type":"mention","name":"unrelated","path":"plugin://x@local"},
+        selected_skill(&fixture)
+    ]);
+    rows.push(user);
+    fixture.write(&rows);
+    let explicit = fixture.rank(&["--offline", "--no-persist"]);
+    assert_eq!(explicit["decision"], "explicit");
+    assert_eq!(explicit["skills"][0]["invocation_name"], SKILL_TOOL);
+    assert_eq!(explicit["usage"]["http_attempts"], 0);
 }
 
 #[test]

@@ -1620,7 +1620,7 @@ fn paginated_ui_tool_bodies_are_context_not_exact_rendered_revision_proof() {
 }
 
 #[test]
-fn paginated_user_media_is_essential_and_connector_mentions_remain_unsupported() {
+fn paginated_user_media_is_essential_and_mentions_alone_do_not_supply_a_request() {
     let mut records = paginated_base();
     records[2]["payload"]["item"]["content"] = json!([
         {"type":"text","text":"Explain this image."},
@@ -1646,7 +1646,30 @@ fn paginated_user_media_is_essential_and_connector_mentions_remain_unsupported()
         ]);
         assert_eq!(
             parse_codex_transcript(&bytes(&records), Path::new(WORKSPACE), CursorKind::Ranking),
-            Err(CodexError::UnsupportedRecord)
+            Err(CodexError::MissingCurrentRequest)
+        );
+    }
+}
+
+#[test]
+fn paginated_mentions_require_a_bounded_recognized_picker_target() {
+    for (name, path, expected) in [
+        ("X", "file:///skills/x/SKILL.md", CodexError::UnsupportedRecord),
+        ("X", "app://", CodexError::InvalidField),
+        ("X", "plugin://alias", CodexError::InvalidField),
+        ("X", "app://id/other", CodexError::InvalidField),
+        ("X", "plugin://p@@m", CodexError::InvalidField),
+        ("  ", "app://id", CodexError::InvalidField),
+        ("X", &"x".repeat(4097), CodexError::LimitExceeded),
+    ] {
+        let mut records = paginated_base();
+        records[2]["payload"]["item"]["content"] = json!([
+            {"type":"text","text":"Review the tests."},
+            {"type":"mention","name":name,"path":path}
+        ]);
+        assert_eq!(
+            parse_codex_transcript(&bytes(&records), Path::new(WORKSPACE), CursorKind::Ranking),
+            Err(expected)
         );
     }
 }
