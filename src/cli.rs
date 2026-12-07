@@ -3123,6 +3123,7 @@ fn observe_owned(
     // of its input instead of implying it did.
     let mut unread_backlog = false;
     let mut claude_responses = std::collections::BTreeMap::new();
+    let mut legacy_claude_window = None;
     let mut native_cursor_event_id = None;
     let (normalized_context, bytes_scanned) = if let Some(context_path) = context_file {
         let path = PathBuf::from(context_path);
@@ -3336,6 +3337,12 @@ fn observe_owned(
                 let kind = error.kind();
                 (kind.exit_code() as u8, kind.as_str(), error.to_string())
             })?;
+            // Only the native projection knows whether the original records
+            // declared parents. A null root is still an explicit declaration;
+            // a synthesized multi-block fragment edge is not one.
+            if !validated.had_parent_links && !validated.events.is_empty() {
+                legacy_claude_window = Some(snapshot.truncated_history);
+            }
             claude_responses = validated.responses;
             let events = validated.events;
             let current = events.iter().rev().find(|e| {
@@ -3404,7 +3411,21 @@ fn observe_owned(
         },
         target_agent_id: normalized_context.agent_id.clone(),
     };
-    let resolved_branch = if is_native && !pi_native && !codex_native {
+    let resolved_branch = if let Some(truncated) = legacy_claude_window {
+        let branch = crate::context::claude::legacy_linear_branch(
+            &normalized_context.events,
+            &branch_target,
+            truncated,
+        )
+        .map_err(|_| {
+            (
+                3u8,
+                "ambiguous-branch",
+                "Cannot resolve the legacy Claude observation lineage".into(),
+            )
+        })?;
+        crate::context::branch::BranchResolution::Resolved(branch)
+    } else if is_native && !pi_native && !codex_native {
         crate::context::branch::resolve_active_branch_with_response_evidence(
             &normalized_context.events,
             &branch_target,

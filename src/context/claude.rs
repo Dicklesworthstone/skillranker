@@ -318,7 +318,7 @@ pub fn select_claude_snapshot(
 /// Older linear records omit parent fields entirely. This explicit fallback is
 /// never applied to multiple declared native roots, a native fork, or mixed
 /// agent/branch namespaces. No source links or event identities are invented.
-fn legacy_linear_branch(
+pub(crate) fn legacy_linear_branch(
     events: &[NormalizedEvent],
     target: &BranchResolutionTarget,
     truncated: bool,

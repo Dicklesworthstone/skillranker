@@ -729,6 +729,57 @@ fn observe_boundary_imported_loads_cannot_claim_native_exposure_by_repeating_ids
 }
 
 #[test]
+fn observe_reads_parentless_claude_sessions_and_rejects_declared_roots() {
+    for declared_root in [false, true] {
+        let fixture = ObserveBoundaryFixture::new();
+        fixture.skill("workspace/.claude/skills", "review");
+        let path = fixture.root.join("workspace/legacy.jsonl");
+        let mut rows = [
+            serde_json::json!({"type":"user","uuid":"first","sessionId":"legacy",
+                "cwd":fixture.root.join("workspace"),"message":{"role":"user","content":"Inspect this"}}),
+            serde_json::json!({"type":"user","uuid":"second","sessionId":"legacy",
+                "message":{"role":"user","content":"Review this change"}}),
+            serde_json::json!({"type":"assistant","uuid":"call","sessionId":"legacy",
+                "message":{"role":"assistant","content":[
+                    {"type":"tool_use","id":"call-review","name":"review","input":{}}]}}),
+            serde_json::json!({"type":"tool_result","uuid":"result","sessionId":"legacy",
+                "tool_use_id":"call-review","content":"Skill loaded","is_error":false}),
+        ];
+        if declared_root {
+            for row in &mut rows {
+                row["parentUuid"] = serde_json::Value::Null;
+            }
+        }
+        let lines = rows.iter().map(ToString::to_string).collect::<Vec<_>>();
+        fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let output = fixture
+            .command()
+            .args(["observe", "--transcript"])
+            .arg(path)
+            .args(["--harness", "claude_code", "--dir"])
+            .arg(fixture.root.join("ledger"))
+            .arg("--json")
+            .output()
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        if declared_root {
+            assert_eq!(output.status.code(), Some(3), "{value}");
+            assert_eq!(value["error"]["kind"], "ambiguous-branch");
+            assert_eq!(fixture.counts(), (0, 0));
+        } else {
+            assert!(output.status.success(), "{value}");
+            assert_eq!(value["observations_recorded"], 1);
+            assert_eq!(fixture.counts(), (1, 1));
+            let db = Connection::open(fixture.root.join("ledger").join(LEDGER_FILE)).unwrap();
+            let state: String = db
+                .query_row("SELECT evidence_state FROM observations", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(state, "loaded");
+        }
+    }
+}
+
+#[test]
 fn observe_boundary_native_namespace_cannot_authorize_an_unresolved_fork() {
     let fixture = ObserveBoundaryFixture::new();
     fixture.skill("workspace/.claude/skills", "review");
