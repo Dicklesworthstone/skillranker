@@ -694,7 +694,7 @@ pub struct CalibrationArtifact {
     pub cases: Vec<CalibrationCaseInput>,
 }
 
-const fn default_min_split_cases() -> usize {
+pub(crate) const fn default_min_split_cases() -> usize {
     3
 }
 

@@ -1738,6 +1738,11 @@ Optional set recall measures the fraction of all acceptable skills recovered and
 is reported separately. This matters when a case has twenty acceptable skills
 but the shortlist holds eight.
 
+When preparing a calibration artifact with `--calibration-output`, set
+`--min-split-cases N` to require at least N independently judged families in
+**each** of training, validation, and holdout. The default is 3. The artifact
+records this minimum, and an undersized split prevents publication.
+
 Use `--complete-stages` to measure rerank below the production gate so low-gate
 cases have evidence for lower-threshold comparisons. Reports also show the
 actual gated decisions, operational failures over all attempted cases, and counts

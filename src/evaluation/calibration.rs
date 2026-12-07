@@ -27,6 +27,8 @@ pub struct CalibrationExportReceipt {
     pub frame_id: String,
     pub baseline_policy_id: String,
     pub cases: usize,
+    #[serde(default = "crate::learning::default_min_split_cases")]
+    pub min_split_cases: usize,
     pub training_judgments: usize,
     pub training_sources: usize,
     pub operational_failures: usize,
@@ -336,9 +338,31 @@ impl InferenceBaseline {
 pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
     cases: C,
     labels: L,
-    mut replays: R,
+    replays: R,
     clock: &EntryClock,
 ) -> Result<PreparedCalibrationExport, EvaluationError> {
+    prepare_calibration_export_with_minimum(
+        cases,
+        labels,
+        replays,
+        crate::learning::default_min_split_cases(),
+        clock,
+    )
+}
+
+/// Bind a prespecified minimum number of independent families to each split.
+pub fn prepare_calibration_export_with_minimum<C: BufRead, L: BufRead, R: BufRead>(
+    cases: C,
+    labels: L,
+    mut replays: R,
+    min_split_cases: usize,
+    clock: &EntryClock,
+) -> Result<PreparedCalibrationExport, EvaluationError> {
+    if !(1..=EVALUATION_CASE_RECORDS.max()).contains(&min_split_cases) {
+        return Err(invalid(
+            "minimum split size is outside the calibration case limits",
+        ));
+    }
     let frame = read_frame(cases, clock)?;
     let records: BTreeMap<_, _> = frame
         .iter()
@@ -473,7 +497,7 @@ pub fn prepare_calibration_export<C: BufRead, L: BufRead, R: BufRead>(
         policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
         baseline_policy,
         baseline_prior_snapshot,
-        min_split_cases: 3,
+        min_split_cases,
         unfinished_cases: 0,
         training_judgments: Vec::new(),
         training_case_bindings: Vec::new(),
@@ -583,6 +607,7 @@ impl PreparedCalibrationExport {
             frame_id: self.frame_id.clone(),
             baseline_policy_id: self.baseline_policy_id.clone(),
             cases: self.artifact.cases.len(),
+            min_split_cases: self.artifact.min_split_cases,
             training_judgments: self.artifact.training_judgments.len(),
             training_sources: self.artifact.training_case_bindings.len(),
             operational_failures: self

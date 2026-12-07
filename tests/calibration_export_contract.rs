@@ -588,6 +588,35 @@ fn calibration_export_cli_writes_private_consumable_evidence_without_clobbering(
 }
 
 #[test]
+fn calibration_export_cli_enforces_the_declared_minimum_for_each_split() {
+    let root = root();
+    write_inputs(&root, &cohort());
+    let mut valid = export_command(&root, "enough.json");
+    valid.args(["--min-split-cases", "2"]);
+    let output = run(valid);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["calibration_export"]["min_split_cases"], 2);
+    let artifact: CalibrationArtifact =
+        serde_json::from_slice(&fs::read(root.join("workspace/enough.json")).unwrap()).unwrap();
+    assert_eq!(artifact.min_split_cases, 2);
+
+    for minimum in ["0", "4", "999999999"] {
+        let mut refused = export_command(&root, "too-small.json");
+        refused.args(["--min-split-cases", minimum]);
+        assert!(!run(refused).status.success());
+        assert!(!root.join("workspace/too-small.json").exists());
+    }
+    let mut outside_export = command(&root);
+    outside_export.args(["eval", "--dataset", "frame.jsonl", "--min-split-cases", "3"]);
+    assert_eq!(run(outside_export).status.code(), Some(2));
+}
+
+#[test]
 fn calibration_export_cli_refuses_incomplete_frames_without_creating_an_artifact() {
     let root = root();
     let mut cohort = cohort();
