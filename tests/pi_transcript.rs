@@ -107,7 +107,7 @@ fn native_skill_expansion_keeps_exact_private_target_and_only_authored_arguments
         "Review the current change.\n/require-skill user-extra",
     );
     let snapshot = parse(header(None), &[user("selected", None, &expanded)]).unwrap();
-    assert_eq!(snapshot.cursor.parser_version, 2);
+    assert_eq!(snapshot.cursor.parser_version, 3);
     assert_eq!(snapshot.skill_selections.len(), 1);
     let selection = &snapshot.skill_selections[0];
     assert_eq!(selection.event_id.as_str(), "selected");
@@ -424,6 +424,43 @@ fn multiple_tool_calls_keep_native_ids_pair_results_and_resolve_one_branch() {
     };
     assert_eq!(active.events.len(), 6);
     assert!(!active.ancestor_chain_truncated);
+}
+
+#[test]
+fn a_mismatched_name_or_second_receipt_cannot_claim_a_successful_pi_call() {
+    let rows = [
+        user("request", None, "compare two guides"),
+        assistant(
+            "calls",
+            "request",
+            json!([
+                {"type":"toolCall","id":"a","name":"read","arguments":{}},
+                {"type":"toolCall","id":"b","name":"read","arguments":{}}
+            ]),
+        ),
+        result("foreign", "calls", "a", "other", "wrong tool", false),
+        result("late", "foreign", "a", "read", "already consumed", false),
+        result("valid", "late", "b", "read", "guide", false),
+        result("duplicate", "valid", "b", "read", "guide again", false),
+    ];
+    let snapshot = parse(header(None), &rows).unwrap();
+    assert!(snapshot.missing_tool_counterpart);
+    let statuses: Vec<_> = snapshot
+        .context
+        .events
+        .iter()
+        .filter(|e| e.kind == EventKind::ToolResult)
+        .map(|e| e.tool.as_ref().unwrap().status)
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            ToolStatus::Unknown,
+            ToolStatus::Unknown,
+            ToolStatus::Succeeded,
+            ToolStatus::Unknown
+        ]
+    );
 }
 
 #[test]

@@ -584,10 +584,15 @@ fn observing_pi_orphans_cannot_credit_a_named_skill_load() {
         let mut query = connection.prepare(
             "SELECT evidence_state, attributed_event_id FROM observations ORDER BY evidence_state"
         ).unwrap();
-        let evidence: Vec<(String, Option<String>)> = query.query_map([], |row|
-            Ok((row.get(0)?, row.get(1)?))
-        ).unwrap().collect::<Result<_, _>>().unwrap();
-        assert_eq!(evidence, vec![("attempted".into(), None), ("loaded".into(), None)]);
+        let evidence: Vec<(String, Option<String>)> = query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            evidence,
+            vec![("attempted".into(), None), ("loaded".into(), None)]
+        );
     }
 }
 

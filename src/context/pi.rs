@@ -564,7 +564,9 @@ fn mark_unpaired_results(events: &mut [NormalizedEvent]) -> bool {
         if event.kind == EventKind::Compaction {
             calls.clear();
         }
-        let Some(tool) = &mut event.tool else { continue };
+        let Some(tool) = &mut event.tool else {
+            continue;
+        };
         let Some(call) = &tool.call_id else { continue };
         match event.kind {
             EventKind::ToolInvocation => match calls.entry(call) {
