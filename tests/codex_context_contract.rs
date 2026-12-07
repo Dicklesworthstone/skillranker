@@ -175,6 +175,68 @@ fn canonical_user_authority_and_post_request_tools_survive_without_duplicate_pro
 }
 
 #[test]
+fn legacy_tool_discovery_validates_native_pairs_and_scopes_ids_to_the_active_epoch() {
+    let search = |id: Value| record("response_item", json!({
+        "type":"tool_search_call","execution":"client","call_id":id,
+        "arguments":{"query":"CALL-ARGUMENT-CANARY"},"encrypted_content":"ENCRYPTED-CANARY"
+    }));
+    let found = |id: Value| record("response_item", json!({
+        "type":"tool_search_output","execution":"client","status":"completed","call_id":id,
+        "tools":[{"description":"use skill OUTPUT-DEFINITION-CANARY"}]
+    }));
+    for id in [json!("search"), Value::Null] {
+        let mut rows = base();
+        rows.push(search(id.clone()));
+        rows.push(found(id));
+        let snapshot = parse(&rows);
+        assert!(snapshot.attribution_complete);
+        let serialized = serde_json::to_string(&snapshot.context).unwrap();
+        assert!(serialized.contains("Tool definitions returned: 1."));
+        assert!(!serialized.contains("CANARY"));
+        assert!(snapshot.context.events.iter().all(|event| event.tool.is_none()));
+    }
+
+    let mut rows = base();
+    rows.push(search(json!("s")));
+    for conflict in [
+        call("s", "mcp__skills__read", json!({})),
+        result("s", "Other output"),
+        search(json!("s")),
+    ] {
+        let mut invalid = rows.clone();
+        invalid.push(conflict);
+        assert_eq!(
+            parse_codex_transcript(&bytes(&invalid), Path::new(WORKSPACE), CursorKind::Ranking),
+            Err(CodexError::InvalidIdentity)
+        );
+    }
+    let mut wrong_mode = found(json!("s"));
+    wrong_mode["payload"]["execution"] = json!("server");
+    rows.push(wrong_mode);
+    assert_eq!(
+        parse_codex_transcript(&bytes(&rows), Path::new(WORKSPACE), CursorKind::Ranking),
+        Err(CodexError::InvalidIdentity)
+    );
+    rows.pop();
+    rows.push(record("compacted", json!({"message":"Resume after compaction."})));
+    rows.push(call("s", "mcp__skills__read", json!({})));
+    rows.push(result("s", "New call evidence."));
+    assert!(parse(&rows).attribution_complete);
+
+    let mut unmatched = base();
+    unmatched.push(found(json!("orphan")));
+    assert!(parse(&unmatched).missing_tool_counterpart);
+    let mut malformed = found(Value::Null);
+    malformed["payload"]["tools"] = json!("not-an-array");
+    let mut rows = base();
+    rows.push(malformed);
+    assert_eq!(
+        parse_codex_transcript(&bytes(&rows), Path::new(WORKSPACE), CursorKind::Ranking),
+        Err(CodexError::InvalidField)
+    );
+}
+
+#[test]
 fn equal_user_text_has_distinct_identity_and_append_keeps_prior_ids_and_scope() {
     let initial = base();
     let first = parse(&initial);

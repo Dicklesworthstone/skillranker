@@ -310,6 +310,40 @@ fn provider_request(preview: &Value) -> Value {
 }
 
 #[test]
+fn legacy_deferred_tool_discovery_keeps_rank_and_observe_available() {
+    let fixture = Fixture::new();
+    let mut rows = fixture.base();
+    rows.push(record("response_item", json!({
+        "type":"tool_search_call", "call_id":"search", "execution":"client",
+        "arguments":{"query":"PRIVATE_SEARCH_QUERY"}
+    })));
+    rows.push(record("response_item", json!({
+        "type":"tool_search_output", "call_id":"search", "execution":"client", "status":"completed",
+        "tools":[{"name":SKILL_TOOL,"description":"PRIVATE_SEARCH_SCHEMA"}]
+    })));
+    fixture.write(&rows);
+    let request = provider_request(&fixture.preview(&[]));
+    assert_eq!(request["state"]["latest_user_request"], PROMPT);
+    let wire = request.to_string();
+    assert!(wire.contains("Tool definitions returned: 1."));
+    assert!(!wire.contains("PRIVATE_SEARCH_QUERY"));
+    assert!(!wire.contains("PRIVATE_SEARCH_SCHEMA"));
+    let hidden = provider_request(&fixture.preview(&["--no-tools"]));
+    assert!(!hidden.to_string().contains("Tool definitions returned:"));
+    fixture.observe(&[]);
+    assert!(fixture.observations().is_empty());
+
+    // The independently paired, actually executed skill still supplies evidence.
+    rows.extend(fixture.skill_call("actual-load"));
+    rows.push(receipt("actual-load", false));
+    fixture.write(&rows);
+    fixture.observe(&[]);
+    let evidence = fixture.observations();
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(evidence[0].2, "loaded");
+}
+
+#[test]
 fn native_preview_uses_canonical_request_configured_inventory_and_post_request_evidence() {
     let fixture = Fixture::new();
     let mut rows = fixture.base();

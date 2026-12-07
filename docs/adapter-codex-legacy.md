@@ -194,6 +194,14 @@ context. Unknown mention target families remain unsupported.
 
 ### Legacy response items
 
+Deferred tool discovery (`tool_search_call` / `tool_search_output`) contributes
+a tool-activity summary and the count of returned entries. Query arguments,
+tool definitions, and encrypted fields stay out of normalized and provider
+text. `--no-tools` hides these summaries. Discovery supplies no skill load or
+roster entry. Explicit search IDs share collision checks with normal tool calls
+and expire on compaction or rollback. A receipt with a missing identified call
+retains the existing incomplete-counterpart behavior.
+
 The persisted generic `function_call_output.output` body does not serialize the
 upstream success flag. Such a result remains `Unknown`; full-looking output,
 an empty error list, or a familiar tool name cannot establish success.

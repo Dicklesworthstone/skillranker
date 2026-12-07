@@ -523,6 +523,7 @@ fn parse_window(
     let mut native_turn: Option<TurnId> = None;
     let mut native_turns = BTreeSet::new();
     let mut calls = BTreeMap::<String, NativeCall>::new();
+    let mut search_calls = BTreeMap::new();
     let mut result_ids = BTreeSet::new();
     let mut response_ids = BTreeSet::new();
     let mut missing_tool_counterpart = false;
@@ -566,6 +567,7 @@ fn parse_window(
             // surviving conversation stays readable; only call-identity scope
             // resets, so later reused IDs cannot borrow a previous receipt.
             calls.clear();
+            search_calls.clear();
             result_ids.clear();
             response_ids.clear();
             if is_event(&record.value, "thread_rolled_back") {
@@ -752,6 +754,7 @@ fn parse_window(
                 &branch,
                 &turn,
                 &mut calls,
+                &mut search_calls,
                 &mut result_ids,
                 &outcomes,
                 &mut missing_tool_counterpart,
@@ -843,6 +846,8 @@ fn validate_record(value: &Value, workspace: &Path) -> Result<(), CodexError> {
                 | "reasoning"
                 | "function_call"
                 | "function_call_output"
+                | "tool_search_call"
+                | "tool_search_output"
                 | "custom_tool_call"
                 | "custom_tool_call_output"
                 | "local_shell_call"
@@ -1152,6 +1157,7 @@ fn normalize_response(
     branch: &Option<BranchId>,
     turn: &Option<TurnId>,
     calls: &mut BTreeMap<String, NativeCall>,
+    search_calls: &mut BTreeMap<String, String>,
     results: &mut BTreeSet<String>,
     outcomes: &BTreeMap<String, McpOutcome>,
     missing: &mut bool,
@@ -1179,6 +1185,49 @@ fn normalize_response(
                 content_text(payload.get("content").ok_or(CodexError::InvalidField)?)?;
             body = clean_text(Role::Assistant, &content);
         }
+        search @ ("tool_search_call" | "tool_search_output") => {
+            // Deferred-tool discovery lists capabilities. No listed tool has
+            // been invoked. Keep only source-proven activity in the tool
+            // context, never names, schemas, arguments or encrypted content.
+            role = Role::Tool;
+            let execution = text(payload, "execution")?;
+            if execution.trim().is_empty() {
+                return Err(CodexError::InvalidField);
+            }
+            let id = optional_text(payload, "call_id")?;
+            if let Some(id) = id {
+                ToolCallId::new(id).map_err(|_| CodexError::InvalidIdentity)?;
+                if calls.contains_key(id) || results.contains(id) {
+                    return Err(CodexError::InvalidIdentity);
+                }
+            }
+            if search == "tool_search_call" {
+                payload.get("arguments").ok_or(CodexError::InvalidField)?;
+                let _ = optional_text(payload, "status")?;
+                if let Some(id) = id
+                    && search_calls.insert(id.to_owned(), execution.to_owned()).is_some()
+                {
+                    return Err(CodexError::InvalidIdentity);
+                }
+                body = PrivateText::new("Requested tool discovery.");
+            } else {
+                text(payload, "status")?;
+                let tools = payload.get("tools").and_then(Value::as_array)
+                    .ok_or(CodexError::InvalidField)?;
+                if let Some(id) = id {
+                    match search_calls.get(id) {
+                        Some(mode) if mode != execution => return Err(CodexError::InvalidIdentity),
+                        Some(_) => {}
+                        None => {
+                            *missing = true;
+                            search_calls.insert(id.to_owned(), execution.to_owned());
+                        }
+                    }
+                    results.insert(id.to_owned());
+                }
+                body = PrivateText::new(format!("Tool definitions returned: {}.", tools.len()));
+            }
+        }
         "function_call" | "custom_tool_call" | "local_shell_call" => {
             kind = EventKind::ToolInvocation;
             let call = if text(payload, "type")? == "local_shell_call" {
@@ -1193,7 +1242,7 @@ fn normalize_response(
             } else {
                 text(payload, "name")?
             };
-            if name.trim().is_empty() || calls.contains_key(call) {
+            if name.trim().is_empty() || calls.contains_key(call) || search_calls.contains_key(call) {
                 return Err(CodexError::InvalidIdentity);
             }
             let mut parsed_arguments = None;
@@ -1250,7 +1299,7 @@ fn normalize_response(
                 return Err(CodexError::InvalidField);
             }
             if let Some(call) = call
-                && !results.insert(call.to_owned())
+                && (search_calls.contains_key(call) || !results.insert(call.to_owned()))
             {
                 return Err(CodexError::InvalidIdentity);
             }
