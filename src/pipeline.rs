@@ -3924,7 +3924,15 @@ async fn rank_once(
     // process with the same request waits for that lease and is then served
     // the pair it recorded; if the leader fails, the follower sends itself.
     // Leases need the persistent cache and persistent runtime state.
+    // A cache-only consumer can use a completed evaluation immediately. On a
+    // miss it has no provider work to share and must not wait for or own a lease.
+    let send_admission = admit_provider_attempt(
+        current_receipt.network_consent(),
+        current_receipt.credential(),
+    );
     if cached.is_none()
+        && args.cursor.is_none()
+        && send_admission.is_ok()
         && store.store.is_some()
         && matches!(gate.runtime_state(), StoreAccess::Enabled)
         && let Some(dir) = &args.cache_dir
@@ -4045,7 +4053,9 @@ async fn rank_once(
                     "Follower deadline reached while request was owned by active leader",
                 ));
             }
-            // Refuse before building a client when policy forbids any send.
+            // Keep the original refusal for cache-only consumers. Eligible senders
+            // also revalidate current policy after any wait and before using a client.
+            send_admission.map_err(admission_refusal)?;
             authorize_send(
                 clock,
                 &config_files,

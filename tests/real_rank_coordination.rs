@@ -705,6 +705,52 @@ fn completed_lease_with_absent_pair_reacquires_leadership_before_fresh_evaluatio
 }
 
 #[test]
+fn cache_only_misses_do_not_own_provider_work() {
+    let f = Fixture::new(CONSENT);
+    f.claude_session("read-only-consumers", TASK);
+    let provider = Provider::start(&f, "useful", &[]);
+
+    for (flags, reason) in [
+        (&["--offline"][..], "cache-miss"),
+        (&[][..], "credential-absent"),
+    ] {
+        let out = f
+            .sr_command(&provider, flags)
+            .env_remove("TYPESAFE_API_KEY")
+            .output()
+            .unwrap();
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["error"]["kind"], reason, "{doc}");
+        assert_eq!(doc["usage"]["http_attempts"], 0);
+    }
+
+    let cache = rusqlite::Connection::open(f.cache_dir().join("sr/cache.sqlite3")).unwrap();
+    let leases: i64 = cache
+        .query_row("SELECT count(*) FROM sr_coordination_leases", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(leases, 0, "readers must leave the first lease for a sender");
+    let live = f.sr_command(&provider, &[]).output().unwrap();
+    assert!(
+        live.status.success(),
+        "{}",
+        String::from_utf8_lossy(&live.stdout)
+    );
+
+    let offline = f
+        .sr_command(&provider, &["--offline"])
+        .env_remove("TYPESAFE_API_KEY")
+        .output()
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&offline.stdout).unwrap();
+    assert!(offline.status.success(), "{doc}");
+    assert_eq!(doc["decision"], "ranked");
+    assert_eq!(doc["usage"]["http_attempts"], 0);
+    assert_eq!(stages(&provider.finish()), ["wide", "rerank"]);
+}
+
+#[test]
 fn an_unacquirable_lease_sends_uncoordinated_instead_of_a_false_timeout() {
     // A lease that cannot be acquired (the store busy for the whole retry
     // window) is no evidence of a leader. The run must send on its own, not
