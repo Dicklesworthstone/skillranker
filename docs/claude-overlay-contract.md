@@ -34,6 +34,8 @@ Satisfies boundary `p3_claude_overlay` (`sr-roadmap-l1i.4.5`).
 
 ### 6. Session and Branch Association
 - The hook's `session_id` is bound to the overlay result. Cross-session reads and parent/subagent cursor sharing are forbidden.
+- Run the hook in the session workspace. A supplied hook `cwd` and each retained transcript `cwd` must agree with that workspace, including declarations on sidechains and on a pending prompt flushed during ranking. Legacy payloads can omit `cwd`. A conflicting declaration withholds advice.
+- When the recorded user prompt includes an image or document, the overlay keeps the hook text and reports the omitted attachment for that request. Earlier turns' attachments do not change the current request's coverage.
 
 ## Verification Matrix
 

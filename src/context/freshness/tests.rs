@@ -245,7 +245,7 @@ fn overlay(
         fs::write(&path, lines(&[user("history", None, "Previous turn")])).unwrap();
     }
     let mut hook = json!({"hook_event_name":"UserPromptSubmit","session_id":"session-1",
-        "prompt":"Repair tests","transcript_path":path});
+        "prompt":"Repair tests","transcript_path":path,"cwd":root});
     if let Some(id) = prompt_id {
         hook["prompt_id"] = json!(id);
     }
@@ -304,6 +304,7 @@ fn prompt_echo_requires_identity_session_parent_and_text_without_extra_activity(
         "missing-event-id",
         "session",
         "missing-session",
+        "workspace",
         "parent",
         "text",
         "assistant",
@@ -325,6 +326,7 @@ fn prompt_echo_requires_identity_session_parent_and_text_without_extra_activity(
                 flushed["promptId"] = json!("pending");
             }
             "session" => flushed["sessionId"] = json!("foreign-session"),
+            "workspace" => flushed["cwd"] = json!("/foreign-workspace"),
             "missing-session" => {
                 flushed.as_object_mut().unwrap().remove("sessionId");
             }

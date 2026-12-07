@@ -2139,7 +2139,7 @@ async fn rank_once(
                     ),
                 },
             )?;
-            let hook_input = crate::adapter::ClaudeUserPromptSubmit::from_json(
+            let mut hook_input = crate::adapter::ClaudeUserPromptSubmit::from_json(
                 &bytes,
                 crate::adapter::UnknownFieldPolicy::RetainAdditive,
             )
@@ -2149,6 +2149,18 @@ async fn rank_once(
                     format!("Invalid hook input: {e}"),
                 )
             })?;
+            // Configuration and roster authority already belong to this
+            // invocation's workspace. A payload cannot redirect either one.
+            if let Some(cwd) = &hook_input.cwd {
+                if !crate::context::claude::workspace_matches(cwd.as_str(), &args.workspace) {
+                    return Err(failure(
+                        ErrorKind::InvalidUsage,
+                        "Claude hook cwd differs from the selected workspace",
+                    ));
+                }
+            } else {
+                hook_input.cwd = Some(PrivateText::new(args.workspace.to_string_lossy()));
+            }
             // A turn a background task's notification started, while the agent
             // was idle, is a harness event rather than a user request. Under the
             // default policy it is counted apart as a non-turn and never sent,
@@ -2237,6 +2249,10 @@ async fn rank_once(
                 crate::context::overlay::OverlayError::AmbiguousBranch => failure(
                     ErrorKind::AmbiguousBranch,
                     "Transcript branch cannot be resolved",
+                ),
+                crate::context::overlay::OverlayError::WorkspaceMismatch => failure(
+                    ErrorKind::InvalidUsage,
+                    "Claude transcript belongs to a different workspace",
                 ),
                 _ => failure(
                     ErrorKind::MalformedInput,

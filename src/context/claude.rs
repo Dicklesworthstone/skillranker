@@ -58,6 +58,15 @@ impl std::fmt::Display for ClaudeSelectionError {
 
 impl std::error::Error for ClaudeSelectionError {}
 
+/// Compare a Claude cwd declaration with the already selected workspace.
+/// Source text cannot redirect the reader or authorize a filesystem lookup.
+pub(crate) fn workspace_matches(declared: &str, workspace: &Path) -> bool {
+    let path = Path::new(declared);
+    path.is_absolute()
+        && !path.components().any(|part| part == Component::ParentDir)
+        && path.components().eq(workspace.components())
+}
+
 /// Validated local records, also usable by bounded observation ingestion.
 /// An incremental prefix is not proof of the latest live request: callers that
 /// need that request must use select_claude_snapshot.
@@ -130,16 +139,10 @@ pub fn validate_claude_snapshot(
                 main_session = Some(session.clone());
             }
         }
-        if let Some(recorded_workspace) = &record.workspace {
-            let recorded_workspace = Path::new(recorded_workspace);
-            if !recorded_workspace.is_absolute()
-                || recorded_workspace
-                    .components()
-                    .any(|part| part == Component::ParentDir)
-                || recorded_workspace.components().ne(workspace.components())
-            {
-                return Err(ClaudeSelectionError::WorkspaceMismatch);
-            }
+        if let Some(declared) = &record.workspace
+            && !workspace_matches(declared, workspace)
+        {
+            return Err(ClaudeSelectionError::WorkspaceMismatch);
         }
         had_parent_links |= !record.sidechain && record.parent_declared;
         partial |= record.content_omitted;

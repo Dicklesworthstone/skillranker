@@ -61,6 +61,47 @@ fn wrong_native_session_is_rejected_with_an_honest_matching_twin() {
     let error = apply_claude_prompt_overlay(&bad).expect_err("foreign transcript must be refused");
     assert!(!format!("{error}").contains("foreign-private-session"));
 }
+
+#[test]
+fn hook_checks_workspace_even_on_a_sidechain_without_disclosing_its_path() {
+    for (cwd, accepted) in [
+        ("/work/current/.", true),
+        ("/work/elsewhere", false),
+        ("/work/sibling/../current", false),
+        ("current", false),
+    ] {
+        let mut side = event("side", Some("root"));
+        side["isSidechain"] = json!(true);
+        side["cwd"] = json!(cwd);
+        let mut req = request(&[event("root", None), side], "new");
+        req.hook_input.cwd = Some(skillranker::context::PrivateText::new("/work/current"));
+        let result = apply_claude_prompt_overlay(&req);
+        if accepted {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            let err = result.unwrap_err();
+            assert_eq!(err, OverlayError::WorkspaceMismatch);
+            assert!(!err.to_string().contains(cwd));
+        }
+    }
+}
+
+#[test]
+fn only_the_matched_prompt_inherits_omitted_attachments() {
+    let mut recorded = event("native-id", None);
+    recorded["promptId"] = json!("current-id");
+    recorded["message"]["content"] = json!([
+        {"type":"text","text":"compare the image"},
+        {"type":"image","source":{"type":"base64","data":"fixture"}}
+    ]);
+    for (prompt_id, expected) in [("current-id", true), ("next-id", false)] {
+        let result =
+            apply_claude_prompt_overlay(&request(std::slice::from_ref(&recorded), prompt_id))
+                .unwrap();
+        assert_eq!(result.current_request.attachments_omitted, expected);
+        assert_eq!(result.current_request.text.as_str(), "current request");
+    }
+}
 #[test]
 fn subagent_sidechain_leaves_do_not_make_the_main_chain_unresolvable() {
     // A session that spawned a subagent has extra leaves: the sidechain's

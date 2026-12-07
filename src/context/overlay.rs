@@ -50,6 +50,7 @@ pub enum OverlayError {
         transcript_session: SessionId,
     },
     CrossSessionReadForbidden,
+    WorkspaceMismatch,
     AmbiguousBranch,
     /// A background-task notification delivered inside a turn already under
     /// way under the same prompt id: not a user turn (sr-jdji).
@@ -81,6 +82,7 @@ impl fmt::Display for OverlayError {
             Self::CrossSessionReadForbidden => {
                 f.write_str("cross-session transcript read is forbidden")
             }
+            Self::WorkspaceMismatch => f.write_str("Claude workspace identity does not match"),
         }
     }
 }
@@ -121,6 +123,7 @@ pub struct ClaudeOverlayResult {
 #[derive(Clone)]
 pub(crate) struct PromptEcho {
     id: EventId,
+    workspace: Option<PrivateText>,
     session: Option<SessionId>,
     parent: Option<EventId>,
     text: PrivateText,
@@ -143,6 +146,7 @@ impl PromptEcho {
         })?;
         Some(Self {
             id: id.clone(),
+            workspace: request.hook_input.cwd.clone(),
             session: result.session_id.clone(),
             parent: event.parent_id.clone(),
             text: event.text.clone(),
@@ -160,6 +164,7 @@ impl PromptEcho {
                 return false;
             };
             if record.metadata.sidechain
+                || !record.workspace_agrees(self.workspace.as_ref())
                 || record.metadata.attachments_omitted
                 || record.metadata.content_omitted
                 || record
@@ -386,10 +391,14 @@ pub fn apply_claude_prompt_overlay_before(
     // Only the actual user text event can bind promptId to the record UUID.
     // Its accompanying tool-result fragments retain their own identities.
     let mut prompt_records: BTreeSet<EventId> = BTreeSet::new();
+    let mut omitted_attachments = BTreeSet::new();
     let mut turn_under_way = false;
     let mut native_lineage = false;
     for record in retained {
         checkpoint(clock)?;
+        if !record.workspace_agrees(hook.cwd.as_ref()) {
+            return Err(OverlayError::WorkspaceMismatch);
+        }
         if let Some(observed) = &record.metadata.session_id {
             match hook_session_id.as_ref() {
                 Some(expected) if expected != observed => {
@@ -440,6 +449,13 @@ pub fn apply_claude_prompt_overlay_before(
             // becomes main-agent context, even in an anonymous legacy file.
             if record.metadata.sidechain {
                 continue;
+            }
+            if record.metadata.attachments_omitted
+                && event.role == Role::User
+                && event.kind == EventKind::Message
+                && let Some(id) = &event.event_id
+            {
+                omitted_attachments.insert(id.clone());
             }
             if let Some(prompt_id) = &prompt_event_id
                 && let Some(recorded_prompt) = &record.recorded_prompt
@@ -527,6 +543,9 @@ pub fn apply_claude_prompt_overlay_before(
         }
     }
 
+    let attachments_omitted = matched_index
+        .and_then(|idx| work_events[idx].event_id.as_ref())
+        .is_some_and(|id| omitted_attachments.contains(id));
     if let Some(idx) = matched_index {
         // Event identity cannot turn an assistant/tool record into a user turn.
         let linked = work_events[idx]
@@ -598,7 +617,7 @@ pub fn apply_claude_prompt_overlay_before(
     let current_request = CurrentRequest {
         event_id: prompt_event_id.clone(),
         text: hook.prompt.clone(),
-        attachments_omitted: false,
+        attachments_omitted,
         essential_attachment_missing: false,
     };
 
@@ -661,6 +680,17 @@ struct OverlayRecord {
     recorded_prompt: Option<EventId>,
     task_notification: bool,
     notification_origin: bool,
+}
+
+impl OverlayRecord {
+    fn workspace_agrees(&self, expected: Option<&PrivateText>) -> bool {
+        match (&self.metadata.workspace, expected) {
+            (Some(declared), Some(expected)) => {
+                super::claude::workspace_matches(declared, Path::new(expected.as_str()))
+            }
+            _ => true,
+        }
+    }
 }
 
 fn project_overlay_record(line: &[u8]) -> Result<OverlayRecord, OverlayError> {

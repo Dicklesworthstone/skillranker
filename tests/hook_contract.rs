@@ -194,6 +194,33 @@ fn user_event(id: &str, parent: Option<&str>, session: &str, text: &str) -> serd
     })
 }
 
+#[test]
+fn hook_withholds_conflicting_payload_and_transcript_workspaces() {
+    let fixture = HookFixture::new();
+    for declared_by_hook in [true, false] {
+        let foreign = "/another-private-workspace";
+        let mut record = user_event("previous", None, &fixture.session_id, "Prior request");
+        record["cwd"] = json!(foreign);
+        fixture.write_transcript(&[record]);
+        let mut hook = json!({"hook_event_name":"UserPromptSubmit","session_id":fixture.session_id,
+            "prompt":"New request","prompt_id":"new","transcript_path":fixture.transcript_path()});
+        if declared_by_hook {
+            hook["cwd"] = json!(foreign);
+        }
+        let output = fixture.run_hook(&serde_json::to_vec(&hook).unwrap(), &[]);
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty());
+        let diagnostics = String::from_utf8_lossy(&output.stderr);
+        let expected = if declared_by_hook {
+            "Claude hook cwd differs from the selected workspace"
+        } else {
+            "Claude transcript belongs to a different workspace"
+        };
+        assert!(diagnostics.contains(expected), "{diagnostics}");
+        assert!(!diagnostics.contains(foreign));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Unit & property checks on hook input & overlay
 // ---------------------------------------------------------------------------
