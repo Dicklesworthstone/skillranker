@@ -195,3 +195,39 @@ fn unidentified_events_do_not_acquire_active_membership() {
     }
     assert_only_active(&active_events, &other);
 }
+
+#[test]
+fn evidence_follows_resolved_parents_when_the_receipt_was_listed_first() {
+    let mut events = pair(None, None, "alpha");
+    events.reverse();
+    let lineage = skillranker::context::branch::resolve_active_branch(
+        &events,
+        &skillranker::context::branch::BranchResolutionTarget::default(),
+    );
+    let (observations, loaded) = extract(&events, lineage.active_branch().unwrap());
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0].state, LoadState::ObservedLoaded);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].skill_id.as_str(), "alpha");
+}
+
+#[test]
+fn a_lineage_boundary_is_effective_with_no_uuid_or_outside_the_tool_delta() {
+    for boundary_id in [None, Some(EventId::new("next-turn").unwrap())] {
+        let mut events = pair(None, None, "alpha");
+        for event in &mut events {
+            event.turn_id = None;
+            event.tool.as_mut().unwrap().call_id = None;
+        }
+        let mut boundary = events[0].clone();
+        boundary.role = Role::User;
+        boundary.kind = EventKind::Message;
+        boundary.event_id = boundary_id;
+        boundary.tool = None;
+        let active = branch(&[events[0].clone(), boundary, events[1].clone()]);
+        let (observations, loaded) = extract(&events, &active);
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].state, LoadState::Attempted);
+        assert!(loaded.is_empty());
+    }
+}

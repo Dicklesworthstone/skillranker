@@ -22,7 +22,7 @@ use crate::identity::{
 };
 use crate::privacy::redaction::{REDACTION_MARKER, redacted_head_end, redacted_tail_start};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 mod association;
 mod dispatch;
@@ -624,26 +624,41 @@ fn active_tool_events<'a>(
     events: &'a [NormalizedEvent],
     active_branch: Option<&'a ActiveBranch>,
 ) -> impl Iterator<Item = &'a NormalizedEvent> {
-    let identities = active_branch.map(|branch| {
-        branch
-            .events
+    let supplied = active_branch.map(|_| {
+        events
             .iter()
             .filter_map(|event| {
-                Some((
+                let key = (
+                    event.agent_id.as_ref(),
+                    event.branch_id.as_ref(),
+                    event.event_id.as_ref()?,
+                );
+                Some((key, event))
+            })
+            .collect::<BTreeMap<_, _>>()
+    });
+    // Parent links establish the execution order, independently of the order
+    // of records in the input. Keep the lineage's non-tool events as barriers
+    // even when an observation delta omits them or they have no UUID. Only
+    // tool records actually supplied in this pass can yield load evidence.
+    active_branch
+        .map_or(events, |branch| branch.events.as_slice())
+        .iter()
+        .filter_map(move |event| {
+            let Some(supplied) = &supplied else {
+                return Some(event);
+            };
+            if event.tool.is_none() {
+                return Some(event);
+            }
+            supplied
+                .get(&(
                     event.agent_id.as_ref(),
                     event.branch_id.as_ref(),
                     event.event_id.as_ref()?,
                 ))
-            })
-            .collect::<BTreeSet<_>>()
-    });
-    events.iter().filter(move |event| {
-        identities.as_ref().is_none_or(|ids| {
-            event.event_id.as_ref().is_some_and(|id| {
-                ids.contains(&(event.agent_id.as_ref(), event.branch_id.as_ref(), id))
-            })
+                .copied()
         })
-    })
 }
 
 /// Extract local skill load observations from normalized events.
