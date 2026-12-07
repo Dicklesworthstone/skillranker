@@ -370,3 +370,52 @@ fn configured_exclusions_use_exact_bindings_and_preserve_alias_closure() {
         assert_eq!(independent["skills"][0]["invocation_name"], "unrelated");
     }
 }
+
+#[test]
+fn cli_exclusions_union_with_config_and_filter_both_explicit_and_ordinary_ranking() {
+    let fixture = Fixture::new();
+    let alpha = success(fixture.run("/use-skill alpha", &["--offline", "--no-persist"]));
+    let alpha_id = alpha["skills"][0]["skill_id"].as_str().unwrap();
+    let config_dir = fixture.0.join("config/sr");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "[ranking]\nexclude_skills = [\"manual\"]\n",
+    )
+    .unwrap();
+    let exclusions = ["--exclude-skill", alpha_id, "--exclude-skill", "beta"];
+    for name in ["alpha", "beta", "manual"] {
+        let mut args = vec!["--offline", "--no-persist", "--timeout-ms", "10000"];
+        args.extend(exclusions);
+        let output = fixture.run(&format!("/use-skill {name}"), &args);
+        assert_eq!(output.status.code(), Some(5), "{name}: {output:?}");
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["error"]["kind"], "unresolved-explicit");
+        assert_eq!(value["usage"]["http_attempts"], 0);
+    }
+
+    let preview = success(fixture.run(
+        "Review the Rust changes.",
+        &[
+            "--exclude-skill",
+            alpha_id,
+            "--dry-run",
+            "--timeout-ms",
+            "10000",
+        ],
+    ));
+    let stage = &preview["provider_request"]["stages"][0];
+    let request: Value = serde_json::from_str(stage["request"].as_str().unwrap()).unwrap();
+    let candidates = request["questions"]["which"]["criteria"]
+        .as_object()
+        .unwrap();
+    assert_eq!(stage["candidates"], 1, "{preview}");
+    assert!(
+        candidates
+            .values()
+            .any(|text| text.as_str().unwrap().starts_with("beta: "))
+    );
+
+    let fresh = success(fixture.run("/use-skill alpha", &["--offline", "--no-persist"]));
+    assert_eq!(fresh["skills"][0]["skill_id"], alpha_id, "{fresh}");
+}

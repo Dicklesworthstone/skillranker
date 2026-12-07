@@ -532,6 +532,7 @@ compatible earlier `rank --save-case` evidence.
 | `--timeout-ms N` | `3000` | Whole one-shot ranking deadline; applied separately to each TUI/watch refresh |
 | `--roster FILE` | Harness discovery | Replace discovery with an explicit inventory |
 | `--require-skill ID` | None | Resolve an explicit required skill; repeatable |
+| `--exclude-skill NAME_OR_ID` | None | Exclude a skill and its aliases for this run. Repeat to add more exclusions. |
 | `--latest` | Off | Explicitly choose the newest discovered session |
 | `--context-profile PROFILE` | `standard` | Choose standard context or the bounded `minimal` disclosure profile |
 | `--no-tools` | Off | Remove tool arguments and results from outgoing context |

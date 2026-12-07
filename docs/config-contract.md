@@ -46,7 +46,7 @@ their text cannot appear in Display, Debug, or the public issue list.
 | `ranking.gate`, `ranking.fits` ([0,1]) | `SR_GATE`, `SR_FITS` | `--gate`, `--fits` | allowed | allowed | allowed | allowed |
 | `ranking.w_fit` / `w_prior` / `w_phase` | — | — | allowed | allowed | — | — |
 | `ranking.timeout_ms` (201–60,000) | `SR_TIMEOUT_MS` | `--timeout-ms` | allowed | forbidden | allowed | allowed |
-| `ranking.exclude_skills` (≤128) | — | — | allowed | allowed | — | — |
+| `ranking.exclude_skills` (≤128) | — | `--exclude-skill` (repeatable) | allowed | allowed | — | allowed |
 | `roster.roots` (≤32) | — | — | allowed | allowed (contained) | — | — |
 | `privacy.redaction`, `privacy.raw_retention` | — | — | reserved | reserved | — | — |
 

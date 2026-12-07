@@ -411,6 +411,10 @@ fn project_roots_stay_inside_the_workspace_and_lists_only_grow() {
                 list(&["legacy-skill", "noisy-skill"]),
             ),
         ],
+        cli: vec![entry(
+            "ranking.exclude_skills",
+            list(&["legacy-skill", "session-skill"]),
+        )],
         ..ConfigSources::default()
     })
     .unwrap();
@@ -431,10 +435,17 @@ fn project_roots_stay_inside_the_workspace_and_lists_only_grow() {
         .iter()
         .map(SkillReference::as_str)
         .collect();
-    assert_eq!(excluded, ["noisy-skill", "legacy-skill"]);
+    assert_eq!(excluded, ["noisy-skill", "legacy-skill", "session-skill"]);
     assert_eq!(
         config.source(SettingKey::RankingExcludeSkills),
-        ValueSource::Union([ConfigLayer::TrustedUser, ConfigLayer::Project].into())
+        ValueSource::Union(
+            [
+                ConfigLayer::TrustedUser,
+                ConfigLayer::Project,
+                ConfigLayer::Cli
+            ]
+            .into()
+        )
     );
     assert_private(&format!("{config:?}"), &["team skills", "noisy-skill"]);
 
@@ -690,7 +701,7 @@ fn duplicate_unknown_nonfinite_and_out_of_range_values_fail_together() {
             var("TYPESAFE_OTHER", "ignored"),
             var("HOME", "/home/private"),
         ],
-        cli: vec![entry("ranking.exclude_skills", list(&["a"]))],
+        cli: vec![entry("roster.roots", list(&["a"]))],
     })
     .unwrap_err();
     use ConfigLayer::{Cli, Environment as Env, Project, TrustedUser as User};
@@ -713,7 +724,7 @@ fn duplicate_unknown_nonfinite_and_out_of_range_values_fail_together() {
         (Env, IssueKey::Unknown, P::UnknownKey),
         (Env, known(K::RankingTop), P::WrongType),
         (Env, known(K::RankingShortlist), P::WrongType),
-        (Cli, known(K::RankingExcludeSkills), P::ForbiddenInLayer),
+        (Cli, known(K::RosterRoots), P::ForbiddenInLayer),
     ];
     for (layer, key, problem) in &expected {
         assert!(

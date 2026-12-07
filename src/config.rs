@@ -322,7 +322,7 @@ pub static KEY_SPECS: [KeySpec; 27] = {
         managed(spec(K::RankingWPrior, "ranking.w_prior", unit(0.0, 0.5), S::Ordinary,                       [Allowed,      Allowed,      Forbidden,    Forbidden])),
         managed(spec(K::RankingWPhase, "ranking.w_phase", unit(0.0, 1.0), S::Ordinary,                       [Allowed,      Allowed,      Forbidden,    Forbidden])),
         flag(env(spec(K::RankingTimeoutMs, "ranking.timeout_ms", timeout, S::Ordinary,                       [Allowed,      Forbidden,    Allowed,      Allowed]), "SR_TIMEOUT_MS"), "--timeout-ms"),
-        spec(K::RankingExcludeSkills, "ranking.exclude_skills", V::SkillReferences, S::Ordinary,             [Allowed,      Allowed,      Forbidden,    Forbidden]),
+        flag(spec(K::RankingExcludeSkills, "ranking.exclude_skills", V::SkillReferences, S::Ordinary,             [Allowed,      Allowed,      Forbidden,    Allowed]), "--exclude-skill"),
         spec(K::RosterRoots, "roster.roots", V::SkillRoots, S::SkillRootAccess,                              [Allowed,      Allowed,      Forbidden,    Forbidden]),
         spec(K::PrivacyRedaction, "privacy.redaction", V::Reserved, S::Reserved,                             RESERVED),
         spec(K::PrivacyRawRetention, "privacy.raw_retention", V::Reserved, S::Reserved,                      RESERVED),
