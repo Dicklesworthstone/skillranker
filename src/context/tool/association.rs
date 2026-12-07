@@ -53,11 +53,21 @@ pub(super) fn register<K: Ord>(
 /// must not acquire authority merely by carrying a tool name and arguments.
 pub(super) fn take<K: Ord>(
     pending: &mut BTreeMap<K, PendingCall>,
-    key: &K,
+    key: K,
     calls: &mut [AssociatedToolCall],
+    identified_orphan_index: Option<usize>,
 ) -> (Option<usize>, bool) {
-    let Some(state) = pending.get_mut(key) else {
-        return (None, false);
+    let state = match pending.entry(key) {
+        Entry::Occupied(slot) => slot.into_mut(),
+        Entry::Vacant(slot) => {
+            // A standalone named receipt can supply historical load evidence.
+            // Retain its explicit ID so a second receipt or a later invocation
+            // cannot claim the same identity within this epoch.
+            if let Some(index) = identified_orphan_index {
+                slot.insert(PendingCall::Completed(index));
+            }
+            return (None, false);
+        }
     };
     match *state {
         PendingCall::Waiting(index) => {

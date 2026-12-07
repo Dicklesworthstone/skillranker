@@ -375,8 +375,9 @@ fn associate_tool_event_iter<'a>(
                     error_lines,
                 });
 
-                let completed = tool.result.is_some()
-                    && matches!(tool.status, ToolStatus::Succeeded | ToolStatus::Failed);
+                // Native combined records may attest terminal status while
+                // omitting the result body (e.g. Codex display snapshots).
+                let completed = matches!(tool.status, ToolStatus::Succeeded | ToolStatus::Failed);
                 if let Some(cid) = &tool.call_id {
                     association::register(
                         &mut pending_by_call_id,
@@ -408,13 +409,20 @@ fn associate_tool_event_iter<'a>(
                     })
                     .unwrap_or((None, Vec::new()));
 
+                let idx = associated.len();
                 let (matched_idx, mut ambiguous) = if let Some(cid) = &tool.call_id {
-                    association::take(&mut pending_by_call_id, &(scope, cid), &mut associated)
+                    association::take(
+                        &mut pending_by_call_id,
+                        (scope, cid),
+                        &mut associated,
+                        Some(idx),
+                    )
                 } else {
                     association::take(
                         &mut pending_by_name,
-                        &(scope, event.turn_id.as_ref(), tool_name_str),
+                        (scope, event.turn_id.as_ref(), tool_name_str),
                         &mut associated,
+                        None,
                     )
                 };
 

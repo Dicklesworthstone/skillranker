@@ -319,3 +319,46 @@ fn name_conflicts_do_not_poison_an_unrelated_call() {
         "other-invocation"
     );
 }
+
+#[test]
+fn standalone_identified_receipts_keep_evidence_only_while_the_id_is_unique() {
+    use skillranker::identity::EventId;
+
+    let mut context = normalized("reference-loader");
+    let invocation = context.events.remove(0);
+    let orphan = &context.events[0];
+    let calls = associate_tool_events(std::slice::from_ref(orphan), 200);
+    assert_eq!(calls[0].status, ToolStatus::Succeeded);
+    assert!(calls[0].invocation_event_id.is_none());
+    assert_eq!(
+        extract_loaded_skill_records(
+            &context.events,
+            &resolver(),
+            None,
+            &ContextEpoch::new("epoch").unwrap(),
+        )
+        .len(),
+        1
+    );
+
+    let mut later = orphan.clone();
+    later.event_id = Some(EventId::new("second").unwrap());
+    context.events.push(later);
+    assert_no_load(&context);
+
+    // The first receipt predates this invocation. A fresh-looking receipt
+    // after it cannot turn the reused ID into an unambiguous pair.
+    context.events.insert(1, invocation);
+    assert_no_load(&context);
+}
+
+#[test]
+fn terminal_invocations_without_a_result_body_cannot_be_completed_twice() {
+    for status in [ToolStatus::Succeeded, ToolStatus::Failed] {
+        let mut context = normalized("reference-loader");
+        let tool = context.events[0].tool.as_mut().unwrap();
+        tool.status = status;
+        assert!(tool.result.is_none());
+        assert_no_load(&context);
+    }
+}
