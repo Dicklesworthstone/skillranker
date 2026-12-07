@@ -1788,6 +1788,21 @@ variants retain their original task family and split.
 
 ### Spend the evaluation budget deliberately
 
+To run a previous sample against fresh decisions or revised independent labels,
+pass its JSON report (or the standalone `sample_manifest` object) to
+`--sample-manifest`. For example:
+
+```bash
+sr eval --dataset frame.jsonl --labels labels.jsonl --sample-size 40 --json > first.json
+sr eval --dataset frame.jsonl --labels revised-labels.jsonl --sample-manifest first.json --json
+```
+
+The rerun checks the supplied frame's split, policy, family representatives,
+strata and ordered selection against the manifest. Its report retains the
+original manifest ID and marks `sample_manifest_source` as
+`supplied-unverified`. A live rerun also requires its usual network consent
+and attempt budget.
+
 `--sample-size` freezes a sampling manifest before selected cases run. Unless
 replaying a recorded draw, omit `--seed` for a fresh seed from trusted OS randomness.
 The unit is one representative per independent task family, selected by a

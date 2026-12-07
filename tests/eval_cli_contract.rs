@@ -438,6 +438,53 @@ fn sampled_eval_reuses_the_same_draw_when_provider_outcomes_change() {
 }
 
 #[test]
+fn frozen_sample_manifest_reuses_report_or_manifest_without_redrawing() {
+    let root = temp_root();
+    let (cases, labels) = uniform_frame(&root, 8);
+    let draw = json_report(&run_sr(&root, &[
+        "eval", "--dataset", &cases, "--labels", &labels, "--sample-size", "2", "--json",
+    ]));
+    assert_eq!(draw["sample_manifest_source"], "generated");
+    let path = root.join("sample.json");
+    let rerun = || run_sr(&root, &[
+        "eval", "--dataset", &cases, "--labels", &labels, "--sample-manifest",
+        path.to_str().unwrap(), "--json",
+    ]);
+    let rows: Vec<Value> = fs::read_to_string(&cases).unwrap().lines().map(|line| {
+        let mut row: Value = serde_json::from_str(line).unwrap();
+        row["decision"] = Value::from("unavailable");
+        row["suggested_skills"] = serde_json::json!([]);
+        row
+    }).collect();
+    write_jsonl(&root, "frame.jsonl", &rows);
+    for artifact in [&draw, &draw["sample_manifest"]] {
+        fs::write(&path, serde_json::to_vec(artifact).unwrap()).unwrap();
+        let report = json_report(&rerun());
+        assert_eq!(report["sample_manifest"], draw["sample_manifest"]);
+        assert_eq!(report["sample_manifest_source"], "supplied-unverified");
+        assert_eq!(report["loss_summary"]["total_loss"], 4);
+        assert_eq!(report["design_weighted_loss"]["r_hat_observed"], 1.0);
+        assert_eq!(report["accounting"]["http_attempts"], 0);
+    }
+
+    // A recomputed digest cannot legitimize a different draw from this seed.
+    let mut changed: skillranker::evaluation::FrozenSampleManifest =
+        serde_json::from_value(draw["sample_manifest"].clone()).unwrap();
+    changed.selected_cases.reverse();
+    for (i, entry) in changed.selected_cases.iter_mut().enumerate() {
+        entry.sample_order = i + 1;
+    }
+    changed.manifest_id = format!("man-{}", &changed.compute_manifest_digest()[..16]);
+    fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+    assert!(!rerun().status.success());
+    fs::write(&path, serde_json::to_vec(&draw).unwrap()).unwrap();
+    write_jsonl(&root, "frame.jsonl", &rows[1..]);
+    assert!(!rerun().status.success());
+    fs::write(&path, br#"{"kind":"report","kind":"report"}"#).unwrap();
+    assert!(!rerun().status.success());
+}
+
+#[test]
 fn labeled_frame_scores_the_frozen_loss_and_keeps_unjudged_cases_visible() {
     let root = temp_root();
     let cases = write_jsonl(
@@ -608,6 +655,9 @@ fn frame_flags_reject_incoherent_combinations_before_reading_inputs() {
     let root = temp_root();
     let (cases, labels) = uniform_frame(&root, 3);
     for args in [
+        vec!["eval", "--dataset", "/missing", "--sample-manifest", "/missing"],
+        vec!["eval", "--dataset", "/missing", "--labels", "/missing", "--sample-size", "2",
+             "--sample-manifest", "/missing"],
         vec![
             "eval",
             "--dataset",
@@ -949,6 +999,33 @@ fn live_inputs(root: &std::path::Path, labels: &[(&str, &[String])]) -> (String,
         write_jsonl(root, "live-cases.jsonl", &cases),
         write_jsonl(root, "live-labels.jsonl", &judged),
     )
+}
+
+#[test]
+fn frozen_sample_manifest_limits_live_sends_to_the_original_draw() {
+    let root = live_workspace();
+    let ids = roster_ids(&root);
+    let (cases, labels) = live_inputs(&root, &[("case-a", &ids[..1]), ("case-b", &ids[1..])]);
+    let execute = |option: &str, value: &str| {
+        let provider = LiveProvider::start(&root, "useful");
+        let out = run_live(&root, provider.port, &[
+            "eval", "--dataset", &cases, "--labels", &labels, "--online", "--allow-network",
+            "--max-requests", "4", option, value, "--json",
+        ]);
+        let served = provider.finish();
+        let report = json_report(&out);
+        assert_eq!(served.len(), 2);
+        assert_eq!(report["accounting"]["http_attempts"], 2);
+        assert_eq!(report["completeness"]["cases_requested"], 1);
+        report
+    };
+    let first = execute("--sample-size", "1");
+    let path = root.join("previous.json");
+    fs::write(&path, serde_json::to_vec(&first).unwrap()).unwrap();
+    let reused = execute("--sample-manifest", path.to_str().unwrap());
+    assert_eq!(reused["sample_manifest"], first["sample_manifest"]);
+    assert_eq!(reused["cases"][0]["case_id"], first["cases"][0]["case_id"]);
+    assert_eq!(reused["sample_manifest_source"], "supplied-unverified");
 }
 
 #[test]

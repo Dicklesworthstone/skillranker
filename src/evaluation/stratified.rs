@@ -1081,6 +1081,33 @@ pub fn replay_manifest_sample(
 
     let reps = select_family_representatives(cases, manifest.split, manifest.representative_rule)?;
 
+    // The digest can be recomputed by the artifact's supplier. Verify that
+    // the frozen seed and allocations reproduce the ordered selection too.
+    let allocation = AllocationMethod::Explicit {
+        allocations: manifest
+            .strata
+            .iter()
+            .map(|(key, stratum)| (key.clone(), stratum.sample_size))
+            .collect(),
+    };
+    let reproduced = draw_stratified_sample_with_rule(
+        &reps,
+        manifest.split,
+        manifest.total_sampled_families,
+        &allocation,
+        manifest.randomization_provenance.clone(),
+        manifest.representative_rule,
+        &manifest.policy_id,
+        manifest.created_at_unix_ms,
+    )?;
+    if reproduced.selected_cases != manifest.selected_cases
+        || reproduced.design_status != manifest.design_status
+    {
+        return Err(EvaluationError::ManifestVerificationFailure(
+            "frozen selection does not match the recorded seed and allocation".into(),
+        ));
+    }
+
     let rep_lookup: BTreeMap<&CaseKey, &EvaluationCaseRecord> =
         reps.iter().map(|c| (&c.key, c)).collect();
 

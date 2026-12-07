@@ -9,8 +9,8 @@ use crate::evaluation::design_weighted::{
 };
 use crate::evaluation::stratified::{
     AllocationMethod, DesignStatus, FamilyRepresentativeRule, FrozenSampleManifest,
-    RandomizationProvenance, draw_os_seed, draw_stratified_sample, select_family_representatives,
-    verify_manifest_against_frame,
+    RandomizationProvenance, draw_os_seed, draw_stratified_sample, replay_manifest_sample,
+    select_family_representatives, verify_manifest_against_frame,
 };
 use crate::evaluation::{
     CaseKey, EvaluationCaseRecord, EvaluationError, EvaluationMetrics, EvaluationSplit,
@@ -270,6 +270,9 @@ pub struct EvaluationBatchReport {
     /// The sample frozen before its selected cases were joined and scored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sample_manifest: Option<FrozenSampleManifest>,
+    /// Whether this run made a draw or reused a caller-supplied one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_manifest_source: Option<SampleManifestSource>,
     /// Horvitz-Thompson loss over a probability sample or census; never for a
     /// diagnostic fixed-seed selection.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -547,6 +550,7 @@ pub fn execute_evaluation_batch<R: BufRead>(
         metrics: None,
         reconciliation: None,
         sample_manifest: None,
+        sample_manifest_source: None,
         design_weighted_loss: None,
         disclosure_preflight: None,
         review_queue: None,
@@ -564,6 +568,36 @@ pub fn execute_evaluation_batch<R: BufRead>(
         ))
     })?;
     Ok(report)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SampleManifestSource {
+    Generated,
+    SuppliedUnverified,
+}
+
+/// Sampling is independent of network consent and ranking outcomes.
+pub enum FrameSelection {
+    All,
+    Draw(FrameSampling),
+    Reuse(Box<FrozenSampleManifest>),
+}
+
+impl From<Option<FrameSampling>> for FrameSelection {
+    fn from(request: Option<FrameSampling>) -> Self {
+        request.map_or(Self::All, Self::Draw)
+    }
+}
+
+impl FrameSelection {
+    fn source(&self) -> Option<SampleManifestSource> {
+        match self {
+            Self::All => None,
+            Self::Draw(_) => Some(SampleManifestSource::Generated),
+            Self::Reuse(_) => Some(SampleManifestSource::SuppliedUnverified),
+        }
+    }
 }
 
 /// A requested stratified sample of a labeled frame's task families.
@@ -589,14 +623,16 @@ pub const DESIGN_WEIGHTED_ALPHA: f64 = 0.05;
 pub fn execute_labeled_frame_evaluation<C: BufRead, L: BufRead>(
     cases: C,
     labels: L,
-    sampling: Option<FrameSampling>,
+    sampling: impl Into<FrameSelection>,
     created_at_unix_ms: u64,
 ) -> Result<EvaluationBatchReport, EvaluationError> {
     let records = parse_case_records_streaming(cases)?;
     let labels = parse_labels_streaming(labels)?;
     verify_split_isolation(&records)?;
+    let sampling = sampling.into();
+    let source = sampling.source();
     let (evaluated, manifest) = select_frame(records, &labels, sampling, created_at_unix_ms)?;
-    score_frame(evaluated, &labels, manifest, FrameRun::recorded())
+    score_frame(evaluated, &labels, manifest, source, FrameRun::recorded())
 }
 
 /// The frame's cases to evaluate: all of them, or the representatives a
@@ -604,7 +640,7 @@ pub fn execute_labeled_frame_evaluation<C: BufRead, L: BufRead>(
 fn select_frame(
     records: Vec<crate::evaluation::EvaluationCaseRecord>,
     labels: &[crate::evaluation::JudgedLabel],
-    sampling: Option<FrameSampling>,
+    sampling: FrameSelection,
     created_at_unix_ms: u64,
 ) -> Result<
     (
@@ -615,8 +651,20 @@ fn select_frame(
 > {
     // Validate the full frame before sampling can hide an ambiguous label ID.
     super::verify_label_families(&records, labels)?;
-    let Some(request) = sampling else {
-        return Ok((records, None));
+    let request = match sampling {
+        FrameSelection::All => return Ok((records, None)),
+        FrameSelection::Draw(request) => request,
+        FrameSelection::Reuse(manifest) => {
+            if records.iter().any(|case| {
+                case.split != manifest.split || case.key.policy_id != manifest.policy_id
+            }) {
+                return Err(EvaluationError::ManifestVerificationFailure(
+                    "the supplied frame must match the manifest split and policy".into(),
+                ));
+            }
+            let sampled = replay_manifest_sample(&manifest, &records)?;
+            return Ok((sampled, Some(*manifest)));
+        }
     };
     let (manifest, mut representatives) =
         freeze_frame_sample(&records, request, created_at_unix_ms)?;
@@ -670,6 +718,7 @@ fn score_frame(
     evaluated: Vec<crate::evaluation::EvaluationCaseRecord>,
     labels: &[crate::evaluation::JudgedLabel],
     manifest: Option<FrozenSampleManifest>,
+    sample_manifest_source: Option<SampleManifestSource>,
     run: FrameRun,
 ) -> Result<EvaluationBatchReport, EvaluationError> {
     let (resolved, reconciliation) = join_evaluation_frame(&evaluated, labels)?;
@@ -844,6 +893,7 @@ fn score_frame(
         metrics: Some(metrics),
         reconciliation: Some(reconciliation),
         sample_manifest: manifest,
+        sample_manifest_source,
         design_weighted_loss,
         disclosure_preflight: run.preflight,
         review_queue,
@@ -1288,7 +1338,7 @@ pub fn execute_live_frame_evaluation_with_description_overlays<L: BufRead>(
 pub fn execute_live_frame_evaluation_with_ranking_experiment<L: BufRead>(
     cases: Vec<LiveEvaluationCase>,
     labels: L,
-    sampling: Option<FrameSampling>,
+    sampling: impl Into<FrameSelection>,
     current_roster: &BTreeSet<String>,
     variant_rosters: &BTreeMap<VariantKind, BTreeSet<String>>,
     description_overlays: Option<&crate::experiments::DescriptionOverlays>,
@@ -1337,7 +1387,7 @@ impl EvaluationVariants<'_> {
 fn execute_live_frame_variants<L: BufRead>(
     cases: Vec<LiveEvaluationCase>,
     labels: L,
-    sampling: Option<FrameSampling>,
+    sampling: impl Into<FrameSelection>,
     current_roster: &BTreeSet<String>,
     variants: EvaluationVariants<'_>,
     limits: LiveBatchLimits,
@@ -1394,6 +1444,8 @@ fn execute_live_frame_variants<L: BufRead>(
             ));
         }
     }
+    let sampling = sampling.into();
+    let source = sampling.source();
     let (selected, manifest) = select_frame(stubs, &labels, sampling, created_at_unix_ms)?;
     let requested_cases = selected.len();
     // Freeze the declared cohort before preflight, budget, or provider outcomes
@@ -2085,7 +2137,7 @@ fn execute_live_frame_variants<L: BufRead>(
             WorkloadProjection::from_main(&main, main_cases)
         },
     });
-    score_frame(executed, &labels, manifest, run)
+    score_frame(executed, &labels, manifest, source, run)
 }
 
 /// A rate with its exact denominator and a 95% Wilson interval.
@@ -3227,6 +3279,13 @@ fn explain_report(report: &EvaluationBatchReport) -> ReportExplanation {
     }
     match (&report.sample_manifest, &report.design_weighted_loss) {
         (Some(manifest), design) => {
+            if report.sample_manifest_source == Some(SampleManifestSource::SuppliedUnverified) {
+                assumptions.push(
+                    "This run reuses the supplied draw. Its original randomization provenance is \
+                     unverified, and the rerun contributes no additional sampled families."
+                        .into(),
+                );
+            }
             assumptions.push(format!(
                 "One representative per task family was selected ({:?} rule) and the \
                  manifest was frozen before labels were joined.",
@@ -3239,8 +3298,8 @@ fn explain_report(report: &EvaluationBatchReport) -> ReportExplanation {
                         .into(),
                 ),
                 DesignStatus::StratifiedProbabilitySample => assumptions.push(
-                    "Selection is uniform without replacement within each stratum from a \
-                     recorded OS-random seed."
+                    "Design-weighted inference assumes uniform selection without replacement \
+                     within each stratum from the recorded OS-random seed."
                         .into(),
                 ),
                 DesignStatus::FullCensus => assumptions.push(
