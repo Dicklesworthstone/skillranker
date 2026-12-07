@@ -150,13 +150,17 @@ impl Fixture {
     }
 
     fn run(&self, prompt: &str, args: &[&str]) -> Output {
+        self.run_with_events(prompt, &[], args)
+    }
+
+    fn run_with_events(&self, prompt: &str, events: &[Value], args: &[&str]) -> Output {
         let context = json!({
             "schema_version": 1, "harness": "claude_code", "producer_id": "authority-test",
             "workspace_root": self.0.join("workspace"), "session_id": "session-1",
             "agent_id": null, "branch_id": null, "context_epoch": null,
             "current_request": {"event_id": "request-1", "text": prompt,
                 "attachments_omitted": false, "essential_attachment_missing": false},
-            "events": [], "explicit_skill_references": [], "supplied_loads": []
+            "events": events, "explicit_skill_references": [], "supplied_loads": []
         });
         std::fs::write(
             self.0.join("workspace/context.json"),
@@ -472,5 +476,35 @@ fn invalid_or_oversized_explicit_diagnostics_withhold_the_whole_value() {
             value["error"]["message"],
             "The requested operation is unavailable."
         );
+    }
+}
+
+#[test]
+fn an_unresolved_historical_requirement_keeps_authority_on_the_next_turn() {
+    let fixture = Fixture::new();
+    let event = |id: &str, parent: Option<&str>, text: &str| {
+        json!({
+            "event_id": id, "parent_id": parent, "turn_id": null, "agent_id": null,
+            "branch_id": null, "role": "user", "kind": "message", "timestamp_unix_ms": null,
+            "text": text, "tool": null
+        })
+    };
+    // A natural or slash directive names an invocation. It need not parse as
+    // an opaque skill ID; even a reserved ID spelling must reach the roster.
+    for prompt in ["continue", "/use-skill alpha"] {
+        let events = [
+            event("prior", None, "/use-skill __none__"),
+            event("request-1", Some("prior"), prompt),
+        ];
+        let output = fixture.run_with_events(
+            prompt,
+            &events,
+            &["--offline", "--no-persist", "--timeout-ms", "10000"],
+        );
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(5), "{document}");
+        assert_eq!(document["error"]["kind"], "unresolved-explicit");
+        assert_eq!(document["unresolved"][0]["reference"], "__none__");
+        assert_eq!(document["unresolved"][0]["reason"], "missing");
     }
 }

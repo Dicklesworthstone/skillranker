@@ -2512,12 +2512,13 @@ async fn rank_once(
     // Combine explicit skill directives from CLI flags, context, and anchor.
     // Exclusions come from trusted configuration and from any turn's
     // directives: they defeat advisory suggestions and conflict with a request.
-    let mut explicit_directives = args.require_skills.clone();
-    for ref_id in &normalized_context.explicit_skill_references {
-        if !explicit_directives.contains(ref_id) {
-            explicit_directives.push(ref_id.clone());
-        }
-    }
+    // Prompt directives name exact invocations as well as opaque skill IDs.
+    // Preserve every target until the roster can resolve or reject it.
+    let mut explicit_directives: Vec<String> = args
+        .require_skills
+        .iter()
+        .map(|id| id.as_str().to_owned())
+        .collect();
     let mut explicit_exclusions: Vec<String> = effective
         .exclude_skills()
         .iter()
@@ -2527,11 +2528,7 @@ async fn rank_once(
         for directive in &a.directives {
             match directive.kind {
                 crate::context::anchor::AnchorDirectiveKind::Require => {
-                    if let Ok(id) = SkillId::new(&directive.target)
-                        && !explicit_directives.contains(&id)
-                    {
-                        explicit_directives.push(id);
-                    }
+                    explicit_directives.push(directive.target.clone());
                 }
                 crate::context::anchor::AnchorDirectiveKind::Exclude => {
                     if !explicit_exclusions.contains(&directive.target) {
@@ -2582,11 +2579,7 @@ async fn rank_once(
     // parsed the full current prompt and active history before redaction.
     let needs_explicit = !explicit_directives.is_empty()
         || !selected_skill_requirements.is_empty()
-        || anchor_res.anchor().is_some_and(|anchor| {
-            anchor.directives.iter().any(|directive| {
-                directive.kind == crate::context::anchor::AnchorDirectiveKind::Require
-            })
-        });
+        || !normalized_context.explicit_skill_references.is_empty();
     let tool_roots: Vec<PathBuf> = TRUSTED_TOOL_ROOTS.iter().map(PathBuf::from).collect();
     let (roster, captured_signals) = if needs_explicit {
         (roster_source.load_concurrent(cx, clock).await?, None)
@@ -2682,10 +2675,7 @@ async fn rank_once(
     }
     selected_ids.extend(normalized_context.explicit_skill_references.iter().cloned());
     let explicit_req = ExplicitResolutionRequest {
-        cli_required_skills: explicit_directives
-            .iter()
-            .map(|id| id.as_str().to_string())
-            .collect(),
+        cli_required_skills: explicit_directives,
         cli_excluded_skills: explicit_exclusions,
         context_skill_references: selected_ids,
         context_excluded_skills: Vec::new(),
