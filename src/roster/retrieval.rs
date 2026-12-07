@@ -735,17 +735,10 @@ async fn retrieve_with<'a>(
         let started = std::time::Instant::now();
         let build_result = async {
             let mut docs = Vec::with_capacity(selected.len());
-            // ResolvedRoster guarantees canonical IDs are unique. The map is local
-            // to these exact documents, not reconstructed from a search string.
-            let by_id: BTreeMap<_, _> = roster
-                .skills()
-                .iter()
-                .map(|s| (&s.record().id, s))
-                .collect();
             for skill in &selected {
                 retrieval_checkpoint(cx, clock)?;
-                let resolved = by_id
-                    .get(&skill.record.id)
+                let resolved = roster
+                    .skill_for_binding(&skill.binding.id)
                     .ok_or(RetrievalError::EngineContract)?;
                 let mut unique_names = BTreeSet::new();
                 let names = std::iter::once(skill.binding.invocation.as_str())

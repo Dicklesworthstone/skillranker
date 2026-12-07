@@ -175,9 +175,7 @@ pub fn capture<'a>(
     let mut content_scope = BTreeSet::new();
     for id in content {
         let record = roster
-            .skills()
-            .iter()
-            .find(|skill| skill.bindings().iter().any(|b| &b.id == id))
+            .skill_for_binding(id)
             .ok_or(RevalidationError::UnknownDependency)?;
         content_scope.insert(record.record().id.clone());
     }

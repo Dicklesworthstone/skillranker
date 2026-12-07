@@ -349,6 +349,10 @@ impl ResolvedRoster {
                 })
         })
     }
+    /// Look up the physical skill owning a binding, including a noncanonical alias.
+    pub(super) fn skill_for_binding(&self, id: &SkillId) -> Option<&ResolvedSkill> {
+        self.ids.get(id).map(|&(skill, _)| &self.skills[skill])
+    }
     pub fn exact_id(&self, id: &SkillId) -> ExactResolution<'_> {
         self.ids
             .get(id)

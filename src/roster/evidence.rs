@@ -231,15 +231,6 @@ fn visibility_reason(resolution: ExactResolution<'_>) -> Result<Option<Reason>, 
     }
 }
 
-fn sibling_ids<'r>(roster: &'r ResolvedRoster, target: &SkillId) -> Vec<&'r SkillId> {
-    roster
-        .skills()
-        .iter()
-        .find(|skill| skill.bindings().iter().any(|b| &b.id == target))
-        .map(|skill| skill.bindings().iter().map(|b| &b.id).collect())
-        .unwrap_or_default()
-}
-
 /// Trace one skill ID through the roster stages. Each stage is reported only
 /// when it actually ran for that candidate; a later stage after a decisive
 /// exclusion is `not-evaluated` unless it evaluated the candidate anyway.
@@ -273,19 +264,21 @@ pub fn trace(
     // Policy and retrieval act per skill, so any binding of the target's file
     // counts. Retrieval never sees explicitly excluded skills, but it does see
     // loaded references, so a loaded candidate still reports its admission.
-    // Only policy and retrieval need the file's other bindings; skip the scan
+    // Only policy and retrieval need the file's other bindings; skip the lookup
     // when neither was evaluated.
     let needs_siblings = policy.is_some()
         || matches!(
             retrieval,
             RetrievalView::Admitted { .. } | RetrievalView::Empty
         );
-    let siblings = if needs_siblings {
-        sibling_ids(roster, target)
+    let bindings = if needs_siblings {
+        roster
+            .skill_for_binding(target)
+            .map_or(&[][..], |skill| skill.bindings())
     } else {
-        Vec::new()
+        &[]
     };
-    let any = |set: &BTreeSet<&SkillId>| siblings.iter().any(|id| set.contains(id));
+    let any = |set: &BTreeSet<&SkillId>| bindings.iter().any(|binding| set.contains(&binding.id));
     let explicitly_excluded = policy.is_some_and(|p| any(p.excluded));
     let snoozed = policy.is_some_and(|p| any(p.snoozed));
     if let Some(policy) = policy {
