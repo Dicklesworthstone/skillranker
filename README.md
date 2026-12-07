@@ -1264,7 +1264,10 @@ compaction, uncertain loaded-state evidence cannot suppress a skill indefinitely
 `--why-not SKILL_ID --explain` follows a candidate through discovery, visibility
 and restrictions, local policy, Quill admission, the wide shortlist, fit/none
 eligibility, final ordering, and publication. It reports the first decisive
-exclusion and any later stages actually evaluated.
+exclusion and any later stages actually evaluated. On an offline cache miss or
+provider refusal, the trace shows which local stages completed. `--why-not` limits it to
+the requested skill. If the wide answer succeeded before rerank failed, its shortlist decision
+also appears. The command keeps the original failure status and usage.
 
 ```bash
 sr rank --context scratch/context.json --allow-network \

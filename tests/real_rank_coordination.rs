@@ -705,6 +705,58 @@ fn completed_lease_with_absent_pair_reacquires_leadership_before_fresh_evaluatio
 }
 
 #[test]
+fn why_not_preserves_evidence_up_to_the_failed_stage() {
+    let f = Fixture::new(CONSENT);
+    f.claude_session("failed-stage-explanation", TASK);
+    let provider = Provider::start(&f, "unauthorized-rerank", &[]);
+    for (flags, reason, attempts, wide_status) in [
+        (
+            &["--offline", "--why-not", "alpha", "--explain"][..],
+            "cache-miss",
+            0,
+            "not-evaluated",
+        ),
+        (
+            &["--why-not", "alpha", "--explain"][..],
+            "authentication",
+            2,
+            "passed",
+        ),
+    ] {
+        let out = f.sr_command(&provider, flags).output().unwrap();
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(!out.status.success(), "{doc}");
+        assert_eq!(doc["error"]["kind"], reason);
+        assert_eq!(doc["usage"]["http_attempts"], attempts);
+        let entries = doc["trace"]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 8);
+        for (stage, status) in [
+            ("discovery", "passed"),
+            ("local-policy", "passed"),
+            ("wide-shortlist", wide_status),
+            ("fit-none", "not-evaluated"),
+            ("ordering", "not-evaluated"),
+            ("publication", "not-evaluated"),
+        ] {
+            let entry = entries
+                .iter()
+                .find(|entry| entry["stage"] == stage)
+                .unwrap();
+            assert_eq!(entry["skill_id"], "alpha");
+            assert_eq!(entry["status"], status, "{doc}");
+            if status == "not-evaluated" {
+                assert!(entry["value"].is_null());
+            } else if stage == "wide-shortlist" {
+                // The two skills received 0.6 and 0.2. The separate need gate is 0.3.
+                let cutoff = entry["threshold"].as_f64().unwrap();
+                assert!((cutoff - 0.2).abs() < 1e-9, "{entry}");
+            }
+        }
+    }
+    assert_eq!(stages(&provider.finish()), ["wide", "rerank"]);
+}
+
+#[test]
 fn cache_only_misses_do_not_own_provider_work() {
     let f = Fixture::new(CONSENT);
     f.claude_session("read-only-consumers", TASK);

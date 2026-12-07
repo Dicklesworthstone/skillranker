@@ -1545,7 +1545,13 @@ fn unavailable_document(
         "elapsed_ms": elapsed_ms,
         "error": error,
     });
-    OutputDocument::from_value(val).ok()
+    let document = OutputDocument::from_value(val).ok()?;
+    if let Some(trace) = &evaluated.unavailable_trace
+        && let Ok(traced) = document.clone().with_trace(trace.clone())
+    {
+        return Some(traced);
+    }
+    Some(document)
 }
 
 fn compute_context_digest(ctx: &NormalizedContext) -> ContentHash {
@@ -4074,6 +4080,35 @@ async fn rank_once(
             },
         );
 
+    // Build a partial explanation only on failure. Resuming a cursor
+    // still requires the exact original evaluation. Superseded inputs cannot
+    // establish a current exclusion.
+    let explain_failure =
+        |error: PipelineFailure, wide: Option<&WideOutcome<'_>>, evaluated: &mut Evaluated| {
+            if (args.explain || args.why_not.is_some())
+                && args.cursor.is_none()
+                && error.1 != ErrorKind::Superseded.as_str()
+            {
+                evaluated.unavailable_trace = generate_trace(
+                    &args,
+                    &roster,
+                    &trace_query_scope,
+                    Some(&policy_view),
+                    &retrieval_view,
+                    wide,
+                    gate_threshold,
+                    None,
+                    fits_threshold,
+                    None,
+                    None,
+                    false,
+                )
+                .ok()
+                .flatten();
+            }
+            error
+        };
+
     let mut cached_rerank: Option<Response> = None;
     let wide_fresh = cached.is_none();
     let cached = cached.map(|(response, age_ms, rerank)| {
@@ -4093,14 +4128,20 @@ async fn rank_once(
                 ));
             }
             if deferred_to_leader {
-                return Err(failure(
-                    ErrorKind::Timeout,
-                    "Follower deadline reached while request was owned by active leader",
+                return Err(explain_failure(
+                    failure(
+                        ErrorKind::Timeout,
+                        "Follower deadline reached while request was owned by active leader",
+                    ),
+                    None,
+                    &mut progress.evaluated,
                 ));
             }
             // Keep the original refusal for cache-only consumers. Eligible senders
             // also revalidate current policy after any wait and before using a client.
-            send_admission.map_err(admission_refusal)?;
+            send_admission.map_err(|refusal| {
+                explain_failure(admission_refusal(refusal), None, &mut progress.evaluated)
+            })?;
             authorize_send(
                 clock,
                 &config_files,
@@ -4108,7 +4149,8 @@ async fn rank_once(
                 &mut current_receipt,
                 &gate,
                 RankingStage::Wide,
-            )?;
+            )
+            .map_err(|error| explain_failure(error, None, &mut progress.evaluated))?;
             let client: &dyn JevTransport = match transport {
                 Some(transport) => transport,
                 None => &*owned_client.insert(JevClient::new(endpoint.clone()).map_err(|e| {
@@ -4188,16 +4230,20 @@ async fn rank_once(
             // Before propagating: this attempt has settled either way, and a send
             // that failed is the one whose cost nothing else records.
             progress.stash_failed_attempts(session.as_ref(), &wide_req_fp, None, clock);
-            stage?
+            stage.map_err(|error| explain_failure(error, None, &mut progress.evaluated))?
         }
     };
 
     // Evaluate Wide Response
     let wide_outcome = wide::evaluate(&wide_builder, &wide_response, gate_threshold, sizes)
         .map_err(|e| {
-            failure(
-                ErrorKind::InvalidProviderResponse,
-                format!("Wide evaluation failed: {e:?}"),
+            explain_failure(
+                failure(
+                    ErrorKind::InvalidProviderResponse,
+                    format!("Wide evaluation failed: {e:?}"),
+                ),
+                None,
+                &mut progress.evaluated,
             )
         })?;
     if let Some(evidence) = progress.stage_evidence.as_mut() {
@@ -4501,14 +4547,20 @@ async fn rank_once(
                 rerank_req_fp.as_deref(),
                 clock,
             );
-            stage?
+            stage.map_err(|error| {
+                explain_failure(error, Some(&wide_outcome), &mut progress.evaluated)
+            })?
         }
     };
 
     let rerank_outcome = rerank::evaluate(&rerank_builder, &rerank_response).map_err(|e| {
-        failure(
-            ErrorKind::InvalidProviderResponse,
-            format!("Rerank evaluation failed: {e:?}"),
+        explain_failure(
+            failure(
+                ErrorKind::InvalidProviderResponse,
+                format!("Rerank evaluation failed: {e:?}"),
+            ),
+            Some(&wide_outcome),
+            &mut progress.evaluated,
         )
     })?;
     if let Some(evidence) = progress.stage_evidence.as_mut() {
@@ -6207,6 +6259,8 @@ struct Evaluated {
     phase: Option<String>,
     choice_confidence: Option<f64>,
     none_probability: Option<f64>,
+    /// Evidence for the requested explanation when a provider stage could not finish.
+    unavailable_trace: Option<Value>,
     /// How a discovered session was chosen, disclosed first among warnings.
     source_warning: Option<Value>,
 }
@@ -7661,6 +7715,10 @@ fn compute_stage_trace(
             return entries;
         }
         WideDecision::Shortlist(list) => {
+            // The gate applies to the turn's need for a skill. Individual skills
+            // compete against the lowest retained probability, with ID order
+            // breaking ties at that boundary.
+            let cutoff = list.last().map(|item| item.wide_probability);
             if let Some(item) = list
                 .iter()
                 .find(|s| siblings.contains(&s.skill.binding.id) || &s.skill.binding.id == target)
@@ -7670,7 +7728,7 @@ fn compute_stage_trace(
                     TraceStage::WideShortlist,
                     "shortlisted",
                     Some(item.wide_probability),
-                    Some(gate_threshold),
+                    cutoff,
                 ));
             } else {
                 entries.push(TraceEntry::excluded(
@@ -7678,7 +7736,7 @@ fn compute_stage_trace(
                     TraceStage::WideShortlist,
                     "shortlist-overflow",
                     None,
-                    Some(gate_threshold),
+                    cutoff,
                     Some("refine-request".into()),
                 ));
                 for stage in &TraceStage::ALL[5..] {
