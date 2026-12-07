@@ -498,3 +498,63 @@ fn history_is_capped_and_examples_stay_bounded() {
         3
     );
 }
+
+#[test]
+fn descriptions_import_only_the_exported_native_inventory() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.workspace.join(".sr")).unwrap();
+    fs::write(
+        f.workspace.join(".sr/config.toml"),
+        "[roster]\nroots = ['skills']\n",
+    )
+    .unwrap();
+    for name in ["selected", "omitted"] {
+        let slot = f.workspace.join("skills").join(name);
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(
+            slot.join("SKILL.md"),
+            "---\ndescription: Short\n---\nNative.\n",
+        )
+        .unwrap();
+    }
+    for harness in ["codex", "pi_agent_rust"] {
+        let name = format!("{harness}-skills.json");
+        let target = f.workspace.join(&name);
+        f.json(&[
+            "roster",
+            "--export-manifest",
+            target.to_str().unwrap(),
+            "--harness",
+            harness,
+            "--include-skill",
+            "selected",
+        ]);
+        // Use the selected file relative to this workspace without giving the
+        // manifest authority to add the other configured or Claude skills.
+        let args = [
+            "doctor",
+            "--descriptions",
+            "--roster",
+            name.as_str(),
+            "--json",
+        ];
+        let report = f.json(&args);
+        assert_eq!(report["inspected_skills"], 1, "{report}");
+        let findings = report["findings"].as_array().unwrap();
+        assert!(!findings.is_empty());
+        assert!(
+            findings
+                .iter()
+                .all(|item| item["invocation_name"] == "selected")
+        );
+
+        let mut foreign: Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        foreign["skills"][0]["source"] = Value::from("claude_code.project");
+        foreign["skills"][0]["path"] = Value::from("alpha/SKILL.md");
+        fs::write(&target, serde_json::to_vec(&foreign).unwrap()).unwrap();
+        let refused = f.run(&args);
+        assert_eq!(refused.status.code(), Some(5), "{refused:?}");
+        let doc: Value = serde_json::from_slice(&refused.stdout).unwrap();
+        assert_eq!(doc["error"]["kind"], "unusable-roster");
+    }
+}

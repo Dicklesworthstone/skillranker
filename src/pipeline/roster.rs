@@ -20,7 +20,7 @@ use asupersync::Cx;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub(super) struct Source<'a> {
+pub(crate) struct Source<'a> {
     pub workspace: &'a Path,
     pub home: Option<&'a Path>,
     pub manifest: Option<&'a Path>,
@@ -31,7 +31,7 @@ pub(super) struct Source<'a> {
 }
 
 impl Source<'_> {
-    pub(super) async fn load_concurrent(
+    pub(crate) async fn load_concurrent(
         &self,
         cx: &Cx,
         clock: &EntryClock,

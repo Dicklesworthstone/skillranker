@@ -5,7 +5,7 @@ use crate::identity::HarnessId;
 use crate::privacy::SkillRoot;
 use crate::roster::Visibility;
 use crate::roster::discovery::{Diagnostic, DiscoveryLimits, configured_roots_plan};
-use crate::roster::import::{ROSTER_SCHEMA, import_authorized};
+use crate::roster::import::{ROSTER_SCHEMA, import_authorized, read_roster_file};
 use crate::roster::resolution::claude_invocation;
 use crate::runtime::{EntryClock, ProcessInvocation, RuntimeError};
 use asupersync::Cx;
@@ -159,4 +159,68 @@ pub(super) fn export(
             "Manifest export is unavailable on this platform".into(),
         ))
     }
+}
+
+/// Read only the harness selector from the explicit manifest. The ranking
+/// source then reopens and validates the full manifest against independently
+/// configured roots for that harness. A changed harness fails that import.
+pub(super) fn for_descriptions(
+    clock: &EntryClock,
+    workspace: &Path,
+    home: Option<&Path>,
+    roots: &[SkillRoot],
+    manifest: Option<&Path>,
+) -> Result<crate::roster::resolution::ResolvedRoster, Failure> {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        harness: String,
+    }
+
+    let runtime_failure = |error| match error {
+        RuntimeError::Deadline(_) | RuntimeError::Cancelled | RuntimeError::LateResultSuppressed => {
+            (6, "timeout", "Description roster inspection exceeded its deadline".into())
+        }
+        _ => unusable("The description roster worker is unavailable"),
+    };
+    let invocation = ProcessInvocation::from_clock(*clock).map_err(runtime_failure)?;
+    let outcome = invocation.request_cx().map_err(runtime_failure).and_then(|cx| {
+        let name = if let Some(path) = manifest {
+            let path = workspace.join(path);
+            run_blocking_leaf(
+                &invocation,
+                &cx,
+                BlockingLeafKind::Filesystem,
+                false,
+                move || {
+                    let bytes = read_roster_file(&path)
+                        .map_err(|_| unusable("The description roster could not be read"))?;
+                    serde_json::from_slice::<Header>(&bytes)
+                        .map(|header| header.harness)
+                        .map_err(|_| unusable("The description roster header is malformed"))
+                },
+            )
+            .map_err(runtime_failure)?
+            .value?
+        } else {
+            crate::adapter::CLAUDE_CODE_ID.to_owned()
+        };
+        if !matches!(
+            name.as_str(),
+            crate::adapter::CLAUDE_CODE_ID
+                | crate::context::codex::HARNESS_ID
+                | crate::context::pi::HARNESS_ID
+        ) {
+            return Err(unusable("Unsupported harness in the description roster"));
+        }
+        let harness = HarnessId::new(name).map_err(|_| unusable("Invalid roster harness"))?;
+        let source = crate::pipeline::roster::Source {
+            workspace,
+            home,
+            configured: roots,
+            manifest,
+            harness: &harness,
+        };
+        invocation.runtime().block_on(source.load_concurrent(&cx, clock))
+    });
+    finish_invocation(invocation, outcome)
 }

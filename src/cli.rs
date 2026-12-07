@@ -6088,14 +6088,11 @@ fn doctor_command(clock: &EntryClock, doctor: &clap::ArgMatches) -> Result<Strin
             .filter(|path| !path.is_empty())
             .map(PathBuf::from);
         let manifest = doctor.get_one::<String>("roster").map(Path::new);
-        let roster = resolve_workspace_roster_with_manifest(
+        let roster = roster_manifest::for_descriptions(
             clock,
             &workspace,
             home.as_deref(),
             resolved.effective().roster_roots(),
-            crate::roster::Visibility::Verified {
-                contract_version: crate::pipeline::PROVISIONAL_CLAUDE_CONTRACT.into(),
-            },
             manifest,
         )?;
         let entries: Vec<crate::experiments::SkillDescriptionEntry> = roster

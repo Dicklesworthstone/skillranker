@@ -76,7 +76,7 @@ use crate::scoring::{Input as ScoringInput, Ranking, Weights, rank};
 use std::sync::{Arc, Mutex};
 
 mod cass_source;
-mod roster;
+pub(crate) mod roster;
 
 /// Failure tuple compatible with CLI error formatting: `(exit_code, kind, message)`.
 pub type PipelineFailure = (u8, &'static str, String);
