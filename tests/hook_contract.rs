@@ -221,6 +221,44 @@ fn hook_withholds_conflicting_payload_and_transcript_workspaces() {
     }
 }
 
+#[test]
+fn redelivered_claude_prompt_with_a_later_user_turn_records_superseded() {
+    let fixture = HookFixture::new();
+    let ledger = fixture.ledger_dir();
+    assert!(
+        fixture
+            .run_cli(&["ledger", "init", "--dir", ledger.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let mut old = user_event("old-native-uuid", None, &fixture.session_id, "First task");
+    old["promptId"] = json!("old-hook-id");
+    fixture.write_transcript(&[
+        old,
+        user_event(
+            "new",
+            Some("old-native-uuid"),
+            &fixture.session_id,
+            "Private newer task",
+        ),
+    ]);
+    let hook = json!({"hook_event_name":"UserPromptSubmit","session_id":fixture.session_id,
+        "prompt":"First task","prompt_id":"old-hook-id","transcript_path":fixture.transcript_path()});
+    let output = fixture.run_hook(&serde_json::to_vec(&hook).unwrap(), &[]);
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostics.contains("superseded"), "{diagnostics}");
+    assert!(!diagnostics.contains("Private newer task"));
+    let db = rusqlite::Connection::open(ledger.join(skillranker::storage::LEDGER_FILE)).unwrap();
+    let outcome: (String, String) = db
+        .query_row("SELECT decision, reason FROM ranking_events", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(outcome, ("unavailable".into(), "superseded".into()));
+}
+
 // ---------------------------------------------------------------------------
 // Unit & property checks on hook input & overlay
 // ---------------------------------------------------------------------------

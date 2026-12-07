@@ -886,6 +886,50 @@ impl<'a> Index<'a> {
     }
 }
 
+/// A redelivered hook can name a valid historical event. A different user
+/// message must continue that event's lineage to supersede it. Wall-clock and
+/// file order do not establish that relationship in a native graph.
+pub(crate) fn has_subsequent_user_turn(
+    events: &[NormalizedEvent],
+    prompt_index: usize,
+    has_parent_links: bool,
+    responses: &BTreeMap<EventId, String>,
+) -> bool {
+    let prompt = &events[prompt_index];
+    let same_scope = |event: &NormalizedEvent| {
+        event.agent_id == prompt.agent_id
+            && !matches!((&event.branch_id, &prompt.branch_id), (Some(a), Some(b)) if a != b)
+    };
+    let user_turn = |event: &NormalizedEvent| {
+        event.kind == EventKind::Message && event.role == Role::User && same_scope(event)
+    };
+    if !has_parent_links {
+        return events[prompt_index + 1..].iter().any(user_turn);
+    }
+    let mut other_turns = events
+        .iter()
+        .filter(|event| !std::ptr::eq(*event, prompt) && user_turn(event))
+        .peekable();
+    if other_turns.peek().is_none() {
+        return false;
+    }
+    let index = Index::new(events, responses);
+    let mut visited = BTreeSet::new();
+    for mut event in other_turns {
+        while let Ok(Some(parent)) = index.parent(event) {
+            if std::ptr::eq(parent, prompt) {
+                return true;
+            }
+            // Shared ancestry is checked only once, including malformed cycles.
+            if !same_scope(parent) || !visited.insert(key(parent)) {
+                break;
+            }
+            event = parent;
+        }
+    }
+    false
+}
+
 pub(super) fn resolve(
     events: &[NormalizedEvent],
     target: &BranchResolutionTarget,

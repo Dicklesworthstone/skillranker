@@ -15,6 +15,7 @@ Satisfies boundary `p3_claude_overlay` (`sr-roadmap-l1i.4.5`).
 ### 2. Deduplication by Event Identity, Never Text Equality Alone
 - When the transcript already contains the prompt event (e.g. Claude flushed to disk before hook completion), deduplication matches strictly by event identity (`prompt_id`), overlaying the authoritative text in-place.
 - Deduplication by text equality alone is strictly forbidden: repeated identical user messages across turns (e.g. a user submitting "run tests" on turn 1 and "run tests" on turn 2) represent distinct turns and are both preserved in history.
+- A delayed delivery of a recorded prompt is superseded when a newer user request descends from it on the same agent and branch. Flat legacy transcripts use their recorded order. The hook withholds advice before ranking. Tool results within the same turn and requests on sibling branches can still accompany a valid redelivery.
 - Satisfies E2E case `hook-prompt-overlaid-once` and assertion `authoritative_prompt`.
 
 ### 3. Missing First Transcript as `PromptOnly`

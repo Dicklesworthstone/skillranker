@@ -22,6 +22,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 mod lineage;
+pub(crate) use lineage::has_subsequent_user_turn;
 
 /// Usage kind for a skill candidate or loaded evidence.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]

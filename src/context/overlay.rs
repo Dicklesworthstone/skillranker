@@ -51,6 +51,7 @@ pub enum OverlayError {
     },
     CrossSessionReadForbidden,
     WorkspaceMismatch,
+    SupersededPrompt,
     AmbiguousBranch,
     /// A background-task notification delivered inside a turn already under
     /// way under the same prompt id: not a user turn (sr-jdji).
@@ -83,6 +84,7 @@ impl fmt::Display for OverlayError {
                 f.write_str("cross-session transcript read is forbidden")
             }
             Self::WorkspaceMismatch => f.write_str("Claude workspace identity does not match"),
+            Self::SupersededPrompt => f.write_str("a newer user turn superseded this hook prompt"),
         }
     }
 }
@@ -556,6 +558,11 @@ pub fn apply_claude_prompt_overlay_before(
             || (work_events[idx].role != Role::User && !linked)
         {
             return Err(malformed("prompt identity refers to a non-user message"));
+        }
+        // Check native identity before rebasing a transcript UUID onto promptId.
+        if super::branch::has_subsequent_user_turn(&work_events, idx, had_parent_links, &responses)
+        {
+            return Err(OverlayError::SupersededPrompt);
         }
         // Preserve the hook's stable turn identity before and after transcript
         // flush. Rebase only the bounded in-memory view, never the source file,

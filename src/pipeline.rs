@@ -2250,6 +2250,10 @@ async fn rank_once(
                     ErrorKind::AmbiguousBranch,
                     "Transcript branch cannot be resolved",
                 ),
+                crate::context::overlay::OverlayError::SupersededPrompt => failure(
+                    ErrorKind::Superseded,
+                    "A newer user turn superseded the submitted hook prompt",
+                ),
                 crate::context::overlay::OverlayError::WorkspaceMismatch => failure(
                     ErrorKind::InvalidUsage,
                     "Claude transcript belongs to a different workspace",

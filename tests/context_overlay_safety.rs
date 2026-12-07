@@ -103,6 +103,59 @@ fn only_the_matched_prompt_inherits_omitted_attachments() {
     }
 }
 #[test]
+fn delayed_hook_uses_user_turn_ancestry_even_when_native_records_are_out_of_order() {
+    let root = event("root", None);
+    let mut first = event("native-first", Some("root"));
+    first["promptId"] = json!("hook-first");
+    let call = tool_call("call", "native-first");
+    let result = tool_result("result", "call");
+    let next = event("next", Some("result"));
+    for order in [
+        vec![
+            root.clone(),
+            first.clone(),
+            call.clone(),
+            result.clone(),
+            next.clone(),
+        ],
+        vec![
+            root.clone(),
+            next,
+            result.clone(),
+            first.clone(),
+            call.clone(),
+        ],
+    ] {
+        assert_eq!(
+            apply_claude_prompt_overlay(&request(&order, "hook-first")).unwrap_err(),
+            OverlayError::SupersededPrompt
+        );
+    }
+    let mut side = event("side", Some("result"));
+    side["isSidechain"] = json!(true);
+    // Same-turn tool activity, a subagent turn, and a sibling fork all
+    // coexist with a redelivery of the still-current identified branch.
+    let sibling = event("sibling", Some("root"));
+    let active = [root, first, call, result, side, sibling];
+    let outcome = apply_claude_prompt_overlay(&request(&active, "hook-first")).unwrap();
+    assert!(outcome.deduplicated_by_event_id);
+}
+
+#[test]
+fn delayed_hook_on_a_linear_legacy_transcript_uses_source_order() {
+    let mut a = event("old", None);
+    let mut b = event("new", None);
+    a.as_object_mut().unwrap().remove("parentUuid");
+    b.as_object_mut().unwrap().remove("parentUuid");
+    let history = [a, b];
+    assert_eq!(
+        apply_claude_prompt_overlay(&request(&history, "old")).unwrap_err(),
+        OverlayError::SupersededPrompt
+    );
+    assert!(apply_claude_prompt_overlay(&request(&history, "new")).is_ok());
+}
+
+#[test]
 fn subagent_sidechain_leaves_do_not_make_the_main_chain_unresolvable() {
     // A session that spawned a subagent has extra leaves: the sidechain's
     // tip. The overlay advises the main agent, so the pending prompt must
