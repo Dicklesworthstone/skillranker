@@ -509,7 +509,9 @@ suggestions by `turns.emitted_suggestions` in that same emission window. A sugge
 counts once even when several of its skills, or the same skill repeatedly, are
 loaded. Adoption requires a successful attributed load collected at or after its event
 and by the report's `as_of` time, with matching workspace/session/branch and an
-unexcluded returned candidate (rerank for ranked, wide for explicit). Loads of
+unexcluded returned candidate (rerank for ranked, wide for explicit). A ranked
+Claude hook presents only its first skill, so a runner-up cannot earn adoption
+credit. Explicit lists and CLI rankings can present multiple skills. Loads of
 older suggestions remain in the raw load counts but do not inflate the current
 emission cohort's adoption. Historical attribution rows are not rewritten, and
 these checks do not establish missing agent/turn or historical content provenance.

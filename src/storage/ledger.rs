@@ -73,6 +73,13 @@ pub const IN_FLIGHT_REASON: &str = "in-flight";
 const UNFINISHED_ROW_SQL: &str =
     "(decision = 'unavailable' AND exposure_state = 'generated' AND reason = ?3)";
 
+// Both attribution and historical adoption reports need the skill the surface
+// actually presented. Ranked Claude hooks show only the first returned skill.
+const EXPOSED_CANDIDATE_SQL: &str = "candidate.excluded = 0 AND candidate.rank_position IS NOT NULL
+    AND ((event.decision = 'ranked' AND candidate.stage = 'rerank'
+        AND (event.mode_channel NOT IN ('advisory-hook', 'hook') OR candidate.rank_position = 1))
+      OR (event.decision = 'explicit' AND candidate.stage = 'wide'))";
+
 /// The primary key of one attempt's row.
 ///
 /// The in-process attempt id is `<invocation id>-att-<n>`, and the invocation id is a
@@ -3788,7 +3795,8 @@ impl LedgerStore {
         // emission cohort; an in-window load of an older suggestion cannot
         // inflate adoption of unrelated suggestions emitted in this window.
         let adopted_suggestions: i64 = self.connection.query_row(
-            "SELECT count(DISTINCT event.event_id)
+            &format!(
+                "SELECT count(DISTINCT event.event_id)
              FROM observations AS observation
              JOIN ranking_events AS event ON event.event_id = observation.attributed_event_id
              JOIN ranking_candidates AS candidate ON candidate.event_id = event.event_id
@@ -3802,9 +3810,8 @@ impl LedgerStore {
                AND observation.workspace_root = event.workspace_root
                AND observation.session_id = event.session_id
                AND observation.agent_branch = event.agent_branch
-               AND candidate.excluded = 0 AND candidate.rank_position IS NOT NULL
-               AND ((event.decision = 'ranked' AND candidate.stage = 'rerank')
-                 OR (event.decision = 'explicit' AND candidate.stage = 'wide'))",
+               AND {EXPOSED_CANDIDATE_SQL}"
+            ),
             [since_unix_ms, as_of_unix_ms],
             |row| row.get(0),
         )?;
@@ -5374,28 +5381,26 @@ impl LedgerStore {
                     // did not return this skill. Check membership only after
                     // choosing latest, never search backward for adoption.
                     tx.query_row(
-                            "SELECT latest.event_id FROM (
-                                 SELECT event_id, decision, created_at_unix_ms FROM ranking_events
+                            &format!("SELECT event.event_id FROM (
+                                 SELECT event_id, mode_channel, decision, created_at_unix_ms FROM ranking_events
                                  WHERE workspace_root = ?1 AND session_id = ?2 AND agent_branch = ?3
                                    AND exposure_state IN ('emitted', 'acknowledged')
                                    AND created_at_unix_ms <= ?4 AND created_at_unix_ms >= ?5
                                  ORDER BY created_at_unix_ms DESC LIMIT 1
-                             ) AS latest
+                             ) AS event
                              WHERE (?7 = 0 OR NOT EXISTS (
                                  SELECT 1 FROM ranking_events AS rival
                                  WHERE rival.workspace_root = ?1 AND rival.session_id = ?2
                                    AND rival.agent_branch = ?3
                                    AND rival.exposure_state IN ('emitted', 'acknowledged')
-                                   AND rival.created_at_unix_ms = latest.created_at_unix_ms
-                                   AND rival.event_id != latest.event_id
+                                   AND rival.created_at_unix_ms = event.created_at_unix_ms
+                                   AND rival.event_id != event.event_id
                              ))
                              AND EXISTS (
                                  SELECT 1 FROM ranking_candidates AS candidate
-                                 WHERE candidate.event_id = latest.event_id AND candidate.skill_id = ?6
-                                   AND candidate.excluded = 0 AND candidate.rank_position IS NOT NULL
-                                   AND ((latest.decision = 'ranked' AND candidate.stage = 'rerank')
-                                     OR (latest.decision = 'explicit' AND candidate.stage = 'wide'))
-                             )",
+                                 WHERE candidate.event_id = event.event_id AND candidate.skill_id = ?6
+                                   AND {EXPOSED_CANDIDATE_SQL}
+                             )"),
                             params![
                                 obs.workspace_root,
                                 obs.session_id,

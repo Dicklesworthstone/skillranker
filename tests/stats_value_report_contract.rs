@@ -973,6 +973,65 @@ fn suggestion_adoption_matches_the_emission_time_window() {
 }
 
 #[test]
+fn adoption_excludes_historical_attribution_to_unpublished_hook_runner_ups() {
+    let (inv, cx) = test_invocation();
+    let (_, mut store) = ready_store("adoption-hook-publication", &inv, &cx);
+    let stamp = store.stamp();
+    let base = 1_000_000;
+    store
+        .record_roster_snapshot(inv.clock(), &cx, &snapshot_fixture("snap-1", base), stamp)
+        .unwrap();
+    for (id, channel, decision, stage) in [
+        (
+            "advisory",
+            "advisory-hook",
+            DecisionKind::Ranked,
+            CandidateStage::Rerank,
+        ),
+        (
+            "legacy",
+            "hook",
+            DecisionKind::Ranked,
+            CandidateStage::Rerank,
+        ),
+        ("cli", "cli", DecisionKind::Ranked, CandidateStage::Rerank),
+        (
+            "explicit",
+            "advisory-hook",
+            DecisionKind::Explicit,
+            CandidateStage::Wide,
+        ),
+    ] {
+        let event = event_fixture(id, channel, decision, ExposureState::Emitted, 20, base);
+        let candidates = [
+            candidate_fixture(id, "review", stage, Some(1)),
+            candidate_fixture(id, "deploy", stage, Some(2)),
+        ];
+        store
+            .record_ranking_event_with_attempts(
+                inv.clock(),
+                &cx,
+                &event,
+                &candidates,
+                None,
+                &[],
+                stamp,
+            )
+            .unwrap();
+        let load = observation_fixture(id, "deploy", EvidenceState::Loaded, Some(id), base + 1);
+        store
+            .record_observation(inv.clock(), &cx, &load, stamp)
+            .unwrap();
+    }
+    let report = store
+        .query_value_stats(base as i64, (base + 2) as i64, false)
+        .unwrap();
+    assert_eq!(report.observations.observed_loads, 4);
+    assert_eq!(report.turns.emitted_suggestions, 4);
+    assert_eq!(report.observations.suggestion_adoption_rate, Some(0.5));
+}
+
+#[test]
 fn suggestion_adoption_requires_a_qualifying_load_for_an_emitted_candidate() {
     let (inv, cx) = test_invocation();
     let (_, mut store) = ready_store("adoption-qualified", &inv, &cx);

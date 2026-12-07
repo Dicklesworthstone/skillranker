@@ -2256,8 +2256,13 @@ fn native_observe_candidate_journey(split: bool, failed: bool, timing: &str, can
     if timing == "expired-confirmation" {
         ranking_ev.created_at_unix_ms = now_ms - 32 * 60_000;
     }
-    if candidate_case == "explicit" {
+    if matches!(candidate_case, "explicit" | "explicit-second") {
         ranking_ev.decision = DecisionKind::Explicit;
+    }
+    if matches!(candidate_case, "hook-runner-up" | "explicit-second") {
+        ranking_ev.mode_channel = "advisory-hook".into();
+    } else if candidate_case == "cli-second" {
+        ranking_ev.mode_channel = "cli".into();
     }
     if candidate_case == "acknowledged" {
         ranking_ev.exposure_state = ExposureState::Acknowledged;
@@ -2265,7 +2270,13 @@ fn native_observe_candidate_journey(split: bool, failed: bool, timing: &str, can
     let mut candidate = make_test_candidate(&ranking_ev.event_id, returned_skill_id);
     candidate.skill_version = skill["content_hash"].as_str().unwrap().to_string();
     match candidate_case {
-        "explicit" => {
+        "hook-runner-up" | "legacy-hook-runner-up" | "cli-second" => {
+            candidate.rank_position = Some(2);
+        }
+        "explicit" | "explicit-second" => {
+            if candidate_case == "explicit-second" {
+                candidate.rank_position = Some(2);
+            }
             candidate.stage = CandidateStage::Wide;
             candidate.raw_probability = None;
             candidate.normalized_probability = None;
@@ -2287,6 +2298,15 @@ fn native_observe_candidate_journey(split: bool, failed: bool, timing: &str, can
     }
     let candidates = if candidate_case == "missing" {
         Vec::new()
+    } else if candidate.rank_position == Some(2) {
+        vec![
+            NewRankingCandidate {
+                skill_id: "first-skill".into(),
+                rank_position: Some(1),
+                ..candidate.clone()
+            },
+            candidate.clone(),
+        ]
     } else {
         vec![candidate.clone()]
     };
@@ -2380,7 +2400,10 @@ fn native_observe_candidate_journey(split: bool, failed: bool, timing: &str, can
         lines[2] = result.to_string();
     }
     let expects_attribution = matches!(timing, "valid" | "delayed" | "rfc3339")
-        && matches!(candidate_case, "returned" | "explicit" | "acknowledged");
+        && matches!(
+            candidate_case,
+            "returned" | "explicit" | "acknowledged" | "explicit-second" | "cli-second"
+        );
     if matches!(timing, "delayed" | "rfc3339") {
         let mut later = ranking_ev.clone();
         later.event_id = "rank-after-load".into();
@@ -3177,6 +3200,18 @@ fn native_observation_candidate_must_be_returned_and_unexcluded() {
         "wide-only",
         "unreturned",
         "excluded",
+    ] {
+        native_observe_candidate_journey(false, false, "valid", candidate);
+    }
+}
+
+#[test]
+fn native_observation_uses_the_skills_the_channel_actually_presented() {
+    for candidate in [
+        "hook-runner-up",
+        "legacy-hook-runner-up",
+        "explicit-second",
+        "cli-second",
     ] {
         native_observe_candidate_journey(false, false, "valid", candidate);
     }
