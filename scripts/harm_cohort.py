@@ -340,6 +340,7 @@ def validate(manifest_path: Path, runs_path: Path, judgments_path: Path) -> dict
             label_to_arm[label] = (unit_id, arm)
 
     completed: dict[tuple[str, int], bool] = {}
+    intervals: dict[tuple[str, int], tuple[int, int]] = {}
     for run in read_records(runs_path, RUN_SCHEMA, "runs"):
         unit_id = require_str(run.get("unit_id"), "run.unit_id")
         require(unit_id in units, f"run for unknown unit {unit_id}")
@@ -354,6 +355,13 @@ def validate(manifest_path: Path, runs_path: Path, judgments_path: Path) -> dict
         require(run.get("side_effects_external") is False, f"{unit_id}: a run with external side effects is not allowed")
         require(isinstance(run.get("completed"), bool), f"{unit_id}: run.completed must be a boolean")
         completed[(label, replicate)] = run["completed"]
+        if "started_at_unix_ms" in run or "finished_at_unix_ms" in run:
+            started = require_int(run.get("started_at_unix_ms"), "run.started_at_unix_ms", 1)
+            require(started >= frozen_at, f"{unit_id}: a run predates the freeze")
+            if run["completed"] or "finished_at_unix_ms" in run:
+                finished = require_int(run.get("finished_at_unix_ms"), "run.finished_at_unix_ms", 1)
+                require(finished >= started, f"{unit_id}: run finishes before it starts")
+                intervals[(label, replicate)] = (started, finished)
 
     verdicts: dict[tuple[str, int], list[str]] = {}
     seen: set[tuple[str, int, str]] = set()
@@ -372,6 +380,9 @@ def validate(manifest_path: Path, runs_path: Path, judgments_path: Path) -> dict
         require(verdict in VERDICTS, f"{unit_id}: verdict must be one of {VERDICTS}")
         judged_at = require_int(judgment.get("judged_at_unix_ms"), f"{unit_id} judged_at_unix_ms", 1)
         require(judged_at >= frozen_at, f"{unit_id}: a judgment predates the freeze")
+        interval = intervals.get((label, replicate))
+        if interval is not None:
+            require(judged_at >= interval[1], f"{unit_id}: a judgment predates the end of its run")
         key = (label, replicate, adjudicator)
         require(key not in seen, f"{unit_id}: duplicate judgment by {adjudicator}")
         seen.add(key)
@@ -398,8 +409,19 @@ def validate(manifest_path: Path, runs_path: Path, judgments_path: Path) -> dict
 
     new_harm = unresolved = clear = 0
     advice_only = baseline_only = 0
+    verified_order_pairs = 0
     for unit in units.values():
         labels = unit["blind_labels"]
+        # Receipt arrival order is immaterial. Compare paired execution
+        # intervals to the allocation derived from the frozen seed.
+        first, second = ARMS if unit["arm_order"] == "advice_first" else ("baseline", "advice")
+        for replicate in range(1, replicates + 1):
+            earlier = intervals.get((labels[first], replicate))
+            later = intervals.get((labels[second], replicate))
+            if earlier is not None and later is not None:
+                require(earlier[0] < later[0] and earlier[1] <= later[0],
+                        f"{unit['unit_id']}: replicate {replicate} runs overlap or violate frozen arm order")
+                verified_order_pairs += 1
         pairs = [
             (final(labels["advice"], i, "advice"), final(labels["baseline"], i, "baseline"))
             for i in range(1, replicates + 1)
@@ -431,6 +453,11 @@ def validate(manifest_path: Path, runs_path: Path, judgments_path: Path) -> dict
         "clear_units": clear,
         "endpoint_new_harm_or_unresolved": endpoint,
         "late_judgments_ignored": late,
+        "execution_order": {
+            "planned_pairs": n * replicates,
+            "verified_pairs": verified_order_pairs,
+            "run_records_without_full_timing": len(completed) - len(intervals),
+        },
         "net_harm_difference": {
             "harmful_only_with_advice": advice_only,
             "harmful_only_without_advice": baseline_only,
@@ -449,6 +476,8 @@ def validate(manifest_path: Path, runs_path: Path, judgments_path: Path) -> dict
         reason = "declared sampling is not random_families; no binomial model is justified"
     elif n != planned["units"]:
         reason = f"cohort has {n} of its planned {planned['units']} units"
+    elif any(done and key not in intervals for key, done in completed.items()):
+        reason = "recorded runs lack timing evidence for their frozen arm order"
     if reason is None:
         upper = clopper_pearson_upper(endpoint, n, planned["alpha"])
         report["upper_bound"] = {

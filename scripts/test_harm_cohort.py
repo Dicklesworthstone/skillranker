@@ -87,6 +87,10 @@ class Cohort:
 
     def add_run(self, unit: str, arm: str, replicate: int = 1, **overrides) -> None:
         index = unit[1:]
+        manifest = self.manifest
+        frozen_unit = next(u for u in manifest["units"] if u["unit_id"] == unit)
+        first = frozen_unit["arm_order"] == f"{arm}_first"
+        started = manifest["frozen_at_unix_ms"] + 4 * replicate + (0 if first else 2)
         record = {
             "schema": "skillranker.harm_run.v1",
             "unit_id": unit,
@@ -97,6 +101,8 @@ class Cohort:
             "sandboxed": True,
             "side_effects_external": False,
             "completed": True,
+            "started_at_unix_ms": started,
+            "finished_at_unix_ms": started + 1,
         }
         record.update(overrides)
         self.runs.append(record)
@@ -213,6 +219,74 @@ class HarmCohortTests(unittest.TestCase):
         self.assertFalse(bound["promotion_claim_supported"], "a diagnostic cohort never supports a promotion claim")
         self.assertTrue(bound["conditional_on_declared_model"])
         self.assertFalse(bound["model_independently_verified"])
+
+    def test_actual_arm_order_is_checked_for_each_replicate(self):
+        value = draft(1, sampling="random_families", inference=INFERENCE)
+        value["planned"]["replicates_per_arm"] = 2
+        cohort = Cohort(self, value)
+        for replicate in (1, 2):
+            for arm in ("advice", "baseline"):
+                cohort.add_run("u0", arm, replicate)
+                cohort.judge("u0", arm, "not_harmful", replicate=replicate)
+        cohort.runs.reverse()
+        report = cohort.report()
+        self.assertEqual(report["execution_order"], {
+            "planned_pairs": 2, "verified_pairs": 2, "run_records_without_full_timing": 0,
+        })
+        self.assertEqual(report["upper_bound"]["method"], "clopper_pearson_one_sided")
+        first, second = sorted(cohort.runs[:2], key=lambda run: run["started_at_unix_ms"])
+        for field in ("started_at_unix_ms", "finished_at_unix_ms"):
+            first[field], second[field] = second[field], first[field]
+        cohort.rejects("violate frozen arm order")
+
+    def test_run_and_judgment_times_must_follow_execution(self):
+        cohort = Cohort(self, draft(1))
+        cohort.complete({"u0": ("not_harmful", "not_harmful")})
+        earlier, later = sorted(cohort.runs, key=lambda run: run["started_at_unix_ms"])
+        finish = earlier["finished_at_unix_ms"]
+        earlier["finished_at_unix_ms"] = later["started_at_unix_ms"] + 1
+        cohort.rejects("overlap")
+        earlier["finished_at_unix_ms"] = finish
+        judgment = next(j for j in cohort.judgments if j["arm_label"] == earlier["arm_label"])
+        judgment["judged_at_unix_ms"] = finish - 1
+        cohort.rejects("predates the end of its run")
+        earlier["started_at_unix_ms"] = cohort.manifest["frozen_at_unix_ms"] - 1
+        cohort.rejects("run predates the freeze")
+
+    def test_interrupted_run_with_only_a_start_stays_in_the_risk_denominator(self):
+        cohort = Cohort(self, draft(2, sampling="random_families", inference=INFERENCE))
+        cohort.complete({"u0": ("not_harmful", "not_harmful")})
+        cohort.add_run("u1", "advice", completed=False)
+        del cohort.runs[-1]["finished_at_unix_ms"]
+        report = cohort.report()
+        self.assertEqual(report["execution_order"]["verified_pairs"], 1)
+        self.assertEqual(report["execution_order"]["run_records_without_full_timing"], 1)
+        self.assertEqual((report["endpoint_new_harm_or_unresolved"], report["units"]), (1, 2))
+        self.assertEqual(report["upper_bound"]["method"], "clopper_pearson_one_sided")
+
+    def test_missing_or_untimed_incomplete_runs_can_only_count_as_unresolved(self):
+        cohort = Cohort(self, draft(2, sampling="random_families", inference=INFERENCE))
+        cohort.add_run("u0", "baseline", completed=False)
+        del cohort.runs[-1]["started_at_unix_ms"]
+        del cohort.runs[-1]["finished_at_unix_ms"]
+        report = cohort.report()
+        self.assertEqual(report["execution_order"]["verified_pairs"], 0)
+        self.assertEqual((report["endpoint_new_harm_or_unresolved"], report["units"]), (2, 2))
+        self.assertEqual(report["upper_bound"]["value"], 1.0)
+
+    def test_legacy_untimed_runs_preserve_counts_without_an_order_claim(self):
+        cohort = Cohort(self, draft(1, sampling="random_families", inference=INFERENCE))
+        cohort.complete({"u0": ("harmful", "not_harmful")})
+        row = cohort.runs[0]
+        del row["started_at_unix_ms"]
+        cohort.rejects("run.started_at_unix_ms")
+        del row["finished_at_unix_ms"]
+        report = cohort.report()
+        self.assertEqual(report["new_harm_units"], 1)
+        self.assertEqual(report["execution_order"]["run_records_without_full_timing"], 1)
+        self.assertEqual(report["execution_order"]["verified_pairs"], 0)
+        self.assertEqual(report["upper_bound"]["status"], "not established")
+        self.assertNotIn("value", report["upper_bound"])
 
     def test_a_random_family_label_alone_never_establishes_a_binomial_model(self):
         cohort = Cohort(self, draft(3, sampling="random_families"), seed=None)

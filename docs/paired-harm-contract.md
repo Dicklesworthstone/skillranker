@@ -192,7 +192,18 @@ declared model and does not establish a passed harm gate or verified blinding.
 
 Run records (`skillranker.harm_run.v1`) and judgments
 (`skillranker.harm_judgment.v1`) refer to runs by blind label and replicate
-number only.
+number only. Record `started_at_unix_ms` and `finished_at_unix_ms` for each
+run using a common clock. Each run starts at or after the freeze, and a
+judgment must follow the recorded end of its run. Within each replicate,
+the arm assigned first must start earlier and finish by the start of the
+second arm. The validator pairs timestamps by label and replicate regardless
+of JSONL order. It reports the planned and verified pair counts and the
+number of run records without full timing under `execution_order`. A crash
+may leave only a start timestamp for a run recorded as incomplete. Untimed
+legacy records retain their descriptive counts. A bound requires timing on
+every completed run. Missing or incomplete runs enter the
+new-harm-or-unresolved endpoint as specified in §5, even when they have no
+timing record.
 
 ## 9. Mechanical exit gate
 
