@@ -1238,9 +1238,15 @@ fn execute_live_frame_variants<L: BufRead>(
     };
     let stubs: Vec<EvaluationCaseRecord> = cases.iter().map(stub).collect();
     verify_split_isolation(&stubs)?;
+    let mut by_key = BTreeMap::new();
+    for case in &cases {
+        if case.key.is_null() || by_key.insert(&case.key, case).is_some() {
+            return Err(EvaluationError::CardinalityViolation(
+                "empty or duplicate live case key".into(),
+            ));
+        }
+    }
     let (selected, manifest) = select_frame(stubs, sampling, created_at_unix_ms)?;
-    let by_key: BTreeMap<&CaseKey, &LiveEvaluationCase> =
-        cases.iter().map(|case| (&case.key, case)).collect();
     // Freeze the declared cohort before preflight, budget, or provider outcomes
     // can select a favorable subset. Off-roster and never-started arms remain
     // unknown in this fixed cohort.

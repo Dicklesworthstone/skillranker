@@ -248,6 +248,80 @@ fn join_frame_reconciles_pre_and_post_counts_exactly() {
 }
 
 #[test]
+fn duplicate_observations_cannot_inflate_recorded_or_sampled_quality() {
+    use skillranker::evaluation::{FrameSampling, execute_labeled_frame_evaluation};
+
+    let case = sample_case("frame", "family", "one", 0, EvaluationSplit::Holdout);
+    let label = sample_label("one", 1, &["rust-test-triage"]);
+    let row = serde_json::to_string(&case).unwrap();
+    let labels = serde_json::to_string(&label).unwrap();
+    for sampling in [
+        None,
+        Some(FrameSampling {
+            sample_size: 1,
+            seed: None,
+        }),
+    ] {
+        let err = execute_labeled_frame_evaluation(
+            Cursor::new(format!("{row}\n{row}\n")),
+            Cursor::new(&labels),
+            sampling,
+            1,
+        )
+        .unwrap_err();
+        assert!(matches!(err, EvaluationError::CardinalityViolation(_)));
+    }
+
+    // The policy is part of the identity, and a missing policy is an unknown row.
+    let mut alternate = case.clone();
+    alternate.key.policy_id = "alternate".into();
+    let mut unknown = case.clone();
+    unknown.key.policy_id = " ".into();
+    let (resolved, manifest) =
+        join_evaluation_frame(&[case, alternate, unknown.clone(), unknown], &[label]).unwrap();
+    assert_eq!(resolved.len(), 4);
+    assert_eq!(manifest.null_key_cases_count, 2);
+    assert_eq!(compute_metrics(&resolved).judged_cases, 2);
+}
+
+#[test]
+fn direct_live_frames_refuse_duplicate_runs_before_any_provider_work() {
+    use skillranker::evaluation::{LiveBatchLimits, execute_live_frame_evaluation};
+    use skillranker::runtime::EntryClock;
+
+    let case = LiveEvaluationCase {
+        schema_version: SCHEMA_VERSION,
+        key: CaseKey::new("frame", "family", "one", 0, "policy"),
+        split: EvaluationSplit::Holdout,
+        context: serde_json::json!({}),
+        near_miss: None,
+    };
+    let label = serde_json::to_string(&sample_label("one", 1, &[])).unwrap();
+    let result = execute_live_frame_evaluation(
+        vec![case.clone(), case],
+        Cursor::new(label),
+        None,
+        &Default::default(),
+        LiveBatchLimits {
+            max_requests: 8,
+            attempts_per_case: 4,
+            max_runtime_ms: 60_000,
+            fit_threshold: 0.3,
+            gate_threshold: 0.3,
+            robustness_variants: false,
+        },
+        &EntryClock::capture().unwrap(),
+        1,
+        |_| panic!("duplicate input reached preflight"),
+        |_| panic!("duplicate input reached ranking"),
+    );
+    assert!(matches!(
+        result,
+        Err(EvaluationError::CardinalityViolation(_))
+    ));
+}
+
+#[test]
 fn join_frame_preserves_unmatched_and_null_keys_without_dropping() {
     let c_valid = sample_case("frame-1", "fam-1", "case-1", 0, EvaluationSplit::Train);
     let c_unmatched = sample_case("frame-1", "fam-2", "case-2", 0, EvaluationSplit::Train);

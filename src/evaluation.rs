@@ -218,6 +218,7 @@ impl CaseKey {
         self.frame_id.trim().is_empty()
             || self.family_id.trim().is_empty()
             || self.case_id.trim().is_empty()
+            || self.policy_id.trim().is_empty()
     }
 }
 
@@ -242,6 +243,14 @@ pub struct EvaluationCaseRecord {
     pub relevance_abstention: bool,
     #[serde(default)]
     pub operational_failure: bool,
+}
+
+impl EvaluationCaseRecord {
+    /// Recorded frames may omit the optional failure flag. An unavailable
+    /// decision still represents an attempted operational failure.
+    pub(crate) fn failed_operationally(&self) -> bool {
+        self.operational_failure || self.decision == "unavailable"
+    }
 }
 
 /// Ground-truth label independently adjudicated for a case.
@@ -536,6 +545,20 @@ pub fn verify_split_isolation(cases: &[EvaluationCaseRecord]) -> Result<(), Eval
     Ok(())
 }
 
+/// Repeated observations require distinct replicate or policy keys. Rows with
+/// incomplete identities are retained as unknowns by the recorded frame join.
+fn verify_unique_case_keys(cases: &[EvaluationCaseRecord]) -> Result<(), EvaluationError> {
+    let mut seen = BTreeSet::new();
+    for case in cases {
+        if !case.key.is_null() && !seen.insert(&case.key) {
+            return Err(EvaluationError::CardinalityViolation(
+                "duplicate evaluation case key".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Resolve ground-truth labels by case_id, selecting the latest valid revision.
 /// Detects duplicate labels at the same revision with conflicting contents (cardinality violation).
 pub fn resolve_label_revisions(
@@ -586,6 +609,7 @@ pub fn join_evaluation_frame(
     labels: &[JudgedLabel],
 ) -> Result<(Vec<ResolvedEvaluationCase>, ReconciliationManifest), EvaluationError> {
     verify_split_isolation(cases)?;
+    verify_unique_case_keys(cases)?;
     let resolved_labels = resolve_label_revisions(labels)?;
 
     let pre_join_case_count = cases.len();
@@ -634,7 +658,7 @@ pub fn join_evaluation_frame(
                 resolved_cases.push(ResolvedEvaluationCase {
                     record: case.clone(),
                     label_status: LabelStatus::Unmatched,
-                    relevance_class: if case.operational_failure {
+                    relevance_class: if case.failed_operationally() {
                         RelevanceClass::OperationalFailure
                     } else {
                         RelevanceClass::Unjudged
@@ -672,7 +696,7 @@ struct CaseClassification {
 }
 
 fn classify_relevance(case: &EvaluationCaseRecord, label: &JudgedLabel) -> CaseClassification {
-    if case.operational_failure {
+    if case.failed_operationally() {
         return CaseClassification {
             relevance_class: RelevanceClass::OperationalFailure,
             top1_match: false,
@@ -756,7 +780,7 @@ pub fn compute_metrics(resolved: &[ResolvedEvaluationCase]) -> EvaluationMetrics
 
     for c in resolved {
         total_cases += 1;
-        if c.record.operational_failure {
+        if c.record.failed_operationally() {
             operational_failures += 1;
         }
 
@@ -780,7 +804,7 @@ pub fn compute_metrics(resolved: &[ResolvedEvaluationCase]) -> EvaluationMetrics
         } else {
             no_match_advisory_cases += 1;
         }
-        if c.record.operational_failure {
+        if c.record.failed_operationally() {
             continue;
         }
 

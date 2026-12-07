@@ -104,6 +104,32 @@ fn positive_failures_are_misses_without_becoming_abstentions_or_emissions() {
 }
 
 #[test]
+fn unavailable_decisions_keep_failure_loss_without_a_redundant_flag() {
+    let mut unavailable = serde_json::to_value(case("missing", "unavailable", &[])).unwrap();
+    unavailable
+        .as_object_mut()
+        .unwrap()
+        .remove("operational_failure");
+    let mut stale = case("stale", "unavailable", &["target"]);
+    stale.operational_failure = false;
+    let records = [unavailable, serde_json::to_value(stale).unwrap()];
+    let labels = [label("missing", &[]), label("stale", &["target"])];
+    let report = execute_labeled_frame_evaluation(
+        Cursor::new(jsonl(&records)),
+        Cursor::new(jsonl(&labels)),
+        None,
+        1,
+    )
+    .unwrap();
+    let metrics = report.metrics.unwrap();
+    assert_eq!(metrics.operational_failures, 2);
+    assert_eq!(metrics.positive_suggestion_rate, Some(0.0));
+    assert_eq!(metrics.top1_precision, None);
+    assert_eq!(report.loss_summary.operational_failures, 2);
+    assert_eq!(report.loss_summary.total_loss, 4);
+}
+
+#[test]
 fn no_match_failures_remain_in_the_no_match_cohort() {
     let cases = [
         case("needless", "ranked", &["target"]),

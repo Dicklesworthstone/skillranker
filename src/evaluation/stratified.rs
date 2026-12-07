@@ -64,7 +64,7 @@ impl ObservableStratum {
     /// Classify an evaluation case record into its observable stratum.
     #[must_use]
     pub fn classify(case: &EvaluationCaseRecord) -> Self {
-        let retrieval = if case.roster_skills.is_empty() && case.operational_failure {
+        let retrieval = if case.roster_skills.is_empty() && case.failed_operationally() {
             RetrievalProfile::Unknown
         } else if case.roster_skills.len() > 254 {
             RetrievalProfile::Overflow
@@ -76,7 +76,7 @@ impl ObservableStratum {
             Some(p) if !p.trim().is_empty() => InputQuality::Complete,
             Some(_) => InputQuality::Degraded,
             None => {
-                if case.operational_failure && case.roster_skills.is_empty() {
+                if case.failed_operationally() && case.roster_skills.is_empty() {
                     InputQuality::Unknown
                 } else {
                     InputQuality::Degraded
@@ -124,6 +124,8 @@ pub fn select_family_representatives(
     split: EvaluationSplit,
     rule: FamilyRepresentativeRule,
 ) -> Result<Vec<EvaluationCaseRecord>, EvaluationError> {
+    // Reject duplicate observations before representative selection hides them.
+    super::verify_unique_case_keys(cases)?;
     // 1. Verify split isolation across all cases in the frame
     let mut family_to_split: BTreeMap<&str, EvaluationSplit> = BTreeMap::new();
     for case in cases {
@@ -222,7 +224,7 @@ pub fn compute_frame_digest(cases: &[EvaluationCaseRecord]) -> String {
         hasher.update(&(stratum_key.len() as u64).to_le_bytes());
         hasher.update(stratum_key.as_bytes());
 
-        hasher.update(&[if c.operational_failure { 1 } else { 0 }]);
+        hasher.update(&[if c.failed_operationally() { 1 } else { 0 }]);
     }
     hasher.finalize().to_hex().to_string()
 }
