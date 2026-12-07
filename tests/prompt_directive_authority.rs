@@ -419,3 +419,58 @@ fn cli_exclusions_union_with_config_and_filter_both_explicit_and_ordinary_rankin
     let fresh = success(fixture.run("/use-skill alpha", &["--offline", "--no-persist"]));
     assert_eq!(fresh["skills"][0]["skill_id"], alpha_id, "{fresh}");
 }
+
+#[test]
+fn unresolved_explicit_names_are_redacted_in_both_public_error_fields() {
+    let fixture = Fixture::new();
+    let token = format!("ghp_{}", "a".repeat(36));
+    for (name, displayed) in [
+        (token.as_str(), "[REDACTED]"),
+        ("absent-loader", "absent-loader"),
+    ] {
+        let output = fixture.run(
+            &format!("/use-skill {name}"),
+            &["--offline", "--no-persist", "--timeout-ms", "10000"],
+        );
+        assert_eq!(output.status.code(), Some(5));
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(document["error"]["kind"], "unresolved-explicit");
+        assert_eq!(document["unresolved"][0]["reason"], "missing");
+        assert_eq!(document["unresolved"][0]["reference"], displayed);
+        assert!(
+            document["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(displayed)
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(&token));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(&token));
+    }
+}
+
+#[test]
+fn invalid_or_oversized_explicit_diagnostics_withhold_the_whole_value() {
+    use skillranker::output::{
+        ErrorKind, MAX_TEXT_BYTES, OutputDocument, UnresolvedReason, UnresolvedReference,
+    };
+
+    for name in ["private\nreference".to_owned(), "x".repeat(MAX_TEXT_BYTES + 1)] {
+        let document = OutputDocument::failure_with_details(
+            ErrorKind::UnresolvedExplicit,
+            &name,
+            "Inspect the roster.",
+            false,
+        )
+        .with_unresolved(vec![UnresolvedReference {
+            reference: name,
+            reason: UnresolvedReason::Restricted,
+        }])
+        .unwrap();
+        let value = document.as_value();
+        assert_eq!(value["unresolved"][0]["reference"], "[REDACTED]");
+        assert_eq!(
+            value["error"]["message"],
+            "The requested operation is unavailable."
+        );
+    }
+}

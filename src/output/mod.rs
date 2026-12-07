@@ -5,6 +5,7 @@
 //! survive round trips; unknown discriminants and versions are refused.
 
 use crate::identity::{ContentHash, EventId, HarnessId, SkillId};
+use crate::privacy::redaction::{REDACTION_MARKER, Redactor};
 use crate::roster::InvocationName;
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -308,8 +309,12 @@ impl OutputDocument {
         hint: &str,
         retryable: bool,
     ) -> Self {
-        let clean_message =
-            sanitize_diagnostic_text(message, "The requested operation is unavailable.");
+        let fallback = "The requested operation is unavailable.";
+        let clean_message = if kind == ErrorKind::UnresolvedExplicit {
+            sanitize_unresolved_text(message, fallback)
+        } else {
+            sanitize_diagnostic_text(message, fallback)
+        };
         let clean_hint = sanitize_diagnostic_text(
             hint,
             "Inspect local readiness and the structured error kind.",
@@ -346,7 +351,7 @@ impl OutputDocument {
             .into_iter()
             .map(|u| {
                 json!({
-                    "reference": u.reference,
+                    "reference": sanitize_unresolved_text(&u.reference, REDACTION_MARKER),
                     "reason": u.reason.as_str()
                 })
             })
@@ -377,6 +382,18 @@ impl OutputDocument {
         }
         Self::from_value(self.value)
     }
+}
+
+/// Explicit targets can come directly from untrusted prompt text. Inspect
+/// the entire field before applying any display normalization or truncation.
+fn sanitize_unresolved_text(text: &str, fallback: &str) -> String {
+    if text.len() > MAX_TEXT_BYTES || text.chars().any(char::is_control) {
+        return fallback.to_owned();
+    }
+    Redactor::default()
+        .redact_field(text)
+        .map(|field| sanitize_diagnostic_text(field.as_str(), fallback))
+        .unwrap_or_else(|_| fallback.to_owned())
 }
 
 /// Bounded sanitized diagnostic text helper for output envelopes.
