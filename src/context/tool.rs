@@ -123,7 +123,9 @@ pub fn allowlist_tool_arguments(raw_args: &str) -> String {
     for (key, value) in &mut map {
         let scalar_or_vector = match value {
             Value::Object(_) => false,
-            Value::Array(items) => items.iter().all(|item| !item.is_object() && !item.is_array()),
+            Value::Array(items) => items
+                .iter()
+                .all(|item| !item.is_object() && !item.is_array()),
             _ => true,
         };
         if !ALLOWLISTED_TOOL_ARGUMENT_KEYS.contains(&key.as_str()) || !scalar_or_vector {

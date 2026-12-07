@@ -772,7 +772,9 @@ fn observe_reads_parentless_claude_sessions_and_rejects_declared_roots() {
             assert_eq!(fixture.counts(), (1, 1));
             let db = Connection::open(fixture.root.join("ledger").join(LEDGER_FILE)).unwrap();
             let state: String = db
-                .query_row("SELECT evidence_state FROM observations", [], |row| row.get(0))
+                .query_row("SELECT evidence_state FROM observations", [], |row| {
+                    row.get(0)
+                })
                 .unwrap();
             assert_eq!(state, "loaded");
         }

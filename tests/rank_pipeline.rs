@@ -1649,7 +1649,9 @@ fn saved_learned_case_keeps_the_priors_used_before_inference() {
         CURRENT_PRIOR_POLICY_VERSION, PooledPriorCell, PriorSnapshot, SerializedPriorSnapshot,
         current_prior_delta, load_active_prior_snapshot, save_active_prior_snapshot,
     };
-    use skillranker::replay::{ReplayCase, ReplayPolicy, execute_replay, execute_replay_comparison};
+    use skillranker::replay::{
+        ReplayCase, ReplayPolicy, execute_replay, execute_replay_comparison,
+    };
     use skillranker::roster::Visibility;
     use skillranker::roster::discovery::claude_code_plan;
     use skillranker::roster::resolution::resolve_claude_plan;
@@ -1826,7 +1828,9 @@ fn saved_learned_case_keeps_the_priors_used_before_inference() {
     };
     let doc = invocation
         .runtime()
-        .block_on(async { execute_pipeline(&invocation, &cx, args.clone(), Some(&transport)).await })
+        .block_on(async {
+            execute_pipeline(&invocation, &cx, args.clone(), Some(&transport)).await
+        })
         .unwrap();
     assert_eq!(doc.as_value()["decision"], "ranked");
     let captured = ReplayCase::from_json_bytes(&fs::read(&destination).unwrap()).unwrap();

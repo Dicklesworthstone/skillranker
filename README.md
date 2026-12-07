@@ -509,6 +509,14 @@ provider responses, numeric inputs, and local evidence as an explicit
 archive as confidential. Without the output flag, live evaluation retains no
 replay payloads and still writes no ledger or response cache.
 
+The archive also retains successful local abstentions when a complete, nonempty
+roster proves that every skill was excluded, snoozed, or already loaded before
+inference. These cases record `provider: "local"`, the full frozen membership and
+eligibility, zero provider usage, and no stage answers. Compatible replay reports
+`run_status: "complete"` with `gate_status: "not-applicable"`; the recorded finer
+reason remains metadata. A capture missing inference without that local proof
+remains partial with an unestablished gate.
+
 The destination is checked before paid work and must be new. Complete JSONL
 records are accumulated under a 256 MiB archive cap and a 16 MiB per-record cap,
 then published together as an owner-only file without replacing an existing file
@@ -1525,9 +1533,14 @@ policy and configured shortlist size recorded by every replay. When ranking uses
 active learned priors, new `--save-case` captures also freeze the complete
 aggregate snapshot used before
 inference, including cells outside the current candidate set. Calibration export
-carries that snapshot into `baseline_prior_snapshot`; every case must share the
-same canonical baseline policy and prior evidence. The aggregate is local opt-in
-replay data and is not sent to the model.
+carries that snapshot into `baseline_prior_snapshot`. Every case must share the
+same canonical baseline policy, and every supplied prior snapshot must agree.
+A proved local admission abstention may omit its unused snapshot because it
+scored no candidate. A cohort with nonzero prior weight still requires at least
+one actual validated snapshot; a snapshot-free all-local cohort cannot
+reconstruct that learned baseline. All scored cases retain the snapshot
+requirement. The aggregate is local opt-in replay data and is not sent to the
+model.
 
 Captured priors must predate the ranking observation, use the current prior
 policy, and reproduce each captured candidate revision's score delta. Oversized,
@@ -1547,6 +1560,13 @@ distribution; a short list alone does not prove compatibility. An unexecuted
 stage remains unknown; a real admitted operational failure stays in the cohort.
 It never reconstructs
 missing measurements from the displayed top-K suggestions.
+
+Proved local admission abstentions remain in the calibration cohort through
+`local_advisory_abstention: true`. They have no inferred gate, fit, phase, or
+provider distribution. Their loss is 0 for an independently judged no-match
+case and 1 for a positive case; changing scoring thresholds or weights cannot
+admit a skill excluded by the frozen local policy. Missing provider evidence
+without that proof remains unknown, and an operational failure retains loss 2.
 
 For a benchmark adjudicated before fresh evaluation captures, prepare an
 explicit threshold-only calibration:

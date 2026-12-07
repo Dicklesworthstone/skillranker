@@ -1205,14 +1205,18 @@ fn normalize_response(
                 payload.get("arguments").ok_or(CodexError::InvalidField)?;
                 let _ = optional_text(payload, "status")?;
                 if let Some(id) = id
-                    && search_calls.insert(id.to_owned(), execution.to_owned()).is_some()
+                    && search_calls
+                        .insert(id.to_owned(), execution.to_owned())
+                        .is_some()
                 {
                     return Err(CodexError::InvalidIdentity);
                 }
                 body = PrivateText::new("Requested tool discovery.");
             } else {
                 text(payload, "status")?;
-                let tools = payload.get("tools").and_then(Value::as_array)
+                let tools = payload
+                    .get("tools")
+                    .and_then(Value::as_array)
                     .ok_or(CodexError::InvalidField)?;
                 if let Some(id) = id {
                     match search_calls.get(id) {
@@ -1242,7 +1246,8 @@ fn normalize_response(
             } else {
                 text(payload, "name")?
             };
-            if name.trim().is_empty() || calls.contains_key(call) || search_calls.contains_key(call) {
+            if name.trim().is_empty() || calls.contains_key(call) || search_calls.contains_key(call)
+            {
                 return Err(CodexError::InvalidIdentity);
             }
             let mut parsed_arguments = None;

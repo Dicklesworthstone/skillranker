@@ -3173,6 +3173,76 @@ async fn rank_once(
     if let Some(verdict) = admission.verdict {
         match verdict {
             Verdict::Abstain(reason) => {
+                if let Some(capture) = &mut progress.capture {
+                    // Local policy can finish a judged case before any provider
+                    // request. Freeze its complete ineligible roster instead of
+                    // exporting an empty fallback that cannot distinguish this
+                    // valid abstention from missing inference evidence.
+                    let captured_text =
+                        capture_prose(normalized_context.current_request.text.as_str())?;
+                    let mut frozen = FrozenReplayInputs::new("local");
+                    frozen.roster_complete = !roster.is_partial();
+                    frozen.visible_roster = frozen_members(&roster, &BTreeSet::new());
+                    let prior_snapshot = load_active_priors_for_pipeline(
+                        &gate,
+                        args.ledger_dir.as_deref(),
+                        effective.w_prior(),
+                    );
+                    let captured_at_unix_ms = wall_clock_ms();
+                    // Priors did not participate in local admission. Keep only
+                    // real evidence that predates this observation; never move
+                    // the clock or invent an empty snapshot for calibration.
+                    frozen.prior_snapshot = prior_snapshot
+                        .as_ref()
+                        .filter(|snapshot| snapshot.as_of_unix_ms() < captured_at_unix_ms)
+                        .map(crate::learning::PriorSnapshot::to_serialized);
+                    capture.frozen_inputs = Some(frozen);
+                    capture.manifest = Some(ReplayManifest {
+                        evidence_origin: "recorded".to_string(),
+                        adapter: normalized_context.harness.as_str().to_string(),
+                        model: Some(effective.model().as_str().to_string()),
+                        stages_recorded: Vec::new(),
+                        prompt_summary: Some(
+                            captured_text
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .chars()
+                                .take(120)
+                                .collect(),
+                        ),
+                    });
+                    capture.captured_request = Some(CapturedRequest {
+                        context_text: Some(captured_text),
+                        current_constraints: Vec::new(),
+                        candidate_options: Vec::new(),
+                    });
+                    capture.local_evidence = Some(CapturedLocalEvidence {
+                        as_of_unix_ms: captured_at_unix_ms,
+                        active_snoozes: snoozed_skills
+                            .iter()
+                            .map(|id| id.as_str().to_owned())
+                            .collect(),
+                        loaded_references: initial_advisory
+                            .iter()
+                            .filter(|skill| suppressed_content.contains(&skill.binding.id))
+                            .map(|skill| CapturedLoadedReference {
+                                skill_id: skill.binding.id.as_str().into(),
+                                content_hash: skill.record.source_content.as_str().into(),
+                                availability: "available".into(),
+                            })
+                            .collect(),
+                        scoring_profile: CapturedScoringProfile {
+                            gate_threshold: effective.gate(),
+                            fit_threshold: effective.fits(),
+                            w_fit: effective.w_fit(),
+                            w_prior: effective.w_prior(),
+                            w_phase: effective.w_phase(),
+                            top_k: effective.top() as usize,
+                            shortlist_m: Some(effective.shortlist() as usize),
+                        },
+                    });
+                }
                 progress.pending_ledger = prepare_ledger_record(
                     &gate,
                     args.ledger_dir.as_deref(),

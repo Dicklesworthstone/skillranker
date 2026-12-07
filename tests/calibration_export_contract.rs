@@ -1237,3 +1237,168 @@ fn live_frame_calibration_keeps_paid_cleanup_failures_in_the_full_cohort() {
     assert!(report.baseline_validation.total_loss >= 2);
     assert_eq!(report.selected_validation.operational_failures, 1);
 }
+
+fn learned_prejudged_cohort() -> (Cohort, skillranker::learning::SerializedPriorSnapshot) {
+    let mut cohort = prejudged_low_gate_cohort();
+    let snapshot = PriorSnapshot::from_judgments(
+        &[PriorJudgmentRecord {
+            event_id: "earlier-independent-case".into(),
+            skill_id: "s_00".into(),
+            content_hash: format!("{:064x}", 1),
+            policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
+            phase: None,
+            useful: true,
+            label_source: "independent_judgment".into(),
+            judged_at_unix_ms: 100,
+        }],
+        900,
+    )
+    .unwrap();
+    let serialized = snapshot.to_serialized();
+    for replay in &mut cohort.replays {
+        replay.local_evidence.scoring_profile.w_prior = 0.4;
+        let frozen = replay.frozen_inputs.as_mut().unwrap();
+        frozen.prior_snapshot = Some(serialized.clone());
+        for input in &mut frozen.numeric_inputs {
+            let member = frozen
+                .visible_roster
+                .iter()
+                .find(|member| member.skill_id == input.skill_id)
+                .unwrap();
+            input.prior_delta =
+                current_prior_delta(&snapshot, &input.skill_id, &member.content_hash);
+        }
+        reseal(replay);
+    }
+    (cohort, serialized)
+}
+
+fn local_admission_abstention(replay: &mut ReplayCase) {
+    let frozen = replay.frozen_inputs.as_mut().unwrap();
+    frozen.provider = "local".into();
+    frozen.stages.clear();
+    frozen.numeric_inputs.clear();
+    frozen.prior_snapshot = None;
+    for member in &mut frozen.visible_roster {
+        member.pre_fit_eligible = false;
+    }
+    replay.captured_request.candidate_options.clear();
+    replay.recorded_responses.wide = None;
+    replay.recorded_responses.rerank = None;
+    replay.manifest.model = None;
+    replay.manifest.stages_recorded.clear();
+    let history = &mut replay.historical_decision;
+    history["decision"] = json!("abstain");
+    history["reason"] = json!("excluded");
+    history["skills"] = json!([]);
+    for field in [
+        "needs_skill",
+        "choice_confidence",
+        "none_probability",
+        "phase",
+        "omitted_rank_mass",
+    ] {
+        history[field] = Value::Null;
+    }
+    for field in ["eligible", "wide_candidates", "shortlist"] {
+        history["roster"][field] = json!(0);
+    }
+    history["roster"]["partial"] = json!(false);
+    history["roster"]["retrieval"] = json!("not-evaluated");
+    history["roster"]["provenance"]["wide_set_id"] = Value::Null;
+    history["roster"]["provenance"]["rerank_set_id"] = Value::Null;
+    history["usage"] = json!({
+        "requests":0, "http_attempts":0, "input_tokens":0,
+        "output_tokens":0, "unknown_usage_attempts":0,
+    });
+    history["model"] = json!({
+        "requested":null, "wide_returned":null,
+        "rerank_returned":null, "immutable_revision":null,
+    });
+    history["cache"] = json!({
+        "hit":false, "wide_hit":false, "rerank_hit":false,
+        "age_ms":null, "stale":false,
+    });
+    reseal(replay);
+}
+
+#[test]
+fn calibration_export_keeps_local_cases_in_a_mixed_learned_baseline() {
+    let (mut cohort, snapshot) = learned_prejudged_cohort();
+    for index in [0, 3, 6] {
+        local_admission_abstention(&mut cohort.replays[index]);
+    }
+    let prepared = prepare_thresholds_only(&cohort).unwrap();
+    let bytes = prepared.encoded_artifact().unwrap();
+    assert_eq!(
+        prepared.artifact.baseline_prior_snapshot.as_ref(),
+        Some(&snapshot)
+    );
+    assert_eq!(prepared.receipt(&bytes).cases, 9);
+    assert_eq!(prepared.receipt(&bytes).operational_failures, 0);
+    for index in [0, 3, 6] {
+        let local = &prepared.artifact.cases[index];
+        assert!(local.local_advisory_abstention);
+        assert!(!local.operationally_unavailable);
+        assert!(!local.stage2_present);
+        assert!(local.needs_skill_gate.is_none());
+    }
+    let report = run_calibration_from_bytes(&bytes).unwrap();
+    assert_eq!(report.baseline_validation.total_cases, 3);
+    assert_eq!(report.baseline_validation.total_loss, 2);
+    assert_eq!(report.selected_validation.total_loss, 1);
+    assert_eq!(report.selected_holdout.total_cases, 3);
+    assert_eq!(report.selected_holdout.total_loss, 1);
+    assert_eq!(report.prior_snapshot.as_ref(), Some(&snapshot));
+    assert_eq!(report.selected_prior_digest, report.baseline_prior_digest);
+    cohort.replays.reverse();
+    assert_eq!(
+        prepare_thresholds_only(&cohort)
+            .unwrap()
+            .encoded_artifact()
+            .unwrap(),
+        bytes
+    );
+}
+
+#[test]
+fn calibration_export_never_invents_or_ignores_learned_baseline_snapshots() {
+    for mutation in [
+        "all-local-without-snapshot",
+        "missing-scored-snapshot",
+        "mixed-local-snapshot",
+    ] {
+        let (mut cohort, snapshot) = learned_prejudged_cohort();
+        local_admission_abstention(&mut cohort.replays[0]);
+        match mutation {
+            "all-local-without-snapshot" => {
+                for replay in &mut cohort.replays {
+                    local_admission_abstention(replay);
+                }
+            }
+            "missing-scored-snapshot" => {
+                cohort.replays[4]
+                    .frozen_inputs
+                    .as_mut()
+                    .unwrap()
+                    .prior_snapshot = None;
+                reseal(&mut cohort.replays[4]);
+            }
+            "mixed-local-snapshot" => {
+                let mut different = snapshot;
+                different.as_of_unix_ms = 800;
+                cohort.replays[0]
+                    .frozen_inputs
+                    .as_mut()
+                    .unwrap()
+                    .prior_snapshot = Some(different);
+                reseal(&mut cohort.replays[0]);
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            prepare_thresholds_only(&cohort).is_err(),
+            "accepted {mutation}"
+        );
+    }
+}

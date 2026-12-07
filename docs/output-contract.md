@@ -257,6 +257,35 @@ legacy evidence only under its original `M=8` interpretation and an exact check 
 the offered top-`min(8, N)` set. Calibration schema 4 records the verified size on
 every numerical case and permits comparisons only at that same captured size.
 
+Opt-in captures can retain an advisory abstention completed before inference.
+Its `frozen_inputs.provider` is `local`, its complete nonempty visible roster has
+no pre-fit-eligible member, and its recorded reason is `excluded`, `snoozed`, or
+`already-loaded`. The capture has no attempted stages, provider answers, candidate
+options, or numeric scoring inputs; usage is zero, estimates and model fields
+are null, and cache-hit flags are false. Roster wide/shortlist counts are zero
+with retrieval `not-evaluated`. The full membership and local evidence remain
+bound by the artifact digest.
+
+A compatible replay emits `run_status: complete` and
+`gate_status: not-applicable`. The preserved finer reason remains metadata and
+does not establish an independent parity finding. A missing-wide capture
+without the complete local admission proof remains `partial` with
+`gate_status: not-established`.
+
+Calibration cases carry `local_advisory_abstention`, defaulting to `false` when
+absent. A true marker is exclusive with operational failure, stage-two evidence,
+candidate estimates, gate/none probabilities, and phase estimates. The exporter
+sets it only from the validated local proof. Its loss is 0 on an independent
+no-match label and 1 on a positive label, before gate or score calculations, so
+local cases stay in the complete cohort without invented provider measurements.
+
+When the frozen baseline has nonzero prior weight, a proved local abstention may
+omit its unused prior snapshot. Every supplied snapshot still passes the same
+version, chronology, and equality checks, and every scored case still requires
+its snapshot. The complete learned cohort must contain at least one actual
+validated frozen snapshot; a collection of snapshot-free local cases cannot
+supply a neutral replacement.
+
 Missing candidate fits remain unknown even at a zero fit threshold. Replay uses
 the recorded wide shortlist order for scoring reductions, rather than discovery
 or capture order. Frozen stages must follow wide then rerank, detailed requests

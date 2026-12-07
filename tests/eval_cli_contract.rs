@@ -441,21 +441,46 @@ fn sampled_eval_reuses_the_same_draw_when_provider_outcomes_change() {
 fn frozen_sample_manifest_reuses_report_or_manifest_without_redrawing() {
     let root = temp_root();
     let (cases, labels) = uniform_frame(&root, 8);
-    let draw = json_report(&run_sr(&root, &[
-        "eval", "--dataset", &cases, "--labels", &labels, "--sample-size", "2", "--json",
-    ]));
+    let draw = json_report(&run_sr(
+        &root,
+        &[
+            "eval",
+            "--dataset",
+            &cases,
+            "--labels",
+            &labels,
+            "--sample-size",
+            "2",
+            "--json",
+        ],
+    ));
     assert_eq!(draw["sample_manifest_source"], "generated");
     let path = root.join("sample.json");
-    let rerun = || run_sr(&root, &[
-        "eval", "--dataset", &cases, "--labels", &labels, "--sample-manifest",
-        path.to_str().unwrap(), "--json",
-    ]);
-    let rows: Vec<Value> = fs::read_to_string(&cases).unwrap().lines().map(|line| {
-        let mut row: Value = serde_json::from_str(line).unwrap();
-        row["decision"] = Value::from("unavailable");
-        row["suggested_skills"] = serde_json::json!([]);
-        row
-    }).collect();
+    let rerun = || {
+        run_sr(
+            &root,
+            &[
+                "eval",
+                "--dataset",
+                &cases,
+                "--labels",
+                &labels,
+                "--sample-manifest",
+                path.to_str().unwrap(),
+                "--json",
+            ],
+        )
+    };
+    let rows: Vec<Value> = fs::read_to_string(&cases)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            row["decision"] = Value::from("unavailable");
+            row["suggested_skills"] = serde_json::json!([]);
+            row
+        })
+        .collect();
     write_jsonl(&root, "frame.jsonl", &rows);
     for artifact in [&draw, &draw["sample_manifest"]] {
         fs::write(&path, serde_json::to_vec(artifact).unwrap()).unwrap();
@@ -655,9 +680,24 @@ fn frame_flags_reject_incoherent_combinations_before_reading_inputs() {
     let root = temp_root();
     let (cases, labels) = uniform_frame(&root, 3);
     for args in [
-        vec!["eval", "--dataset", "/missing", "--sample-manifest", "/missing"],
-        vec!["eval", "--dataset", "/missing", "--labels", "/missing", "--sample-size", "2",
-             "--sample-manifest", "/missing"],
+        vec![
+            "eval",
+            "--dataset",
+            "/missing",
+            "--sample-manifest",
+            "/missing",
+        ],
+        vec![
+            "eval",
+            "--dataset",
+            "/missing",
+            "--labels",
+            "/missing",
+            "--sample-size",
+            "2",
+            "--sample-manifest",
+            "/missing",
+        ],
         vec![
             "eval",
             "--dataset",
@@ -1008,10 +1048,24 @@ fn frozen_sample_manifest_limits_live_sends_to_the_original_draw() {
     let (cases, labels) = live_inputs(&root, &[("case-a", &ids[..1]), ("case-b", &ids[1..])]);
     let execute = |option: &str, value: &str| {
         let provider = LiveProvider::start(&root, "useful");
-        let out = run_live(&root, provider.port, &[
-            "eval", "--dataset", &cases, "--labels", &labels, "--online", "--allow-network",
-            "--max-requests", "4", option, value, "--json",
-        ]);
+        let out = run_live(
+            &root,
+            provider.port,
+            &[
+                "eval",
+                "--dataset",
+                &cases,
+                "--labels",
+                &labels,
+                "--online",
+                "--allow-network",
+                "--max-requests",
+                "4",
+                option,
+                value,
+                "--json",
+            ],
+        );
         let served = provider.finish();
         let report = json_report(&out);
         assert_eq!(served.len(), 2);

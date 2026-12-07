@@ -313,10 +313,13 @@ fn provider_request(preview: &Value) -> Value {
 fn legacy_deferred_tool_discovery_keeps_rank_and_observe_available() {
     let fixture = Fixture::new();
     let mut rows = fixture.base();
-    rows.push(record("response_item", json!({
-        "type":"tool_search_call", "call_id":"search", "execution":"client",
-        "arguments":{"query":"PRIVATE_SEARCH_QUERY"}
-    })));
+    rows.push(record(
+        "response_item",
+        json!({
+            "type":"tool_search_call", "call_id":"search", "execution":"client",
+            "arguments":{"query":"PRIVATE_SEARCH_QUERY"}
+        }),
+    ));
     rows.push(record("response_item", json!({
         "type":"tool_search_output", "call_id":"search", "execution":"client", "status":"completed",
         "tools":[{"name":SKILL_TOOL,"description":"PRIVATE_SEARCH_SCHEMA"}]

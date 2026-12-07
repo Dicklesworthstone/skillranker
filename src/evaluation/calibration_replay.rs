@@ -169,6 +169,7 @@ pub fn calibration_case_from_replay(
     });
     let phase = frozen.phase();
     let operationally_unavailable = decision == "unavailable";
+    let local_advisory_abstention = frozen.local_advisory_abstention(replay);
     // Cleanup can withhold completed advice and null its display estimates.
     // Its validated frozen answers still establish observed stage evidence.
     // Present estimates must agree; successful outcomes cannot omit them.
@@ -183,7 +184,10 @@ pub fn calibration_case_from_replay(
             "calibration outcome metrics differ from frozen stage estimates",
         ));
     }
-    if !operationally_unavailable && (gate.is_none() || phase.is_none()) {
+    if !operationally_unavailable
+        && !local_advisory_abstention
+        && (gate.is_none() || phase.is_none())
+    {
         return Err(invalid(
             "calibration cannot invent an unobserved wide answer",
         ));
@@ -284,6 +288,7 @@ pub fn calibration_case_from_replay(
             });
         }
     } else if !operationally_unavailable
+        && !local_advisory_abstention
         && (decision != "abstain"
             || history["reason"].as_str() != Some("low-need")
             || gate
@@ -332,6 +337,7 @@ pub fn calibration_case_from_replay(
         stage2_present: rerank_response.is_some(),
         shortlist_m: Some(shortlist_m as u32),
         operationally_unavailable,
+        local_advisory_abstention,
         phase,
         candidates,
     })

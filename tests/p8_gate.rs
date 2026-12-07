@@ -133,6 +133,7 @@ fn build_eval_artifact() -> CalibrationArtifact {
             acceptable_skills: acceptable.iter().map(|s| (*s).to_owned()).collect(),
             near_miss,
             operationally_unavailable: false,
+            local_advisory_abstention: false,
         }
     };
 

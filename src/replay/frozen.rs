@@ -228,6 +228,73 @@ impl FrozenReplayInputs {
         self.computation_version == COMPUTATION_VERSION
             && self.numeric_profile == NumericProfile::current()
     }
+    /// A complete local admission outcome has no observed or attempted
+    /// inference and no eligible skill. The reason remains recorded metadata;
+    /// this proof does not establish independent parity for its finer cause.
+    pub(crate) fn local_advisory_abstention(&self, case: &ReplayCase) -> bool {
+        let history = &case.historical_decision;
+        self.provider == "local"
+            && history["decision"].as_str() == Some("abstain")
+            && matches!(
+                history["reason"].as_str(),
+                Some("excluded" | "snoozed" | "already-loaded")
+            )
+            && self.roster_complete
+            && history["roster"]["partial"].as_bool() == Some(false)
+            && !self.visible_roster.is_empty()
+            && self
+                .visible_roster
+                .iter()
+                .all(|member| !member.pre_fit_eligible)
+            && self.stages.is_empty()
+            && self.numeric_inputs.is_empty()
+            && case.manifest.stages_recorded.is_empty()
+            && case.captured_request.candidate_options.is_empty()
+            && case.recorded_responses.wide.is_none()
+            && case.recorded_responses.rerank.is_none()
+            && [
+                "requests",
+                "http_attempts",
+                "input_tokens",
+                "output_tokens",
+                "unknown_usage_attempts",
+            ]
+            .into_iter()
+            .all(|field| history["usage"][field].as_u64() == Some(0))
+            && [
+                "needs_skill",
+                "choice_confidence",
+                "none_probability",
+                "phase",
+                "omitted_rank_mass",
+            ]
+            .into_iter()
+            .all(|field| history[field].is_null())
+            && [
+                "requested",
+                "wide_returned",
+                "rerank_returned",
+                "immutable_revision",
+            ]
+            .into_iter()
+            .all(|field| history["model"][field].is_null())
+            && ["hit", "wide_hit", "rerank_hit"]
+                .into_iter()
+                .all(|field| history["cache"][field].as_bool() == Some(false))
+            && history["cache"]["age_ms"].is_null()
+            && history["roster"]["total"]
+                .as_u64()
+                .is_some_and(|total| total > 0)
+            && history["roster"]["retrieval"].as_str() == Some("not-evaluated")
+            && ["wide_set_id", "rerank_set_id"]
+                .into_iter()
+                .all(|field| history["roster"]["provenance"][field].is_null())
+            && ["eligible", "wide_candidates", "shortlist"]
+                .into_iter()
+                .all(|field| history["roster"][field].as_u64() == Some(0))
+            && history["skills"].as_array().is_some_and(Vec::is_empty)
+    }
+
     pub fn exact_compatible(&self) -> bool {
         self.computation_compatible()
             && self.roster_complete
@@ -309,6 +376,15 @@ impl FrozenReplayInputs {
             &self.numeric_profile.probe_digest,
         ] {
             valid_digest(hash)?;
+        }
+        if self.provider == "local"
+            && case.historical_decision["decision"].as_str() == Some("abstain")
+            && self.roster_complete
+            && !self.local_advisory_abstention(case)
+        {
+            return Err(invalid(
+                "local advisory abstention requires a complete ineligible roster and no provider work",
+            ));
         }
         let mut members = BTreeSet::new();
         for member in &self.visible_roster {

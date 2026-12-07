@@ -483,26 +483,34 @@ pub fn prepare_calibration_export_with_options<C: BufRead, L: BufRead, R: BufRea
             .validate()
             .map_err(|_| invalid("invalid captured calibration baseline"))?;
         if policy.w_prior > 0.0 {
-            let raw = replay.frozen_inputs.as_ref()
-                .and_then(|frozen| frozen.prior_snapshot.as_ref())
-                .ok_or_else(|| invalid(
-                    "recorded replay deltas cannot reconstruct a baseline prior snapshot; capture new cases with the active learned priors or supply a schema-3 calibration artifact with the complete frozen baseline",
-                ))?;
-            // Replay validation has already checked the version, timestamp,
-            // and every scored delta. Compare semantic identities, independent
-            // of cell order or a supported content-hash prefix spelling.
-            let captured = PriorSnapshot::from_serialized(raw.clone())
-                .map_err(|_| invalid("invalid frozen baseline prior snapshot"))?
-                .to_serialized();
-            if baseline_prior_snapshot
+            let raw = replay
+                .frozen_inputs
                 .as_ref()
-                .is_some_and(|baseline| baseline != &captured)
-            {
+                .and_then(|frozen| frozen.prior_snapshot.as_ref());
+            if let Some(raw) = raw {
+                // Replay validation has already checked the version, timestamp,
+                // and every scored delta. Compare semantic identities, independent
+                // of cell order or a supported content-hash prefix spelling.
+                let captured = PriorSnapshot::from_serialized(raw.clone())
+                    .map_err(|_| invalid("invalid frozen baseline prior snapshot"))?
+                    .to_serialized();
+                if baseline_prior_snapshot
+                    .as_ref()
+                    .is_some_and(|baseline| baseline != &captured)
+                {
+                    return Err(invalid(
+                        "calibration replay evidence mixes different frozen baseline prior snapshots",
+                    ));
+                }
+                baseline_prior_snapshot = Some(captured);
+            } else if !case.local_advisory_abstention {
                 return Err(invalid(
-                    "calibration replay evidence mixes different frozen baseline prior snapshots",
+                    "recorded replay deltas cannot reconstruct a baseline prior snapshot; capture new cases with the active learned priors or supply a schema-3 calibration artifact with the complete frozen baseline",
                 ));
             }
-            baseline_prior_snapshot = Some(captured);
+            // Only a validated local admission abstention proves that no
+            // candidate was scored, so an absent snapshot was unused. A learned
+            // cohort still needs real baseline prior evidence below.
         }
         if baseline_policy
             .as_ref()
@@ -527,6 +535,16 @@ pub fn prepare_calibration_export_with_options<C: BufRead, L: BufRead, R: BufRea
     if extracted.len() != frame.len() {
         return Err(EvaluationError::CardinalityViolation(
             "every declared calibration case requires its own replay evidence".into(),
+        ));
+    }
+
+    if baseline_policy
+        .as_ref()
+        .is_some_and(|policy| policy.w_prior > 0.0)
+        && baseline_prior_snapshot.is_none()
+    {
+        return Err(invalid(
+            "a learned calibration baseline requires at least one validated frozen prior snapshot",
         ));
     }
 

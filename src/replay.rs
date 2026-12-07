@@ -1274,7 +1274,26 @@ pub fn execute_replay(
             &hist_decision_str, None, None, Some("missing recorded wide response; historical metadata does not reconstruct inference".into()));
     }
 
-    // If neither wide nor explicit was captured, replay the historical decision as-is
+    // A local decision is complete only when the frozen roster proves that
+    // admission ended before inference. An ordinary missing-wide capture
+    // cannot become a measured abstention merely by copying its history.
+    if !case
+        .frozen_inputs
+        .as_ref()
+        .is_some_and(|frozen| frozen.local_advisory_abstention(case))
+    {
+        return build_outcome(
+            (case, policy),
+            RunStatus::Partial,
+            GateStatus::NotEstablished,
+            &hist_decision_str,
+            None,
+            None,
+            Some("missing recorded wide response or complete local admission evidence".into()),
+        );
+    }
+    // The all-ineligible outcome is invariant under scoring policy changes.
+    // Its recorded reason is metadata, not independently established parity.
     let recomputed = case.historical_decision.clone();
     build_outcome(
         (case, policy),

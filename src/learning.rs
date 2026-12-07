@@ -669,6 +669,10 @@ pub struct CalibrationCaseInput {
     pub shortlist_m: Option<u32>,
     #[serde(default)]
     pub operationally_unavailable: bool,
+    /// A complete frozen roster proved that local policy admitted no skill.
+    /// This is a measured local outcome, not a missing provider response.
+    #[serde(default)]
+    pub local_advisory_abstention: bool,
     #[serde(default)]
     pub phase: Option<String>,
     pub candidates: Vec<CalibrationCandidateInput>,
@@ -815,6 +819,19 @@ impl CalibrationCaseInput {
                 ));
             }
         }
+        if self.local_advisory_abstention
+            && (self.operationally_unavailable
+                || self.needs_skill_gate.is_some()
+                || self.none_probability.is_some()
+                || self.phase.is_some()
+                || self.stage2_present
+                || !self.candidates.is_empty())
+        {
+            return Err(LearningError::MalformedInput(
+                "a local advisory abstention cannot contain provider evidence or an operational failure"
+                    .into(),
+            ));
+        }
         if !self.stage2_present {
             if !self.candidates.is_empty() {
                 return Err(LearningError::MalformedInput(
@@ -894,6 +911,15 @@ pub fn evaluate_case_loss(
     let probability_sum = case.validate_evidence().ok()?;
     if case.operationally_unavailable {
         return Some(2);
+    }
+    if case.local_advisory_abstention {
+        // Gate, fit, and scoring weights cannot admit a skill that the frozen
+        // local policy excluded. Independently positive labels remain misses.
+        return Some(if case.acceptable_skills.is_empty() {
+            0
+        } else {
+            1
+        });
     }
     let passes_wide_gate = case.needs_skill_gate? >= policy.gate_threshold;
     if !passes_wide_gate {
