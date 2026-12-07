@@ -232,6 +232,55 @@ fn live_labels(ids: &[&str]) -> Cursor<Vec<u8>> {
 }
 
 #[test]
+fn capped_live_batches_attempt_cases_in_the_frozen_sample_order() {
+    use skillranker::evaluation::batch::{
+        FrameSampling, LiveBatchLimits, LiveRankOutcome, execute_live_frame_evaluation,
+    };
+
+    let ids = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let roster = std::collections::BTreeSet::from(["s_alpha".to_owned()]);
+    for seed in [0, 1, 7, 42] {
+        let mut ranked = Vec::new();
+        let report = execute_live_frame_evaluation(
+            ids.iter().map(|id| live_case(id)).collect(),
+            live_labels(&ids),
+            Some(FrameSampling {
+                sample_size: 6,
+                seed: Some(seed),
+            }),
+            &roster,
+            LiveBatchLimits {
+                max_requests: 2,
+                max_runtime_ms: 60_000,
+                attempts_per_case: 1,
+                fit_threshold: 0.3,
+                gate_threshold: 0.3,
+                robustness_variants: false,
+            },
+            &EntryClock::capture().unwrap(),
+            0,
+            |_| Ok(None),
+            |case| {
+                ranked.push(case.key.case_id.clone());
+                LiveRankOutcome {
+                    decision: "abstain".into(),
+                    http_attempts: 1,
+                    ..Default::default()
+                }
+            },
+        )
+        .unwrap();
+        let manifest = report.sample_manifest.unwrap();
+        let expected: Vec<_> = manifest.selected_cases[..2]
+            .iter()
+            .map(|entry| entry.case_key.case_id.clone())
+            .collect();
+        assert_eq!(ranked, expected, "seed {seed}");
+        assert_eq!(report.loss_summary.unfinished_cases, 4);
+    }
+}
+
+#[test]
 fn the_runtime_cap_stops_scheduling_halfway_and_reports_unfinished_cases() {
     use skillranker::evaluation::batch::{
         LiveBatchLimits, LiveRankOutcome, execute_live_frame_evaluation,

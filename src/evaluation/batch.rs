@@ -614,17 +614,18 @@ fn select_frame(
     let Some(request) = sampling else {
         return Ok((records, None));
     };
-    let (manifest, representatives) = freeze_frame_sample(&records, request, created_at_unix_ms)?;
-    let selected: BTreeSet<&CaseKey> = manifest
+    let (manifest, mut representatives) =
+        freeze_frame_sample(&records, request, created_at_unix_ms)?;
+    let order: BTreeMap<&CaseKey, usize> = manifest
         .selected_cases
         .iter()
-        .map(|entry| &entry.case_key)
+        .map(|entry| (&entry.case_key, entry.sample_order))
         .collect();
-    let sampled = representatives
-        .into_iter()
-        .filter(|case| selected.contains(&case.key))
-        .collect();
-    Ok((sampled, Some(manifest)))
+    // The request cap can stop a live run mid-sample. Its attempted prefix
+    // must follow the frozen draw, including within each stratum.
+    representatives.retain(|case| order.contains_key(&case.key));
+    representatives.sort_unstable_by_key(|case| order[&case.key]);
+    Ok((representatives, Some(manifest)))
 }
 
 /// How a scored frame's decisions were produced, and the selected cases that
