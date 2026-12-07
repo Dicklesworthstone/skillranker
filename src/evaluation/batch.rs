@@ -14,7 +14,7 @@ use crate::evaluation::stratified::{
 };
 use crate::evaluation::{
     CaseKey, EvaluationCaseRecord, EvaluationError, EvaluationMetrics, EvaluationSplit,
-    LabelStatus, ReconciliationManifest, RelevanceClass, compute_metrics, join_evaluation_frame,
+    LabelStatus, ReconciliationManifest, compute_metrics, join_evaluation_frame,
     parse_bounded_json, parse_case_records_streaming, parse_labels_streaming, read_bounded_line,
     resolve_label_revisions, verify_split_isolation,
 };
@@ -104,8 +104,8 @@ pub enum CaseExecutionStatus {
     /// Case suffered an operational failure (timeout, network drop, etc.).
     OperationalFailure {
         error_kind: String,
-        loss: u32,
-        normalized_loss: f64,
+        loss: Option<u32>,
+        normalized_loss: Option<f64>,
     },
     /// Case was not started because the batch runtime deadline or request cap was exhausted.
     Unfinished { reason: String },
@@ -474,15 +474,12 @@ pub fn execute_evaluation_batch<R: BufRead>(
                 .per_case_timeout_ms
                 .map_or(expires, |ms| started.saturating_add(ms).min(expires));
             if clock.now().as_millis() >= case_expires {
-                // Actual replay work started but missed its deadline. It cannot
-                // publish a late success, and remains in the failure denominator.
+                // Replay timed out, but the archive has no independent judgment.
                 loss_summary.operational_failures += 1;
-                loss_summary.attempted_cases += 1;
-                loss_summary.total_loss += 2;
                 CaseExecutionStatus::OperationalFailure {
                     error_kind: "deadline-expired".into(),
-                    loss: 2,
-                    normalized_loss: 1.0,
+                    loss: None,
+                    normalized_loss: None,
                 }
             } else {
                 completeness.stages_completed +=
@@ -677,36 +674,43 @@ fn score_frame(
     let mut completed = 0;
     for case in &resolved {
         let judged = matches!(case.label_status, LabelStatus::Resolved { .. });
-        let loss = case.relevance_class.policy_loss();
-        let status = match (case.relevance_class, loss) {
-            (RelevanceClass::OperationalFailure, Some(loss)) => {
-                loss_summary.operational_failures += 1;
-                CaseExecutionStatus::OperationalFailure {
-                    error_kind: "operational-failure".into(),
-                    loss,
-                    normalized_loss: f64::from(loss) / 2.0,
-                }
+        let loss = match &case.label_status {
+            LabelStatus::Resolved { label } if label.explicit_directive.is_none() => {
+                case.relevance_class.policy_loss()
             }
-            _ if !judged => {
-                loss_summary.not_estimable_cases += 1;
-                CaseExecutionStatus::NotEstimable {
-                    reason: match case.label_status {
-                        LabelStatus::NullKey => "case key is incomplete",
-                        _ => "no independent judgment for this case",
-                    }
-                    .into(),
-                }
+            _ => None,
+        };
+        if judged {
+            completed += 1;
+        } else {
+            loss_summary.not_estimable_cases += 1;
+        }
+        let normalized_loss = loss.map(|value| f64::from(value) / 2.0);
+        let status = if case.record.failed_operationally() {
+            // Operational availability covers every attempted row. Only a
+            // judged advisory row can also contribute to the tuning loss.
+            loss_summary.operational_failures += 1;
+            CaseExecutionStatus::OperationalFailure {
+                error_kind: "operational-failure".into(),
+                loss,
+                normalized_loss,
             }
-            (_, loss) => CaseExecutionStatus::Completed {
+        } else if !judged {
+            CaseExecutionStatus::NotEstimable {
+                reason: match case.label_status {
+                    LabelStatus::NullKey => "case key is incomplete",
+                    _ => "no independent judgment for this case",
+                }
+                .into(),
+            }
+        } else {
+            CaseExecutionStatus::Completed {
                 decision: case.record.decision.clone(),
                 recomputed: None,
                 loss,
-                normalized_loss: loss.map(|loss| f64::from(loss) / 2.0),
-            },
+                normalized_loss,
+            }
         };
-        if judged || loss.is_some() {
-            completed += 1;
-        }
         if let Some(loss) = loss {
             loss_summary.attempted_cases += 1;
             loss_summary.total_loss += loss;
@@ -3241,7 +3245,7 @@ fn harmful_outcome_card(report: &EvaluationBatchReport) -> Option<ExplainedQuant
         matches!(
             case.status,
             CaseExecutionStatus::Completed { loss: Some(_), .. }
-                | CaseExecutionStatus::OperationalFailure { .. }
+                | CaseExecutionStatus::OperationalFailure { loss: Some(_), .. }
         )
     });
     let harmful = attempted
@@ -3250,7 +3254,7 @@ fn harmful_outcome_card(report: &EvaluationBatchReport) -> Option<ExplainedQuant
             matches!(
                 case.status,
                 CaseExecutionStatus::Completed { loss: Some(2), .. }
-                    | CaseExecutionStatus::OperationalFailure { .. }
+                    | CaseExecutionStatus::OperationalFailure { loss: Some(2), .. }
             )
         })
         .count();
@@ -3267,6 +3271,7 @@ fn harmful_outcome_card(report: &EvaluationBatchReport) -> Option<ExplainedQuant
             .map(|entry| entry.inclusion_probability);
         let first = probabilities.next().flatten();
         manifest.design_status == DesignStatus::StratifiedProbabilitySample
+            && n == manifest.selected_cases.len()
             && first.is_some()
             && probabilities.all(|p| p.zip(first).is_some_and(|(p, f)| (p - f).abs() < 1e-12))
     });
@@ -3278,7 +3283,7 @@ fn harmful_outcome_card(report: &EvaluationBatchReport) -> Option<ExplainedQuant
             value: Some(harmful as f64 / n as f64),
             would_change: Some(
                 "No 95% upper bound is claimed: these cases are not independent draws under \
-                 a probability sample of families with equal inclusion probabilities and one \
+                 a fully scored probability sample of families with equal inclusion probabilities and one \
                  case per family. Evaluate such a sample to bound the harmful rate."
                     .to_owned(),
             ),

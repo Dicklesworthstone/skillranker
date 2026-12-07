@@ -6,8 +6,8 @@ mod support;
 use serde::Serialize;
 use serde_json::{Value, json};
 use skillranker::evaluation::batch::{
-    EvaluationBatchReport, LiveBatchLimits, LiveEvaluationCase, LiveRankOutcome,
-    execute_labeled_frame_evaluation, execute_live_frame_evaluation,
+    CaseExecutionStatus, EvaluationBatchReport, FrameSampling, LiveBatchLimits, LiveEvaluationCase,
+    LiveRankOutcome, execute_labeled_frame_evaluation, execute_live_frame_evaluation,
 };
 use skillranker::evaluation::{
     CaseKey, EvaluationCaseRecord, EvaluationSplit, JudgedLabel, RelevanceClass, compute_metrics,
@@ -186,6 +186,77 @@ fn explicit_and_unjudged_failures_do_not_invent_advisory_membership() {
     assert_eq!(metrics.positive_advisory_cases, 1);
     assert_eq!(metrics.positive_suggestion_rate, Some(1.0));
     assert_eq!(metrics.top1_precision, Some(1.0));
+
+    let mut report = execute_labeled_frame_evaluation(
+        Cursor::new(jsonl(&cases)),
+        Cursor::new(jsonl(&labels)),
+        Some(FrameSampling {
+            sample_size: cases.len(),
+            seed: None,
+        }),
+        1,
+    )
+    .unwrap();
+    assert_eq!(report.completeness.cases_completed, 3);
+    assert_eq!(report.loss_summary.not_estimable_cases, 2);
+    assert_eq!(report.loss_summary.operational_failures, 2);
+    assert_eq!(report.loss_summary.attempted_cases, 1);
+    assert_eq!(report.loss_summary.mean_loss, Some(0.0));
+    for id in ["explicit-failure", "unknown-failure"] {
+        let row = report.cases.iter().find(|row| row.case_id == id).unwrap();
+        assert!(matches!(
+            row.status,
+            CaseExecutionStatus::OperationalFailure {
+                loss: None,
+                normalized_loss: None,
+                ..
+            }
+        ));
+    }
+    let design = report.design_weighted_loss.as_ref().unwrap();
+    assert_eq!(design.total_missing_labels, 4);
+    assert_eq!((design.r_hat_lower, design.r_hat_upper), (0.0, 0.8));
+    report.explain();
+    let harmful = report
+        .explanation
+        .unwrap()
+        .quantities
+        .into_iter()
+        .find(|card| card.name == "harmful_outcome_rate_observed")
+        .unwrap();
+    assert_eq!(harmful.substituted, "0 / 1");
+}
+
+#[test]
+fn partial_scoring_of_a_random_draw_does_not_bound_the_harmful_outcome_rate() {
+    let cases: Vec<_> = (0..6)
+        .map(|i| case(&format!("case-{i}"), "ranked", &["target"]))
+        .collect();
+    // Any five-family draw contains both judged and unjudged outcomes.
+    let labels: Vec<_> = cases[..3]
+        .iter()
+        .map(|case| label(&case.key.case_id, &["target"]))
+        .collect();
+    let mut report = execute_labeled_frame_evaluation(
+        Cursor::new(jsonl(&cases)),
+        Cursor::new(jsonl(&labels)),
+        Some(FrameSampling {
+            sample_size: 5,
+            seed: None,
+        }),
+        1,
+    )
+    .unwrap();
+    report.explain();
+    let harmful = report
+        .explanation
+        .unwrap()
+        .quantities
+        .into_iter()
+        .find(|card| card.name.starts_with("harmful_outcome_rate"))
+        .unwrap();
+    assert_eq!(harmful.name, "harmful_outcome_rate_observed");
+    assert_eq!(harmful.value, Some(0.0));
 }
 
 #[test]
