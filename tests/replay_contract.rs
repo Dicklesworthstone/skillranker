@@ -328,6 +328,72 @@ fn replay_recomputes_with_policy_overrides() {
 }
 
 #[test]
+fn legacy_rankings_require_every_adjustment_enabled_by_the_effective_policy() {
+    let top_one = ReplayPolicy {
+        top_k: Some(1),
+        ..Default::default()
+    };
+    let unweighted = ReplayPolicy {
+        w_phase: Some(0.0),
+        w_prior: Some(0.0),
+        top_k: Some(1),
+        ..Default::default()
+    };
+    for (w_prior, w_phase) in [(0.5, 0.0), (0.0, 1.0)] {
+        let mut case = sample_ranked_case();
+        case.local_evidence.scoring_profile.w_prior = w_prior;
+        case.local_evidence.scoring_profile.w_phase = w_phase;
+        for policy in [None, Some(&top_one)] {
+            let outcome = execute_replay(&case, policy).unwrap();
+            assert_eq!(outcome.run_status, RunStatus::Partial);
+            assert_eq!(outcome.gate_status, GateStatus::NotEstablished);
+            assert!(outcome.recomputed_decision.is_none());
+            assert!(outcome.document.as_value().get("recomputed").is_none());
+        }
+        let ranked = execute_replay(&case, Some(&unweighted)).unwrap();
+        assert_eq!(ranked.recomputed_decision.as_deref(), Some("ranked"));
+        assert_eq!(
+            ranked.document.as_value()["recomputed"]["skills"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let comparison = skillranker::replay::execute_replay_comparison(
+            &case,
+            Some(&unweighted),
+            Some(&top_one),
+        )
+        .unwrap();
+        assert_eq!(comparison.run_status, RunStatus::Partial);
+        assert_eq!(comparison.recomputed_decision.as_deref(), Some("ranked"));
+        let report = comparison.document.as_value();
+        assert!(report.get("comparison").is_none());
+        assert!(
+            report["replay_note"]
+                .as_str()
+                .unwrap()
+                .contains("missing from this case")
+        );
+
+        let abstain = execute_replay(
+            &case,
+            Some(&ReplayPolicy {
+                fit_threshold: Some(1.0),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(abstain.run_status, RunStatus::Complete);
+        assert_eq!(
+            abstain.document.as_value()["recomputed"]["reason"],
+            "low-fit"
+        );
+    }
+}
+
+#[test]
 fn replay_rejects_uncaptured_prior_policy() {
     let case = sample_ranked_case();
     // Turning on prior when not captured must be refused as incompatible policy

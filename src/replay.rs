@@ -805,6 +805,21 @@ pub fn execute_replay_comparison(
                 c.insert("stages_completed".into(), json!(completed));
             }
         }
+        // A complete baseline may have no note, or just an explanation of its
+        // own abstention. Surface the missing evidence on the comparison side.
+        let explanation = if comp_outcome.run_status == RunStatus::Partial
+            && base_outcome.run_status == RunStatus::Complete
+        {
+            let note = comp_outcome
+                .explanation
+                .map(|reason| format!("Comparison policy could not be replayed. {reason}"));
+            if let Some(note) = &note {
+                envelope.insert("replay_note".into(), json!(note));
+            }
+            note
+        } else {
+            base_outcome.explanation
+        };
         let doc_bytes = serde_json::to_vec(&Value::Object(envelope))
             .map_err(|e| ReplayError::InvalidJson(e.to_string()))?;
         let document = OutputDocument::from_json(&doc_bytes)
@@ -825,7 +840,7 @@ pub fn execute_replay_comparison(
             },
             historical_decision: base_outcome.historical_decision,
             recomputed_decision: base_outcome.recomputed_decision,
-            explanation: base_outcome.explanation,
+            explanation,
         })
     } else {
         execute_replay(case, policy)
@@ -1130,6 +1145,25 @@ pub fn execute_replay(
                 Some("abstain"),
                 Some(recomputed),
                 Some("no shortlist candidate beat none or satisfied minimum fit".into()),
+            );
+        }
+
+        // Older cases retain weights but not the per-candidate adjustments.
+        // A policy may inherit an active weight even if it only overrides K.
+        // Eligibility above is independent of scoring, so an established
+        // abstention remains replayable without either adjustment.
+        if case.frozen_inputs.is_none() && (w_prior != 0.0 || w_phase != 0.0) {
+            return build_outcome(
+                (case, policy),
+                RunStatus::Partial,
+                GateStatus::NotEstablished,
+                &hist_decision_str,
+                None,
+                None,
+                Some(
+                    "ranking requires per-candidate prior or phase inputs missing from this case"
+                        .into(),
+                ),
             );
         }
 
