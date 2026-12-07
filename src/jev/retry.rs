@@ -367,6 +367,13 @@ impl<'a> RetrySession<'a> {
                             retry_after: RetryAfter::Absent,
                         }
                     })?);
+                    // The shared guard may wait on another process or durable
+                    // storage. The transport is still unpolled at this point.
+                    check_work(cx, &self.clock).map_err(|kind| TransportError {
+                        kind,
+                        http_attempt_started: false,
+                        retry_after: RetryAfter::Absent,
+                    })?;
                     flight.start()
                 };
                 self.client
@@ -564,5 +571,87 @@ async fn wait_before_retry(
             left.min(Duration::from_millis(10)),
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod guarded_send_tests {
+    use super::*;
+    use crate::jev::{Question, client::TransportFuture};
+    use crate::privacy::ConsentSource;
+    use crate::runtime::ProcessInvocation;
+    use asupersync::CancelKind;
+    use serde_json::json;
+
+    struct NeverSend;
+
+    impl JevTransport for NeverSend {
+        fn send<'a>(
+            &'a self,
+            _: &'a Request,
+            _: Option<&'a OriginScopedCredential>,
+            _: NetworkConsent,
+            _: &'a Cx,
+            _: &'a EntryClock,
+        ) -> TransportFuture<'a> {
+            panic!("a cancelled invocation reached the transport")
+        }
+    }
+
+    #[test]
+    fn cancellation_during_shared_admission_discards_the_local_attempt() {
+        let invocation = ProcessInvocation::enter().unwrap();
+        let cx = invocation.request_cx().unwrap();
+        let mut session = RetrySession::new(
+            &NeverSend,
+            None,
+            invocation.clock(),
+            AttemptBudget::default(),
+            "cancelled-during-guard",
+        )
+        .unwrap();
+        let request = Request::new(
+            "jev-latest".into(),
+            json!("synthetic fixture"),
+            [(
+                "fit".into(),
+                Question::Noul {
+                    instructions: json!("fit"),
+                    criteria: None,
+                },
+            )],
+        )
+        .unwrap();
+        let mut settled = false;
+        let error = invocation
+            .runtime()
+            .block_on(session.send_stage_guarded(
+                RankingStage::Wide,
+                &request,
+                &cx,
+                || Ok(NetworkConsent::Authorized(ConsentSource::AllowNetworkFlag)),
+                || {
+                    cx.cancel_with(CancelKind::User, Some("cancelled while acquiring guard"));
+                    Ok(17)
+                },
+                |ticket, outcome| {
+                    assert_eq!(ticket, Some(17));
+                    let error = outcome.unwrap_err();
+                    assert_eq!(error.kind, TransportErrorKind::Cancelled);
+                    assert!(!error.http_attempt_started);
+                    settled = true;
+                },
+            ))
+            .err()
+            .unwrap();
+        assert!(settled);
+        assert_eq!(
+            error.kind,
+            RetryErrorKind::Transport(TransportErrorKind::Cancelled)
+        );
+        assert_eq!(error.receipt.admitted_attempts, 1);
+        assert_eq!(error.receipt.sent_attempts, 0);
+        assert_eq!(error.receipt.unknown_usage_attempts, 0);
+        assert!(invocation.shutdown());
     }
 }
