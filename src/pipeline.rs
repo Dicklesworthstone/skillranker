@@ -1761,6 +1761,68 @@ fn resolve_cache_lease<T>(
     (current, pair)
 }
 
+enum CoordinatedEvaluation<T> {
+    Cached(T),
+    Leading(LeaderContext, Option<T>),
+    Uncoordinated,
+    FollowerTimeout,
+}
+
+/// Resolve the current owner, not the history of owners this consumer followed.
+/// Once an owner settles without an exact pair, a new acquisition may fail at
+/// the optional storage boundary. That permits ordinary provider admission;
+/// it does not leave the caller waiting on the owner that already settled.
+async fn coordinate_evaluation<T>(
+    invocation: &ProcessInvocation,
+    cx: &Cx,
+    clock: &EntryClock,
+    leases: &Path,
+    key: CoordinationKey,
+    mut acquired: Option<LeaseAcquisition>,
+    mut lookup_pair: impl FnMut() -> Option<T>,
+) -> CoordinatedEvaluation<T> {
+    loop {
+        let (disposition, pair) = resolve_cache_lease(acquired, &mut lookup_pair, || {
+            persistent::force_reacquire(invocation, cx, leases, key)
+        });
+        match disposition {
+            Some(LeaseAcquisition::Leading(leader)) => {
+                // A prior owner's pair may have appeared during acquisition.
+                // Keep our new lease too so finalization can complete it.
+                return CoordinatedEvaluation::Leading(leader, pair);
+            }
+            Some(LeaseAcquisition::Following(follower)) => {
+                persistent::wait_for_leader(
+                    invocation,
+                    cx,
+                    clock,
+                    leases,
+                    key,
+                    follower.lease_expires_at_unix_ms,
+                )
+                .await;
+                if let Some(cached) = lookup_pair() {
+                    return CoordinatedEvaluation::Cached(cached);
+                }
+                if cx.is_cancel_requested() || clock.remaining_before_cleanup().as_millis() < 1_000
+                {
+                    return CoordinatedEvaluation::FollowerTimeout;
+                }
+                // The owner may have failed without publishing. Recheck
+                // completion and the cache, or follow the next owner.
+            }
+            Some(LeaseAcquisition::AlreadyCompleted) => {
+                return pair.map_or(
+                    CoordinatedEvaluation::Uncoordinated,
+                    CoordinatedEvaluation::Cached,
+                );
+            }
+            None => return CoordinatedEvaluation::Uncoordinated,
+        }
+        acquired = persistent::acquire(invocation, cx, clock, leases, key).await;
+    }
+}
+
 async fn rank_once(
     invocation: &ProcessInvocation,
     clock: &EntryClock,
@@ -4008,43 +4070,19 @@ async fn rank_once(
     {
         let leases = dir.join(persistent::LEASES_FILE);
         let key = CoordinationKey::compute(&cache_key, &cache_ns, &wide_req_fp);
-        loop {
-            let acquired = persistent::acquire(invocation, cx, clock, &leases, key).await;
-            let (disposition, pair) = resolve_cache_lease(
-                acquired,
-                || lookup_pair(&mut store),
-                || persistent::force_reacquire(invocation, cx, &leases, key),
-            );
-            cached = pair;
-            match disposition {
-                Some(LeaseAcquisition::Leading(leader)) => {
-                    progress.lease = Some((leases, leader));
-                    deferred_to_leader = false;
-                    break;
-                }
-                Some(LeaseAcquisition::Following(follower)) => {
-                    persistent::wait_for_leader(
-                        invocation,
-                        cx,
-                        clock,
-                        &leases,
-                        key,
-                        follower.lease_expires_at_unix_ms,
-                    )
-                    .await;
-                    cached = lookup_pair(&mut store);
-                    deferred_to_leader = cached.is_none();
-                    if !deferred_to_leader
-                        || cx.is_cancel_requested()
-                        || clock.remaining_before_cleanup().as_millis() < 1_000
-                    {
-                        break;
-                    }
-                    // The owner may have failed without publishing. Recheck
-                    // completion and the cache, or follow the next owner.
-                }
-                Some(LeaseAcquisition::AlreadyCompleted) | None => break,
+        let acquired = persistent::acquire(invocation, cx, clock, &leases, key).await;
+        match coordinate_evaluation(invocation, cx, clock, &leases, key, acquired, || {
+            lookup_pair(&mut store)
+        })
+        .await
+        {
+            CoordinatedEvaluation::Cached(pair) => cached = Some(pair),
+            CoordinatedEvaluation::Leading(leader, pair) => {
+                cached = pair;
+                progress.lease = Some((leases, leader));
             }
+            CoordinatedEvaluation::Uncoordinated => {}
+            CoordinatedEvaluation::FollowerTimeout => deferred_to_leader = true,
         }
     }
     // Armed before any send. A run that fails after paying for an attempt unwinds

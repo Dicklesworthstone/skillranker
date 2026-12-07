@@ -3,14 +3,14 @@
 //! zero-attempt deadlines, cache reuse and no-cache controls for the shared
 //! follower path are exercised by tests/real_rank_coordination.rs.
 
-use super::resolve_cache_lease;
+use super::{CoordinatedEvaluation, coordinate_evaluation, resolve_cache_lease};
 use crate::cache::{
     CachedResponseEntry, CoordinationKey, LeaderContext, LeaseAcquisition, PublishOutcome,
     RequestFingerprint, RequestStage,
 };
 use crate::limits::DurationMillis;
 use crate::runtime::{EntryClock, ProcessInvocation};
-use crate::storage::{CacheAccess, CacheLocation, CacheOpen, CacheStore, open_cache};
+use crate::storage::{CACHE_FILE, CacheAccess, CacheLocation, CacheOpen, CacheStore, open_cache};
 use asupersync::Cx;
 
 #[path = "../../tests/support/mod.rs"]
@@ -259,6 +259,151 @@ fn a_rival_pair_committed_between_miss_and_new_leadership_is_reused() {
     let owner = leading(disposition.unwrap());
     assert_eq!(owner.fencing_generation.as_u64(), 3);
     let (_, completion) = new_owner_store
+        .unwrap()
+        .complete_lease(&invocation, &cx, owner)
+        .unwrap();
+    assert_eq!(completion, PublishOutcome::Published);
+    assert!(invocation.shutdown());
+}
+
+fn settled_owner_with_waiting_follower(
+    store: CacheStore,
+    invocation: &ProcessInvocation,
+    cx: &Cx,
+) -> (CacheStore, LeaseAcquisition, LeaderContext) {
+    let (store, owner) = store.acquire_lease(invocation, cx, KEY, false).unwrap();
+    let owner = leading(owner);
+    let (store, waiting) = store.acquire_lease(invocation, cx, KEY, false).unwrap();
+    assert!(matches!(waiting, LeaseAcquisition::Following(_)));
+    let (store, completion) = store.complete_lease(invocation, cx, owner.clone()).unwrap();
+    assert_eq!(completion, PublishOutcome::Published);
+    (store, waiting, owner)
+}
+
+#[test]
+fn settled_follower_does_not_report_an_active_owner_when_reacquisition_is_busy() {
+    let path = support::private_store_dir("pipeline-settled-follower-busy");
+    let (invocation, cx, store) = fixture_in(path.clone());
+    let (store, waiting, owner) = settled_owner_with_waiting_follower(store, &invocation, &cx);
+    let database = path.join(CACHE_FILE);
+    let writer = rusqlite::Connection::open(&database).unwrap();
+    let mut lookups = 0;
+
+    let result = invocation.runtime().block_on(coordinate_evaluation(
+        &invocation,
+        &cx,
+        &invocation.clock(),
+        &database,
+        KEY,
+        Some(waiting),
+        || {
+            // The follower has observed its owner settle with no cached pair.
+            // Another writer now prevents reacquisition through the real
+            // qualified store, throughout its bounded acquisition retry.
+            lookups += 1;
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            None::<()>
+        },
+    ));
+    writer.execute_batch("ROLLBACK").unwrap();
+
+    assert_eq!(lookups, 1);
+    assert!(
+        matches!(result, CoordinatedEvaluation::Uncoordinated),
+        "optional storage failure after settlement must not retain prior follower ownership"
+    );
+    assert!(invocation.clock().remaining_before_cleanup().as_millis() >= 1_000);
+    let (_, stored) = store.lease(&invocation, &cx, KEY).unwrap();
+    let stored = stored.unwrap();
+    assert_eq!(stored.owner_token, owner.owner_token);
+    assert!(stored.is_completed);
+    assert!(invocation.shutdown());
+}
+
+#[test]
+fn settled_follower_with_a_healthy_store_acquires_the_next_generation() {
+    let path = support::private_store_dir("pipeline-settled-follower-takeover");
+    let (invocation, cx, store) = fixture_in(path.clone());
+    let (store, waiting, owner) = settled_owner_with_waiting_follower(store, &invocation, &cx);
+    let result = invocation.runtime().block_on(coordinate_evaluation(
+        &invocation,
+        &cx,
+        &invocation.clock(),
+        &path.join(CACHE_FILE),
+        KEY,
+        Some(waiting),
+        || None::<()>,
+    ));
+    let CoordinatedEvaluation::Leading(successor, pair) = result else {
+        panic!("a settled owner without responses must allow a healthy follower to send");
+    };
+    assert!(pair.is_none());
+    assert!(successor.fencing_generation > owner.fencing_generation);
+    assert_ne!(successor.owner_token, owner.owner_token);
+    let (_, stored) = store.lease(&invocation, &cx, KEY).unwrap();
+    let stored = stored.unwrap();
+    assert_eq!(stored.owner_token, successor.owner_token);
+    assert!(!stored.is_completed);
+    assert!(invocation.shutdown());
+}
+
+#[test]
+fn a_reacquired_cached_evaluation_keeps_its_lease_for_completion() {
+    let directory = support::private_store_dir("pipeline-cached-owner-completion");
+    let (invocation, cx, store) = fixture_in(directory.clone());
+    let (store, _, _) = observed_completion(store, &invocation, &cx);
+    let (store, producer) = store.acquire_lease(&invocation, &cx, KEY, true).unwrap();
+    let namespace = [61; 32];
+    let fingerprint = RequestFingerprint::from_bytes([62; 32]);
+    let database = directory.join(CACHE_FILE);
+    let store = store
+        .publish_evaluation(
+            &invocation,
+            &cx,
+            namespace,
+            CachedResponseEntry {
+                stage: RequestStage::Wide,
+                request_fingerprint: fingerprint,
+                response_bytes: b"completed wide-only evaluation".to_vec(),
+                received_at_unix_ms: super::wall_clock_ms(),
+                ttl_seconds: 600,
+                model: "jev-test".into(),
+                model_revision: None,
+                original_usage: crate::jev::codec::Usage {
+                    input_tokens: 1,
+                    output_tokens: 1,
+                },
+                attempt_id: None,
+            },
+            None,
+            Some((database.clone(), leading(producer))),
+        )
+        .unwrap();
+    let (store, acquired) = store.acquire_lease(&invocation, &cx, KEY, true).unwrap();
+    let mut reader = Some(store);
+    let result = invocation.runtime().block_on(coordinate_evaluation(
+        &invocation,
+        &cx,
+        &invocation.clock(),
+        &database,
+        KEY,
+        Some(acquired),
+        || {
+            let (store, entry) = reader
+                .take()
+                .unwrap()
+                .response(&invocation, &cx, namespace, RequestStage::Wide, fingerprint)
+                .unwrap();
+            reader = Some(store);
+            entry.map(|entry| entry.response_bytes)
+        },
+    ));
+    let CoordinatedEvaluation::Leading(owner, Some(bytes)) = result else {
+        panic!("a cached result found during reacquisition must retain ownership for completion");
+    };
+    assert_eq!(bytes, b"completed wide-only evaluation");
+    assert_eq!(owner.fencing_generation.as_u64(), 3);
+    let (_, completion) = reader
         .unwrap()
         .complete_lease(&invocation, &cx, owner)
         .unwrap();
