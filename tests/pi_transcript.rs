@@ -107,7 +107,7 @@ fn native_skill_expansion_keeps_exact_private_target_and_only_authored_arguments
         "Review the current change.\n/require-skill user-extra",
     );
     let snapshot = parse(header(None), &[user("selected", None, &expanded)]).unwrap();
-    assert_eq!(snapshot.cursor.parser_version, 3);
+    assert_eq!(snapshot.cursor.parser_version, 4);
     assert_eq!(snapshot.skill_selections.len(), 1);
     let selection = &snapshot.skill_selections[0];
     assert_eq!(selection.event_id.as_str(), "selected");
@@ -629,6 +629,66 @@ fn durable_checkpoint_rewind_drops_abandoned_content_and_starts_a_new_epoch() {
         snapshot.context.events.last().unwrap().kind,
         EventKind::Compaction
     );
+}
+
+#[test]
+fn rewind_to_a_retained_checkpoint_preserves_the_latest_compaction_summary() {
+    let rows = [
+        user("root", None, "Active task"),
+        row(
+            "custom",
+            "a",
+            Some("root"),
+            json!({"customType":"checkpoint"}),
+        ),
+        row(
+            "branch_summary",
+            "intervening",
+            Some("a"),
+            json!({"summary":"old branch summary"}),
+        ),
+        row(
+            "custom",
+            "b",
+            Some("intervening"),
+            json!({"customType":"checkpoint"}),
+        ),
+        row(
+            "compaction",
+            "compact",
+            Some("b"),
+            json!({
+                "summary":"Latest compacted context", "firstKeptEntryId":"root","tokensBefore":123
+            }),
+        ),
+        row(
+            "custom",
+            "rewind-a",
+            Some("compact"),
+            json!({
+                "customType":"rewind","data":{"checkpointEntryId":"a","summary":"First rewind"}
+            }),
+        ),
+        user("survivor", Some("rewind-a"), "New surviving task"),
+        row(
+            "custom",
+            "rewind-b",
+            Some("survivor"),
+            json!({
+                "customType":"rewind","data":{"checkpointEntryId":"b","summary":"Must stay inert"}
+            }),
+        ),
+    ];
+    let snapshot = parse(header(None), &rows).unwrap();
+    assert_eq!(
+        snapshot.context.current_request.text.as_str(),
+        "New surviving task"
+    );
+    let normalized = serde_json::to_string(&snapshot.context).unwrap();
+    assert!(normalized.contains("Latest compacted context"));
+    assert!(normalized.contains("First rewind"));
+    assert!(!normalized.contains("old branch summary"));
+    assert!(!normalized.contains("Must stay inert"));
 }
 
 #[test]

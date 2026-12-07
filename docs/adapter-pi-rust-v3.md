@@ -118,14 +118,13 @@ that the native tool ran twice or that lifetime observation totals are unique
 native executions.
 
 This is adapter-derived provenance under native adapter `pi_agent_rust`, version
-`jsonl-v3-3`; it is not a Pi-authored branch label. Session identity and workspace
+`jsonl-v3-4`; it is not a Pi-authored branch label. Session identity and workspace
 remain independent parts of the durable identity. An arbitrary `--branch` value
 cannot repair missing source proof.
 
-Earlier contract-version rows remain historical. The version-3 parser uses its
-own native observation and session namespace. This prevents earlier
-interpretations of expanded user text or unpaired tool results from being
-reused as current selection or loaded-state proof.
+Earlier contract-version rows remain historical. The version-4 parser uses its
+own native observation and session namespace. Rankings and observations recomputed under this version exclude prompts
+and successful loads rolled back by a later checkpoint rewind.
 
 `PiSnapshot.attribution_complete` is false for a byte/record window or incomplete
 final line. Such snapshots carry no derived branch ID. Callers must refuse native
@@ -191,7 +190,10 @@ Durable `custom` checkpoint/rewind records collapse a known retained span,
 remove its prompts and tool evidence, and preserve the native parent chain.
 A successful rewind introduces a local context-epoch boundary so references
 from the removed context cannot continue suppressing recommendations. Its
-summary is system context. Legacy rewinds without a retained checkpoint are
+summary is system context. Checkpoints separated only by metadata or excluded
+shell runs share one model-message boundary and remain available for independent
+rewinds. The latest compaction summary survives a rewind to a retained
+checkpoint. Legacy rewinds without a retained checkpoint are
 inert, matching the checked upstream replay rule.
 
 Ranking uses the header-selected leaf even when the last genuine user message

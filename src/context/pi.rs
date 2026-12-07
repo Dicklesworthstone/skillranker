@@ -29,8 +29,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
 pub const HARNESS_ID: &str = "pi_agent_rust";
-pub const CONTRACT_VERSION: &str = "jsonl-v3-3";
-pub const PARSER_VERSION: u32 = 3;
+pub const CONTRACT_VERSION: &str = "jsonl-v3-4";
+pub const PARSER_VERSION: u32 = 4;
 
 /// Persisted native IDs must not collide with another harness using the same
 /// opaque session name. Rank and observe share this framing; source event IDs
@@ -412,7 +412,7 @@ fn parse_window(
     } else {
         None
     };
-    let mut events = Vec::new();
+    let mut events: Vec<NormalizedEvent> = Vec::new();
     let mut skill_selections = Vec::new();
     let mut attachments = BTreeMap::new();
     let mut checkpoints = BTreeMap::new();
@@ -422,6 +422,9 @@ fn parse_window(
             last_compaction = Some(position);
         }
     }
+    // Pi's latest summary precedes the retained messages in model history,
+    // even though its durable entry follows some of those messages in the DAG.
+    let summary_id = last_compaction.map(|position| &entries[path[position]].id);
     let keep_from = match last_compaction {
         Some(position) => {
             let kept = field(&entries[path[position]].record, "firstKeptEntryId")?;
@@ -432,6 +435,10 @@ fn parse_window(
         }
         None => 0,
     };
+    // A checkpoint denotes the end of the last model-visible message. Its
+    // native entry (like labels or excluded shell runs) occupies no message
+    // slot. Use normalized offsets so erasing a span preserves all DAG links.
+    let mut last_message_end = 0;
     for (position, entry_index) in path.iter().enumerate() {
         let entry = &entries[*entry_index];
         let entry_kind = field(&entry.record, "type")?;
@@ -453,7 +460,7 @@ fn parse_window(
         if retained && entry_kind == "custom" {
             match field(&entry.record, "customType")? {
                 "checkpoint" => {
-                    checkpoints.insert(entry.id.clone(), events.len());
+                    checkpoints.insert(entry.id.clone(), last_message_end);
                 }
                 "rewind" => {
                     let data = entry.record.get("data").unwrap_or(&Value::Null);
@@ -462,18 +469,31 @@ fn parse_window(
                         .transpose()?;
                     if let Some(boundary) = target.and_then(|id| checkpoints.get(&id).copied()) {
                         for event in &mut events[boundary..] {
-                            erase_body(event);
+                            if event.event_id.as_ref() != summary_id {
+                                erase_body(event);
+                            }
                         }
                         checkpoints.retain(|_, offset| *offset <= boundary);
+                        let summary = optional_string(data, "summary")?.unwrap_or("");
+                        last_message_end = if summary.is_empty() {
+                            boundary
+                        } else {
+                            events.len() + expanded.events.len()
+                        };
                         let event = expanded.events.last_mut().ok_or(PiError::InvalidField)?;
                         event.kind = EventKind::Compaction;
-                        event.text = clean_text(
-                            Role::System,
-                            optional_string(data, "summary")?.unwrap_or(""),
-                        );
+                        event.text = clean_text(Role::System, summary);
                     }
                 }
                 _ => {}
+            }
+        }
+        if retained {
+            let message = &entry.record["message"];
+            let excluded_shell =
+                message["role"] == "bashExecution" && message["excludeFromContext"] == true;
+            if entry_kind == "branch_summary" || (entry_kind == "message" && !excluded_shell) {
+                last_message_end = events.len() + expanded.events.len();
             }
         }
         if expanded.attachments_omitted {

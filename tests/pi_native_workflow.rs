@@ -315,7 +315,7 @@ fn native_skill_command_resolves_offline_without_promoting_skill_body_directives
     let capabilities = fixture.ok(&["capabilities", "--json"]);
     assert_eq!(
         capabilities["native_transcript_inputs"]["pi_agent_rust"]["source_contract"],
-        "jsonl-v3-3"
+        "jsonl-v3-4"
     );
 }
 
@@ -509,7 +509,7 @@ fn native_rank_and_observe_share_isolated_identity_and_idempotent_complete_snaps
     assert_eq!(state, "loaded");
     assert!(key.starts_with("native:pi-v1:"));
     assert!(key.contains("pi_agent_rust"));
-    assert!(key.contains("jsonl-v3-3"));
+    assert!(key.contains("jsonl-v3-4"));
     // Native call time predates every emitted ranking in this fixture.
     assert!(attributed.is_none());
 
@@ -556,6 +556,71 @@ fn native_rank_and_observe_share_isolated_identity_and_idempotent_complete_snaps
     assert_eq!(claude["decision"], "explicit");
     assert_eq!(claude["event_id"], "request");
     assert_eq!(fixture.counts(), (3, 1, 1));
+}
+
+#[test]
+fn equal_position_checkpoints_still_rewind_newer_prompts_and_loads() {
+    let fixture = Fixture::new();
+    let mut rows = vec![
+        user("original", None, "Assess the Rust code change for defects"),
+        row(
+            "custom",
+            "a",
+            Some("original"),
+            json!({"customType":"checkpoint"}),
+        ),
+        row(
+            "model_change",
+            "model",
+            Some("a"),
+            json!({"provider":"fixture","modelId":"fixture"}),
+        ),
+        row(
+            "message",
+            "hidden",
+            Some("model"),
+            json!({"message":{
+                "role":"bashExecution","command":"private","output":"hidden","exitCode":0,
+                "excludeFromContext":true
+            }}),
+        ),
+        row(
+            "custom",
+            "b",
+            Some("hidden"),
+            json!({"customType":"checkpoint"}),
+        ),
+        user("old", Some("b"), "First abandoned task"),
+        row(
+            "custom",
+            "rewind-a",
+            Some("old"),
+            json!({
+                "customType":"rewind","data":{"checkpointEntryId":"a","summary":"Earlier report"}
+            }),
+        ),
+        user("wrong", Some("rewind-a"), "/use-skill absent-target"),
+    ];
+    let mut read = fixture.read_rows(&fixture.skill_text, false);
+    read[1]["parentId"] = json!("wrong");
+    rows.extend(read.into_iter().skip(1));
+    rows.push(row(
+        "custom",
+        "rewind-b",
+        Some("result"),
+        json!({
+            "customType":"rewind","data":{"checkpointEntryId":"b","summary":"Current rewind report"}
+        }),
+    ));
+    fixture.transcript(None, &rows);
+    let preview = fixture.rank(&["--dry-run", "--no-persist"]);
+    let provider = preview["provider_request"].to_string();
+    assert!(provider.contains("Assess the Rust code change for defects"));
+    assert!(provider.contains("Current rewind report"));
+    assert!(!provider.contains("Earlier report"));
+    assert!(!provider.contains("absent-target"));
+    fixture.observe(&[]);
+    assert_eq!(fixture.counts().1, 0);
 }
 
 #[test]
