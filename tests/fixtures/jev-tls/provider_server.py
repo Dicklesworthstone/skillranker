@@ -172,6 +172,7 @@ while True:
             scenario == "retry-wide" and stages.count("wide") == 1 and stage == "wide"):
         status = "503 Service Unavailable"
     elif first_leader_fails or scenario == "unauthorized" or (
+            scenario == "unauthorized-rerank" and stage == "rerank") or (
             scenario == "unauthorized-variant-rerank" and stage == "rerank"
             and stages.count("rerank") == 2):
         status = "401 Unauthorized"

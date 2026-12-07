@@ -1327,6 +1327,12 @@ without inventing an unobserved response. Additional privacy transformations
 remove any affected exact-input replay claim. Artifact digests need no original
 cache secret and cannot authorize importing a result into the live cache.
 
+If an admitted ranking fails, `--save-case` records the terminal error, incurred usage,
+and any earlier validated responses. An offline cache miss records zero HTTP attempts.
+For a native transcript, capture verifies the selected source before saving a decision.
+A later source change can still withhold the live recommendation after the historical
+file has been published.
+
 Capture is opt-in because redacted prose can remain confidential. All retained
 prose is redacted; credentials, hash keys, secret-bearing configuration, and
 response error bodies are excluded. Files are owner-only, created exclusively

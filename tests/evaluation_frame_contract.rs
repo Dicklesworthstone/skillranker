@@ -288,8 +288,20 @@ fn duplicate_observations_cannot_inflate_recorded_or_sampled_quality() {
 fn a_case_only_judgment_cannot_cross_task_families() {
     use skillranker::evaluation::{FrameSampling, execute_labeled_frame_evaluation};
 
-    let first = sample_case("frame", "family-a", "shared-id", 0, EvaluationSplit::Holdout);
-    let second = sample_case("frame", "family-b", "shared-id", 0, EvaluationSplit::Holdout);
+    let first = sample_case(
+        "frame",
+        "family-a",
+        "shared-id",
+        0,
+        EvaluationSplit::Holdout,
+    );
+    let second = sample_case(
+        "frame",
+        "family-b",
+        "shared-id",
+        0,
+        EvaluationSplit::Holdout,
+    );
     let records = [first, second];
     let labels = [sample_label("shared-id", 1, &["rust-test-triage"])];
     let result = join_evaluation_frame(&records, &labels);

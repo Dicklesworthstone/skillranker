@@ -1127,29 +1127,20 @@ async fn execute_pipeline_supplied(
             })?;
         }
         doc.record_elapsed(clock.now().as_millis());
-        if let Some(save_path) = &save_case
-            && let Some(capture) = progress.capture.take()
-        {
-            let case = finish_replay_capture(capture, progress.admitted.as_ref(), &doc, clock)?;
-            // Serialization and durable export consume the same invocation
-            // deadline. The leaf drains even when late; its completed file may
-            // remain, but a late completion cannot become a successful result.
-            let destination = save_path.clone();
-            run_blocking_leaf(
-                invocation,
-                cx,
-                BlockingLeafKind::Filesystem,
-                false,
-                move || case.save_to_file(&destination),
-            )
-            .map_err(|err| {
-                failure(
-                    ErrorKind::Timeout,
-                    format!("Case export did not complete within the invocation: {err}"),
-                )
-            })?
-            .value
-            .map_err(|err| failure(err.kind(), err.to_string()))?;
+        if let Some(save_path) = &save_case {
+            // Freeze a decision only after verifying the source it describes.
+            // Leave capture available for the terminal metadata on a refusal.
+            validate_decision_source(invocation, cx, progress.source_fence.as_ref(), &doc)?;
+            if let Some(capture) = progress.capture.take() {
+                export_replay_case(
+                    invocation,
+                    cx,
+                    capture,
+                    progress.admitted.as_ref(),
+                    &doc,
+                    save_path,
+                )?;
+            }
             doc.record_elapsed(clock.now().as_millis());
         }
         Ok(doc)
@@ -1166,26 +1157,7 @@ async fn execute_pipeline_supplied(
     // completion and any required export. This shared boundary also covers
     // cache hits, wide-only abstention and explicit zero-provider decisions.
     let result = result.and_then(|doc| {
-        if matches!(
-            doc.kind(),
-            OutputKind::Decision(
-                crate::output::Decision::Ranked
-                    | crate::output::Decision::Abstain
-                    | crate::output::Decision::Explicit
-            )
-        ) && let Some(source) = progress.source_fence.as_ref()
-        {
-            source.validate(invocation, cx).map_err(|error| match error {
-                crate::context::freshness::FreshnessError::Changed => failure(
-                    ErrorKind::Superseded,
-                    "The selected transcript changed before publication; capture the current turn again",
-                ),
-                crate::context::freshness::FreshnessError::Deadline => failure(
-                    ErrorKind::Timeout,
-                    "The transcript publication check exceeded the invocation deadline",
-                ),
-            })?;
-        }
+        validate_decision_source(invocation, cx, progress.source_fence.as_ref(), &doc)?;
         Ok(doc)
     });
     // Lease completion, privacy checks and required export can still fail after
@@ -1260,30 +1232,41 @@ async fn execute_pipeline_supplied(
         Ok(doc)
     });
     finalize_failed_recording(invocation, &mut progress, result.as_ref().err());
-    let result = match result {
-        Err(failure) => match &progress.admitted {
-            Some(admitted) => {
-                let evaluated = Evaluated {
-                    metrics: progress.metrics.clone(),
-                    ..progress.evaluated.clone()
-                };
-                unavailable_document(&failure, admitted, &evaluated, clock.now().as_millis())
-                    .ok_or(failure)
-                    .and_then(|doc| {
-                        with_storage_warnings(
-                            doc,
-                            progress.cache_recording_failures,
-                            progress.ledger_finalization_unconfirmed,
-                            completion_unconfirmed,
-                            progress.evaluated.store_refused,
-                            progress.metrics.breaker_process_local,
-                        )
-                    })
+    let result = result.or_else(|failure| {
+        let Some(admitted) = &progress.admitted else {
+            return Err(failure);
+        };
+        let evaluated = Evaluated {
+            metrics: progress.metrics.clone(),
+            ..progress.evaluated.clone()
+        };
+        let terminal = |failure| {
+            let doc = unavailable_document(&failure, admitted, &evaluated, clock.now().as_millis())
+                .ok_or(failure)?;
+            with_storage_warnings(
+                doc,
+                progress.cache_recording_failures,
+                progress.ledger_finalization_unconfirmed,
+                completion_unconfirmed,
+                progress.evaluated.store_refused,
+                progress.metrics.breaker_process_local,
+            )
+        };
+        let mut doc = terminal(failure)?;
+        // A failed rank still has a terminal outcome worth replaying. Taking
+        // the capture exactly once also prevents retrying a failed export.
+        if let Some(path) = &save_case
+            && let Some(capture) = progress.capture.take()
+        {
+            if let Err(error) =
+                export_replay_case(invocation, cx, capture, Some(admitted), &doc, path)
+            {
+                return terminal(error);
             }
-            None => Err(failure),
-        },
-        result => result,
-    };
+            doc.record_elapsed(clock.now().as_millis());
+        }
+        Ok(doc)
+    });
     if let Some(sink) = replay_capture {
         match (&result, progress.capture.take()) {
             (Ok(doc), Some(capture)) => {
@@ -1304,6 +1287,64 @@ async fn execute_pipeline_supplied(
         // the work cutoff. The caller may resume later in the cleanup reserve.
         completed_at: clock.now(),
     })
+}
+
+fn validate_decision_source(
+    invocation: &ProcessInvocation,
+    cx: &Cx,
+    source: Option<&crate::context::freshness::SourceFence>,
+    doc: &OutputDocument,
+) -> Result<(), PipelineFailure> {
+    if matches!(
+        doc.kind(),
+        OutputKind::Decision(
+            crate::output::Decision::Ranked
+                | crate::output::Decision::Abstain
+                | crate::output::Decision::Explicit
+        )
+    ) && let Some(source) = source
+    {
+        source.validate(invocation, cx).map_err(|error| match error {
+            crate::context::freshness::FreshnessError::Changed => failure(
+                ErrorKind::Superseded,
+                "The selected transcript changed before publication; capture the current turn again",
+            ),
+            crate::context::freshness::FreshnessError::Deadline => failure(
+                ErrorKind::Timeout,
+                "The transcript publication check exceeded the invocation deadline",
+            ),
+        })?;
+    }
+    Ok(())
+}
+
+/// File capture consumes the same bounded filesystem operation for successful
+/// and unavailable decisions, including atomic no-clobber publication.
+fn export_replay_case(
+    invocation: &ProcessInvocation,
+    cx: &Cx,
+    capture: CaseCapture,
+    admitted: Option<&Admitted>,
+    doc: &OutputDocument,
+    destination: &Path,
+) -> Result<(), PipelineFailure> {
+    let case = finish_replay_capture(capture, admitted, doc, &invocation.clock())?;
+    let destination = destination.to_path_buf();
+    run_blocking_leaf(
+        invocation,
+        cx,
+        BlockingLeafKind::Filesystem,
+        false,
+        move || case.save_to_file(&destination),
+    )
+    .map_err(|err| {
+        failure(
+            ErrorKind::Timeout,
+            format!("Case export did not complete within the invocation: {err}"),
+        )
+    })?
+    .value
+    .map_err(|err| failure(err.kind(), err.to_string()))
 }
 
 /// Assemble both file captures and explicitly requested evaluation captures

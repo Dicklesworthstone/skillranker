@@ -1062,6 +1062,114 @@ fn save_case_pipeline_inference_roundtrip_to_replay() {
 }
 
 #[test]
+fn unavailable_cases_replay_the_failure_with_only_observed_provider_responses() {
+    for offline in [true, false] {
+        let (root, mut args) = weighted_fixture("unavailable-roundtrip", 0.0, 0.0);
+        let destination = args.save_case.clone().unwrap();
+        let provider = if offline {
+            let mut flags = args.gate.policy().flags();
+            flags.offline = true;
+            flags.allow_network = false;
+            args.gate = EffectGate::new(flags, Scope::Rank).unwrap();
+            None
+        } else {
+            Some(Provider::start(&root, "unauthorized-rerank"))
+        };
+        let (_, _, doc) = rank_with_args(provider.as_ref(), args, 15_000).unwrap_err();
+        let doc = doc.expect("admitted failure retains its decision and usage");
+        let attempts = if offline { 0 } else { 2 };
+        assert_eq!(doc["decision"], "unavailable");
+        assert_eq!(doc["usage"]["http_attempts"], attempts);
+        if let Some(provider) = provider {
+            assert_eq!(provider.finish().len(), 2);
+        }
+        let case_bytes = fs::read_to_string(&destination).unwrap();
+        assert!(!case_bytes.contains("test-key-acceptance"));
+        let case: ReplayCase = serde_json::from_str(&case_bytes).unwrap();
+        case.validate().unwrap();
+        assert_eq!(
+            case.historical_decision["error"]["kind"],
+            doc["error"]["kind"]
+        );
+        assert_eq!(case.historical_decision["usage"], doc["usage"]);
+        assert_eq!(case.recorded_responses.wide.is_some(), !offline);
+        assert!(case.recorded_responses.rerank.is_none());
+        let stages = &case.frozen_inputs.as_ref().unwrap().stages;
+        assert_eq!(stages.len(), if offline { 1 } else { 2 });
+        assert!(stages.last().unwrap().response_json.is_none());
+
+        let output = run_sr(&root, &["replay", "weighted.json", "--json"]);
+        assert!(output.status.success(), "{output:?}");
+        let replay: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(replay["actionable"], false);
+        assert_eq!(replay["gate_status"], "not-applicable");
+        assert_eq!(replay["completeness"]["stages_completed"], 0);
+        assert_eq!(
+            replay["input_completeness"]["stages"][0]["response"],
+            !offline
+        );
+        assert_eq!(replay["recomputed"]["decision"], "unavailable");
+        assert_eq!(replay["recomputed"]["usage"], doc["usage"]);
+    }
+}
+
+#[test]
+fn case_capture_revalidates_a_native_turn_before_freezing_its_decision() {
+    let (root, mut args) = weighted_fixture("superseded-capture", 0.0, 0.0);
+    let destination = args.save_case.clone().unwrap();
+    let transcript = root.join("workspace/session.jsonl");
+    let user = |id: &str, parent: Option<&str>, prompt: &str| {
+        json!({"type":"user","uuid":id,"parentUuid":parent,"sessionId":"capture-session",
+            "cwd":args.workspace,"message":{"role":"user","content":prompt}})
+        .to_string()
+            + "\n"
+    };
+    fs::write(
+        &transcript,
+        user("first", None, "Investigate the failing tests"),
+    )
+    .unwrap();
+    let later = user("next", Some("first"), "Now draft release notes");
+    args.source_options = SourceOptions {
+        transcript: Some(LocalPath::new(transcript.clone())),
+        harness: Some(skillranker::identity::HarnessId::new("claude_code").unwrap()),
+        ..Default::default()
+    };
+    let provider = WeightedProvider {
+        on_rerank: Some(Box::new(move || {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap()
+                .write_all(later.as_bytes())
+                .unwrap();
+        })),
+        ..Default::default()
+    };
+    let (_, _, doc) = rank_with_transport(Some(&provider), args, 15_000).unwrap_err();
+    let doc = doc.unwrap();
+    assert_eq!(doc["error"]["kind"], "superseded");
+    let case = ReplayCase::load_from_file(&destination).unwrap();
+    assert_eq!(case.historical_decision["decision"], "unavailable");
+    assert_eq!(case.historical_decision["reason"], "superseded");
+    assert_eq!(case.historical_decision["usage"]["http_attempts"], 2);
+}
+
+#[test]
+fn unavailable_case_export_failure_preserves_paid_attempts_and_existing_file() {
+    let (root, args) = weighted_fixture("unavailable-no-clobber", 0.0, 0.0);
+    let destination = args.save_case.clone().unwrap();
+    fs::write(&destination, "original").unwrap();
+    let provider = Provider::start(&root, "unauthorized");
+    let (code, _, doc) = rank_with_args(Some(&provider), args, 15_000).unwrap_err();
+    let doc = doc.unwrap();
+    assert_eq!(provider.finish().len(), 1);
+    assert_eq!(code, 9);
+    assert_eq!(doc["usage"]["http_attempts"], 1);
+    assert_eq!(fs::read_to_string(destination).unwrap(), "original");
+}
+
+#[test]
 fn save_case_pipeline_low_need_roundtrip_to_replay() {
     let root = temp_workspace("low-need-roundtrip");
     write_skill(&root, "alpha", "Runs and repairs failing rust tests.");
