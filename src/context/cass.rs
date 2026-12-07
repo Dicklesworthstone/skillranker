@@ -5,6 +5,7 @@
 //! envelope, not proof of skill loading, and never a provider-ready payload.
 
 use crate::adapter::{CassProducer, decode_json};
+use crate::context::jsonl::{injected_user_record, native_tool_name};
 use crate::context::source::SourcePolicy;
 use crate::context::{EventKind, NormalizedEvent, PrivateText, Role, ToolEvent, ToolStatus};
 use crate::identity::{
@@ -519,34 +520,33 @@ fn text_only(record: &Value) -> Result<Option<Value>, CassError> {
     } else {
         (record, None)
     };
-    let role = message
-        .get("role")
-        .and_then(Value::as_str)
-        .or_else(|| record.get("type").and_then(Value::as_str))
-        .ok_or(CassError::InvalidResponse)?;
-    if matches!(role, "tool" | "function") {
+    let role = archive_role(record, message)?;
+    validate_submission_provenance(record)?;
+    if role == Role::Tool {
         return Ok(None);
-    }
-    if !matches!(role, "user" | "assistant" | "system" | "developer") {
-        return Err(CassError::InvalidResponse);
     }
     let content = match message.get("content") {
         Some(Value::String(s)) => Value::String(s.clone()),
         Some(Value::Array(blocks)) => {
             let mut text = Vec::new();
+            let mut has_tool_result = false;
+            let mut whitespace_only = true;
             for b in blocks {
-                if matches!(
-                    b.get("type").and_then(Value::as_str),
-                    Some("text" | "input_text" | "output_text")
-                ) {
+                let kind = b.get("type").and_then(Value::as_str);
+                has_tool_result |= kind == Some("tool_result");
+                if matches!(kind, Some("text" | "input_text" | "output_text")) {
                     let value = b
                         .get("text")
                         .and_then(Value::as_str)
                         .ok_or(CassError::InvalidResponse)?;
+                    whitespace_only &= value.trim().is_empty();
                     text.push(serde_json::json!({"type": b["type"], "text": value}));
                 }
             }
-            if text.is_empty() {
+            // Classify a tool-only carrier before discarding its tool blocks.
+            // Empty text decorations cannot turn a receipt into a new prompt
+            // merely because --no-tools removed the evidence of its role.
+            if text.is_empty() || (role == Role::User && has_tool_result && whitespace_only) {
                 return Ok(None);
             }
             Value::Array(text)
@@ -571,6 +571,18 @@ fn text_only(record: &Value) -> Result<Option<Value>, CassError> {
             }
             projected.insert(key.to_owned(), value.clone());
         }
+    }
+    // These fields decide whether a retained user-shaped record is an actual
+    // request. Dropping them with tools would promote injected library text or
+    // peer notifications into user requirements. Retain only the known origin
+    // discriminator, never arbitrary nested provenance payloads.
+    for key in ["isMeta", "isCompactSummary", "promptSource"] {
+        if let Some(value) = record.get(key) {
+            projected.insert(key.to_owned(), value.clone());
+        }
+    }
+    if let Some(kind) = record.get("origin").and_then(|origin| origin.get("kind")) {
+        projected.insert("origin".to_owned(), serde_json::json!({"kind":kind}));
     }
     let fields = serde_json::json!({"role": role, "content": content});
     if let Some(key) = envelope {
@@ -679,17 +691,8 @@ impl ArchiveExport {
                 .filter(|v| v.is_object())
                 .or_else(|| raw.get("payload").filter(|v| v.is_object()))
                 .unwrap_or(raw);
-            let role = match msg
-                .get("role")
-                .and_then(Value::as_str)
-                .or_else(|| raw.get("type").and_then(Value::as_str))
-            {
-                Some("user") => Role::User,
-                Some("assistant") => Role::Assistant,
-                Some("system" | "developer") => Role::System,
-                Some("tool" | "function") => Role::Tool,
-                _ => return Err(CassError::InvalidResponse),
-            };
+            let role = archive_role(raw, msg)?;
+            validate_submission_provenance(raw)?;
             let id = event_id(raw, "uuid", "event_id")?;
             if let Some(id) = &id
                 && !seen.insert(id.clone())
@@ -717,7 +720,7 @@ impl ArchiveExport {
                         base.kind = EventKind::ToolResult;
                         base.tool = Some(ToolEvent {
                             call_id: optional_tool_id(msg.get("tool_call_id"))?,
-                            name: PrivateText::default(),
+                            name: PrivateText::new(archive_tool_name(msg)?.unwrap_or("")),
                             status: ToolStatus::Unknown,
                             arguments: None,
                             result: Some(PrivateText::new(text)),
@@ -739,10 +742,11 @@ impl ArchiveExport {
                                 text.push_str(part);
                             }
                             Some("tool_use") => {
-                                let name = block
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .ok_or(CassError::InvalidResponse)?;
+                                if role != Role::Assistant {
+                                    return Err(CassError::InvalidResponse);
+                                }
+                                let name =
+                                    archive_tool_name(block)?.ok_or(CassError::InvalidResponse)?;
                                 let arguments = block
                                     .get("input")
                                     .map(serde_json::to_string)
@@ -761,6 +765,9 @@ impl ArchiveExport {
                                 ));
                             }
                             Some("tool_result") => {
+                                if !matches!(role, Role::User | Role::Tool) {
+                                    return Err(CassError::InvalidResponse);
+                                }
                                 let result = block
                                     .get("content")
                                     .map(|v| match v {
@@ -779,7 +786,9 @@ impl ArchiveExport {
                                     EventKind::ToolResult,
                                     ToolEvent {
                                         call_id: optional_tool_id(block.get("tool_use_id"))?,
-                                        name: PrivateText::default(),
+                                        name: PrivateText::new(
+                                            archive_tool_name(block)?.unwrap_or(""),
+                                        ),
                                         status,
                                         arguments: None,
                                         result,
@@ -795,6 +804,17 @@ impl ArchiveExport {
                     base.text = PrivateText::new(text);
                 }
                 _ => return Err(CassError::InvalidResponse),
+            }
+            if base.role == Role::User
+                && (injected_user_record(
+                    raw.as_object().ok_or(CassError::InvalidResponse)?,
+                    base.text.as_str(),
+                ) || (base.text.as_str().trim().is_empty() && !tools.is_empty()))
+            {
+                // Claude returns tool receipts in user envelopes. The empty
+                // carrier preserves source linkage without becoming a new
+                // user turn; the actual tool events remain below.
+                base.role = Role::System;
             }
             if events.len().saturating_add(tools.len()).saturating_add(1) > MAX_MESSAGES {
                 return Err(CassError::LimitExceeded);
@@ -829,6 +849,75 @@ impl ArchiveExport {
         })
     }
 }
+
+/// A native envelope and its embedded message cannot disagree about who spoke.
+/// Unknown wrapper types (for example Codex response_item) use the explicit
+/// message role, while known native roles must agree at every supplied layer.
+fn archive_role(record: &Value, message: &Value) -> Result<Role, CassError> {
+    let parse = |role: &str| match role {
+        "user" => Some(Role::User),
+        "assistant" => Some(Role::Assistant),
+        "system" | "developer" => Some(Role::System),
+        "tool" | "function" => Some(Role::Tool),
+        _ => None,
+    };
+    let mut role = None;
+    for value in [record.get("role"), message.get("role")]
+        .into_iter()
+        .flatten()
+    {
+        let declared = value
+            .as_str()
+            .and_then(parse)
+            .ok_or(CassError::InvalidResponse)?;
+        if role.is_some_and(|previous| previous != declared) {
+            return Err(CassError::InvalidResponse);
+        }
+        role = Some(declared);
+    }
+    if let Some(value) = record.get("type").filter(|value| !value.is_null()) {
+        let native_type = value.as_str().ok_or(CassError::InvalidResponse)?;
+        if let Some(declared) = parse(native_type) {
+            if role.is_some_and(|previous| previous != declared) {
+                return Err(CassError::InvalidResponse);
+            }
+            role = Some(declared);
+        }
+    }
+    role.ok_or(CassError::InvalidResponse)
+}
+
+fn validate_submission_provenance(record: &Value) -> Result<(), CassError> {
+    for key in ["isMeta", "isCompactSummary"] {
+        if record
+            .get(key)
+            .is_some_and(|value| !value.is_null() && !value.is_boolean())
+        {
+            return Err(CassError::InvalidResponse);
+        }
+    }
+    if record
+        .get("promptSource")
+        .is_some_and(|value| !value.is_null() && !value.is_string())
+    {
+        return Err(CassError::InvalidResponse);
+    }
+    if let Some(origin) = record.get("origin").filter(|value| !value.is_null())
+        && (!origin.is_object()
+            || origin
+                .get("kind")
+                .is_some_and(|kind| !kind.is_null() && !kind.is_string()))
+    {
+        return Err(CassError::InvalidResponse);
+    }
+    Ok(())
+}
+
+fn archive_tool_name(value: &Value) -> Result<Option<&str>, CassError> {
+    native_tool_name(value.as_object().ok_or(CassError::InvalidResponse)?)
+        .ok_or(CassError::InvalidResponse)
+}
+
 fn event_id(value: &Value, first: &str, second: &str) -> Result<Option<EventId>, CassError> {
     let a = value.get(first).filter(|v| !v.is_null());
     let b = value.get(second).filter(|v| !v.is_null());

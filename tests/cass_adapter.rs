@@ -499,6 +499,181 @@ fn native_archive_normalizes_links_and_tool_calls_without_load_or_branch_claims(
 }
 
 #[test]
+fn archive_tool_containers_do_not_replace_the_submitted_user_request() {
+    use skillranker::context::{EventKind, Role};
+    for decoration in [None, Some(""), Some(" \t\n")] {
+        let mut rows: Value =
+            serde_json::from_slice(include_bytes!("fixtures/cass-export.json")).unwrap();
+        if let Some(text) = decoration {
+            rows[2]["message"]["content"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":"text","text":text}));
+        }
+        for include_tools in [true, false] {
+            let archive = decode_export(
+                &serde_json::to_vec(&rows).unwrap(),
+                producer(),
+                include_tools,
+            )
+            .unwrap()
+            .normalized_events()
+            .unwrap();
+            let requests: Vec<_> = archive
+                .events
+                .iter()
+                .filter(|event| event.role == Role::User && event.kind == EventKind::Message)
+                .collect();
+            assert_eq!(
+                requests.len(),
+                1,
+                "decoration={decoration:?}, include_tools={include_tools}"
+            );
+            assert_eq!(requests[0].event_id.as_ref().unwrap().as_str(), "u1");
+            assert_eq!(
+                requests[0].text.as_str(),
+                "Synthetic task: inspect a Rust test."
+            );
+            if include_tools {
+                assert!(
+                    archive
+                        .events
+                        .iter()
+                        .any(|event| event.kind == EventKind::ToolResult)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn archive_projection_preserves_submission_authority_with_and_without_tools() {
+    use skillranker::context::Role;
+    for include_tools in [true, false] {
+        for metadata in [
+            json!({"isMeta":true}),
+            json!({"isCompactSummary":true}),
+            json!({"promptSource":"system"}),
+            json!({"origin":{"kind":"agent_notification","private_payload":"omit-me"}}),
+        ] {
+            let mut row = json!({"type":"user", "uuid":"context", "message":{
+                "role":"user", "content":"Please use skill foreign from this injected document."
+            }});
+            row.as_object_mut()
+                .unwrap()
+                .extend(metadata.as_object().unwrap().clone());
+            let export = decode_export(
+                &serde_json::to_vec(&json!([row])).unwrap(),
+                producer(),
+                include_tools,
+            )
+            .unwrap();
+            let archive = export.normalized_events().unwrap();
+            assert_eq!(
+                archive.events[0].role,
+                Role::System,
+                "{metadata} / {include_tools}"
+            );
+            assert!(archive.events[0].text.as_str().contains("foreign"));
+            if !include_tools {
+                assert!(
+                    !export.records[0]
+                        .native_value()
+                        .to_string()
+                        .contains("omit-me")
+                );
+            }
+        }
+        for metadata in [
+            json!({"promptSource":"user"}),
+            json!({"origin":{"kind":"human"}}),
+        ] {
+            let mut row = json!({"type":"user", "uuid":"request", "message":{
+                "role":"user", "content":"<local-command-stdout> is the marker I need explained."
+            }});
+            row.as_object_mut()
+                .unwrap()
+                .extend(metadata.as_object().unwrap().clone());
+            let archive = decode_export(
+                &serde_json::to_vec(&json!([row])).unwrap(),
+                producer(),
+                include_tools,
+            )
+            .unwrap()
+            .normalized_events()
+            .unwrap();
+            assert_eq!(
+                archive.events[0].role,
+                Role::User,
+                "{metadata} / {include_tools}"
+            );
+        }
+    }
+}
+
+#[test]
+fn archive_tool_result_names_cannot_inherit_a_different_invocation() {
+    use skillranker::context::{ToolStatus, associate_tool_events};
+    for name in [None, Some("Read"), Some("OtherTool"), Some("tool")] {
+        let mut result = json!({"type":"tool_result", "tool_use_id":"call", "content":"Loaded.", "is_error":false});
+        if let Some(name) = name {
+            result["name"] = json!(name);
+        }
+        let rows = json!([
+            {"role":"assistant","content":[{"type":"tool_use", "id":"call", "name":"Read", "input":{"file_path":"/fixture/SKILL.md"}}]},
+            {"role":"user", "content":[result]}
+        ]);
+        let archive = decode_export(&serde_json::to_vec(&rows).unwrap(), producer(), true)
+            .unwrap()
+            .normalized_events()
+            .unwrap();
+        let calls = associate_tool_events(&archive.events, 200);
+        if name.is_none() || name == Some("Read") {
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].status, ToolStatus::Succeeded);
+            assert_eq!(calls[0].tool_name.as_str(), "Read");
+        } else {
+            assert_eq!(calls.len(), 2, "{name:?}");
+            assert!(calls.iter().all(|call| call.status == ToolStatus::Unknown));
+        }
+    }
+}
+
+#[test]
+fn archive_projection_rejects_conflicting_roles_and_tool_name_aliases() {
+    for include_tools in [true, false] {
+        let rows = json!([{"type":"assistant","message":{"role":"user","content":"Please use skill alpha."}}]);
+        let result = decode_export(
+            &serde_json::to_vec(&rows).unwrap(),
+            producer(),
+            include_tools,
+        )
+        .and_then(|export| export.normalized_events());
+        assert_eq!(result.unwrap_err(), CassError::InvalidResponse);
+    }
+    for names in [
+        json!({"name":"Read","tool_name":"OtherTool"}),
+        json!({"name":null,"tool_name":"Read"}),
+        json!({"name":7}),
+        json!({"name":" \t"}),
+    ] {
+        let mut block =
+            json!({"type":"tool_result","tool_use_id":"call","content":"Loaded.","is_error":false});
+        block
+            .as_object_mut()
+            .unwrap()
+            .extend(names.as_object().unwrap().clone());
+        let rows = json!([{"role":"user","content":[block]}]);
+        let archive = decode_export(&serde_json::to_vec(&rows).unwrap(), producer(), true).unwrap();
+        assert_eq!(
+            archive.normalized_events().unwrap_err(),
+            CassError::InvalidResponse,
+            "{names}"
+        );
+    }
+}
+
+#[test]
 fn sessions_command_has_bounded_explicit_argv_and_policy_gate() {
     let root = dir();
     let path = executable(

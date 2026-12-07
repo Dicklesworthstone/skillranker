@@ -1328,7 +1328,7 @@ fn event_from_value(value: &Value) -> Option<NormalizedEvent> {
 /// These are unverified harness conventions, so records without such marks
 /// stay user messages, and the text markers apply only to records that carry
 /// no submission provenance.
-fn injected_user_record(object: &serde_json::Map<String, Value>, text: &str) -> bool {
+pub(crate) fn injected_user_record(object: &serde_json::Map<String, Value>, text: &str) -> bool {
     if injected_by_provenance(object) {
         return true;
     }
@@ -1666,7 +1666,7 @@ fn parse_blocks(
 }
 
 /// Only a missing or null native name may inherit the invoked tool's identity.
-fn native_tool_name(object: &serde_json::Map<String, Value>) -> Option<Option<&str>> {
+pub(crate) fn native_tool_name(object: &serde_json::Map<String, Value>) -> Option<Option<&str>> {
     let name = native_text_identity(object, &["name", "tool_name"])?;
     if name.is_some_and(|value| value.trim().is_empty()) {
         return None;
