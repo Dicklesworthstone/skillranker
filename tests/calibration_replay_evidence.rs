@@ -229,6 +229,112 @@ fn calibration_low_gate_preserves_unknown_rerank_without_inventing_zero() {
 }
 
 #[test]
+fn measured_low_gate_replays_support_lower_thresholds_without_changing_the_baseline() {
+    use skillranker::learning::{
+        CURRENT_PRIOR_POLICY_VERSION, ManagedRankingPolicy, PriorSnapshot, evaluate_case_loss,
+    };
+    use skillranker::output::RunStatus;
+    use skillranker::replay::{ReplayPolicy, execute_replay};
+
+    for measurement_completed in [true, false] {
+        let (mut record, label, mut replay) = fixture(3, &[0, 1, 2]);
+        let wide_stage = &mut replay.frozen_inputs.as_mut().unwrap().stages[0];
+        let mut response: Value =
+            serde_json::from_str(wide_stage.response_json.as_ref().unwrap()).unwrap();
+        for (key, value) in [
+            (wide::GATE_SPECIALIZED_METHOD, 0.2),
+            (wide::GATE_MATERIAL_HELP, 0.2),
+            (wide::GATE_CONTEXT_SUFFICES, 0.8),
+        ] {
+            response["answers"][key]["noul"] = json!(value);
+        }
+        wide_stage.response_json = Some(serde_json::to_string(&response).unwrap());
+        let gate = wide::needs_skill(0.2, 0.2, 0.8);
+        replay.recorded_responses.wide.as_mut().unwrap().gate_score = Some(gate);
+        replay.local_evidence.scoring_profile.shortlist_m = Some(8);
+        let history = &mut replay.historical_decision;
+        history["decision"] = json!("abstain");
+        history["reason"] = json!("low-need");
+        history["skills"] = json!([]);
+        history["needs_skill"] = json!(gate);
+        history["omitted_rank_mass"] = Value::Null;
+        record.decision = "abstain".into();
+        record.relevance_abstention = true;
+        record.suggested_skills.clear();
+        record.fits.clear();
+        record.gate_score = Some(gate);
+        if !measurement_completed {
+            // The request was sent but did not answer. Its frozen input is
+            // retained; neither replay nor calibration may fabricate a fit.
+            replay.frozen_inputs.as_mut().unwrap().stages[1].response_json = None;
+            replay.recorded_responses.rerank = None;
+            replay.manifest.stages_recorded = vec!["wide".into()];
+            history["choice_confidence"] = Value::Null;
+            history["none_probability"] = Value::Null;
+            history["usage"]["unknown_usage_attempts"] = json!(1);
+        }
+        reseal(&mut replay);
+        let case = calibration_case_from_replay(&record, &label, false, &replay).unwrap();
+        assert!(!case.operationally_unavailable);
+        assert_eq!(case.stage2_present, measurement_completed);
+        assert_eq!(
+            case.candidates.len(),
+            if measurement_completed { 3 } else { 0 }
+        );
+        let priors = PriorSnapshot::from_judgments(&[], 0).unwrap();
+        let score =
+            |policy| evaluate_case_loss(&case, policy, &priors, CURRENT_PRIOR_POLICY_VERSION);
+        assert_eq!(score(&ManagedRankingPolicy::BASELINE), Some(1));
+        let lower_gate = ManagedRankingPolicy {
+            gate_threshold: 0.1,
+            ..ManagedRankingPolicy::BASELINE
+        };
+        assert_eq!(score(&lower_gate), measurement_completed.then_some(0));
+
+        let baseline = execute_replay(&replay, None).unwrap();
+        assert_eq!(baseline.run_status, RunStatus::Complete);
+        assert_eq!(baseline.recomputed_decision.as_deref(), Some("abstain"));
+        let answered = if measurement_completed { 2 } else { 1 };
+        assert_eq!(
+            baseline.document.as_value()["completeness"]["stages_required"],
+            answered
+        );
+        assert_eq!(
+            baseline.document.as_value()["completeness"]["stages_completed"],
+            answered
+        );
+        let lower = execute_replay(
+            &replay,
+            Some(&ReplayPolicy {
+                gate_threshold: Some(0.1),
+                ..ReplayPolicy::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            lower.run_status,
+            if measurement_completed {
+                RunStatus::Complete
+            } else {
+                RunStatus::Partial
+            }
+        );
+        assert_eq!(
+            lower.recomputed_decision.as_deref(),
+            measurement_completed.then_some("ranked")
+        );
+        assert_eq!(
+            lower.document.as_value()["completeness"]["stages_required"],
+            2
+        );
+        assert_eq!(
+            lower.document.as_value()["completeness"]["stages_completed"],
+            answered
+        );
+    }
+}
+
+#[test]
 fn calibration_preserves_admitted_local_and_partial_provider_failures() {
     for retain_wide in [false, true] {
         let (mut record, label, mut replay) = fixture(3, &[0, 1, 2]);

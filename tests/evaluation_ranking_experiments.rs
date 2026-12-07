@@ -66,6 +66,7 @@ fn limits(max_requests: usize) -> LiveBatchLimits {
         fit_threshold: 0.3,
         gate_threshold: 0.3,
         robustness_variants: false,
+        complete_stages: false,
     }
 }
 

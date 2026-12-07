@@ -374,8 +374,13 @@ fn native_manifest_selects_exact_configured_files_without_overwriting() {
     project_roots(&fixture, "[roster]\nroots=['native']\n");
     let target = fixture.root.join("workspace/selected.json");
     let args = [
-        "roster", "--export-manifest", "selected.json", "--harness", "codex",
-        "--include-skill", "beta",
+        "roster",
+        "--export-manifest",
+        "selected.json",
+        "--harness",
+        "codex",
+        "--include-skill",
+        "beta",
     ];
     let receipt = fixture.json(&args);
     assert_eq!(receipt["records"], 1);
@@ -386,14 +391,27 @@ fn native_manifest_selects_exact_configured_files_without_overwriting() {
     assert_eq!(manifest["mode"], "authorized_files");
     assert_eq!(manifest["skills"].as_array().unwrap().len(), 1);
     assert_eq!(manifest["skills"][0]["path"], "beta/SKILL.md");
-    assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     assert!(!fixture.run(&args, &[]).status.success());
     assert_eq!(std::fs::read(&target).unwrap(), bytes);
 
-    let missing = fixture.run(&[
-        "roster", "--export-manifest", "missing.json", "--harness", "codex",
-        "--include-skill", "alpha", "--include-skill", "implicit",
-    ], &[]);
+    let missing = fixture.run(
+        &[
+            "roster",
+            "--export-manifest",
+            "missing.json",
+            "--harness",
+            "codex",
+            "--include-skill",
+            "alpha",
+            "--include-skill",
+            "implicit",
+        ],
+        &[],
+    );
     assert_eq!(missing.status.code(), Some(5));
     assert!(!fixture.root.join("workspace/missing.json").exists());
 }

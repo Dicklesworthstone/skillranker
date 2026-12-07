@@ -308,6 +308,29 @@ is partial. A fatal current error is allowed only in a partial artifact and
 retains its nonzero code; historical errors do not change report execution status.
 Promotion must verify cohort identity and actual evidence as well as these fields.
 
+### Complete-stage measurement
+
+`sr eval --online --complete-stages` adds `stage_measurement`; ordinary runs omit
+the field. Its schema is `sr.stage_measurement.v1`. The receipt declares the
+primary selected cohort with `cases_requested`, `cases_completed`, `local_cases`,
+and `unknown_cases`, and reports `wide_completed`, `rerank_completed`,
+`low_gate_cases`, `low_gate_rerank_completed`, and `low_gate_rerank_missing`.
+`failures` counts supplemental errors by stable kind. `complete` requires every
+requested primary case to have both required measurements or a proved local
+decision needing neither; missing measurements make the report partial.
+
+The production gate remains in force: measured fits do not authorize suggestions
+for a low-need case. Timely supplemental failure can preserve that abstention,
+while exhausted invocation/publication deadlines still produce unavailable.
+Fatal authentication or consent failures stop scheduling even when another
+operational error is the primary outcome. Accounting includes every actual
+attempt; ordinary-workload cost projections are omitted in this mode.
+
+Frozen captures may contain an unanswered supplemental rerank request. Replaying
+the original low-need policy requires only the completed wide stage; lowering the
+gate requires the missing rerank and remains partial. A received supplemental
+response is retained as real evidence, never synthesized from the wide answer.
+
 ### Explicit live replay archives
 
 `sr eval --online --save-replay-evidence FILE` adds `replay_archive` to its report.

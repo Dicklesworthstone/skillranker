@@ -256,6 +256,7 @@ struct Progress {
     tui_scope: Option<TuiScope>,
     description_overlays: Option<crate::experiments::DescriptionOverlays>,
     ranking_experiment: Option<RankingExperiment>,
+    complete_stages: bool,
     wire_variant: crate::jev::codec::WireVariant,
     admitted: Option<Admitted>,
     evaluated: Evaluated,
@@ -620,6 +621,7 @@ pub struct EvaluationInput {
     wire_variant: crate::jev::codec::WireVariant,
     description_overlays: Option<crate::experiments::DescriptionOverlays>,
     ranking_experiment: Option<RankingExperiment>,
+    complete_stages: bool,
 }
 impl From<Vec<u8>> for EvaluationInput {
     fn from(bytes: Vec<u8>) -> Self {
@@ -628,6 +630,7 @@ impl From<Vec<u8>> for EvaluationInput {
             wire_variant: crate::jev::codec::WireVariant::Canonical,
             description_overlays: None,
             ranking_experiment: None,
+            complete_stages: false,
         }
     }
 }
@@ -641,6 +644,7 @@ impl EvaluationInput {
             wire_variant,
             description_overlays: None,
             ranking_experiment: None,
+            complete_stages: false,
         }
     }
 
@@ -658,6 +662,14 @@ impl EvaluationInput {
     /// Ordinary rank and hooks never infer this from imported context.
     pub fn with_ranking_experiment(mut self, experiment: RankingExperiment) -> Self {
         self.ranking_experiment = Some(experiment);
+        self
+    }
+
+    /// Collect rerank evidence even when the production gate abstains. This
+    /// explicit evaluation mode shares the invocation's request/deadline limits
+    /// and requires cache/ledger isolation; ordinary rank never enables it.
+    pub fn with_complete_stages(mut self) -> Self {
+        self.complete_stages = true;
         self
     }
 }
@@ -863,6 +875,16 @@ async fn select_rerank_passages(
 /// baseline comparisons, which reuse these answers and make no extra request.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StageEvidence {
+    /// Explicitly collect the stages needed to evaluate lower gate thresholds.
+    #[serde(default)]
+    pub complete_stages: bool,
+    /// A supplemental low-gate stage failed; the production decision may still
+    /// be valid, but the missing measurement must not count as complete evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement_error: Option<String>,
+    /// Additional elapsed time spent measuring a production-skipped rerank.
+    #[serde(default)]
+    pub measurement_elapsed_ms: u64,
     /// Identifies an evaluation-only description intervention. Missing means
     /// the unmodified source descriptions were used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -928,7 +950,7 @@ pub fn evaluation_roster_digest(roster: &ResolvedRoster) -> [u8; 32] {
 pub struct WideEvidence {
     pub needs_skill: f64,
     pub none_probability: f64,
-    /// True when the gate stopped the run before a rerank.
+    /// Whether the production gate abstains; evaluation may still measure rerank.
     pub low_need: bool,
     /// Shortlisted skills with their raw wide probability, highest first.
     pub shortlist: Vec<(String, f64)>,
@@ -991,15 +1013,22 @@ async fn execute_pipeline_supplied(
     }
     let save_case = args.save_case.clone();
     let effects = args.gate.receipt();
-    let (supplied_context, wire_variant, description_overlays, ranking_experiment) =
+    let (supplied_context, wire_variant, description_overlays, ranking_experiment, complete_stages) =
         supplied_context.map_or(
-            (None, crate::jev::codec::WireVariant::Canonical, None, None),
+            (
+                None,
+                crate::jev::codec::WireVariant::Canonical,
+                None,
+                None,
+                false,
+            ),
             |input| {
                 (
                     Some(input.bytes),
                     input.wire_variant,
                     input.description_overlays,
                     input.ranking_experiment,
+                    input.complete_stages,
                 )
             },
         );
@@ -1038,6 +1067,18 @@ async fn execute_pipeline_supplied(
             "Ranking interventions require isolated evaluation with no cache, ledger, hook, or capture",
         ));
     }
+    if complete_stages
+        && (evidence.is_none()
+            || args.source_options.claude_hook
+            || args.save_case.is_some()
+            || (!preview
+                && (!args.gate.policy().flags().no_cache || !args.gate.policy().flags().no_ledger)))
+    {
+        return Err(failure(
+            ErrorKind::InvalidUsage,
+            "Complete-stage measurement requires isolated evaluation with no cache, ledger, hook, or file capture",
+        ));
+    }
     let overlay_digest = description_overlays
         .as_ref()
         .map(|overlays| overlays.digest().to_owned());
@@ -1048,9 +1089,11 @@ async fn execute_pipeline_supplied(
         wire_variant,
         description_overlays,
         ranking_experiment,
+        complete_stages,
         stage_evidence: evidence.is_some().then(|| StageEvidence {
             description_overlay_digest: overlay_digest,
             ranking_experiment,
+            complete_stages,
             ..StageEvidence::default()
         }),
         expected_wide_digest,
@@ -4396,346 +4439,11 @@ async fn rank_once(
         }
     }
 
-    let shortlisted = match &wide_outcome.decision {
-        WideDecision::LowNeed => {
-            if let Some(wide) = pending_wide.take() {
-                publish_evaluation(
-                    &mut store,
-                    invocation,
-                    cx,
-                    evaluation_slot,
-                    wide,
-                    None,
-                    progress,
-                )?;
-            }
-            progress.pending_ledger = prepare_ledger_record(
-                &gate,
-                args.ledger_dir.as_deref(),
-                &roster,
-                Some(&historical_eligibility),
-                &normalized_context,
-                &record_identity,
-                crate::storage::DecisionKind::Abstain,
-                "low-need",
-                mode_channel,
-                clock.now().as_millis(),
-                &progress.metrics,
-                &[],
-                attempt_evidence(session.as_ref(), &wide_req_fp, None, clock).as_ref(),
-            );
-            let mut doc = build_abstain_document(
-                "low-need",
-                &normalized_context,
-                &record_identity,
-                &roster,
-                clock.now().as_millis(),
-                None,
-                &Evaluated {
-                    metrics: progress.metrics.clone(),
-                    ..progress.evaluated.clone()
-                },
-            );
-            if let Some(trace_val) = generate_trace(
-                &args,
-                &roster,
-                &trace_query_scope,
-                Some(&policy_view),
-                &retrieval_view,
-                Some(&wide_outcome),
-                gate_threshold,
-                None,
-                fits_threshold,
-                None,
-                None,
-                false,
-            )? {
-                doc = doc.with_trace(trace_val).map_err(|e| {
-                    failure(
-                        ErrorKind::OutputLimit,
-                        format!("Trace contract error: {e:?}"),
-                    )
-                })?;
-            }
-            validate_advisory_publication(
-                &roster_source,
-                &dependencies,
-                &config_files,
-                &resolved_config,
-                &current_receipt,
-                &snooze_check,
-                cx,
-                clock,
-            )
-            .await?;
-            return Ok(doc);
-        }
-        WideDecision::Shortlist(list) => list.clone(),
-    };
-
-    let shortlist_ids: Vec<SkillId> = shortlisted
-        .iter()
-        .map(|s| s.skill.binding.id.clone())
-        .collect();
-
-    // 12. Stage 2 (Rerank). The shortlist is committed to a request.
-    progress.evaluated.shortlist = shortlisted.len();
-    progress.evaluated.rerank_set_id = Some(candidate_set_id(
-        "rerank",
-        shortlisted.iter().map(|s| &s.skill),
-    ));
-    let passage_excerpts =
-        if progress.ranking_experiment == Some(RankingExperiment::PassageExcerpts) {
-            let (excerpts, passages) = select_rerank_passages(
-                &roster,
-                &shortlist_ids,
-                QueryInput {
-                    latest_request: normalized_context.current_request.text.as_str(),
-                    active_task: task_anchor_text,
-                    recent_errors: recent_errors.as_str(),
-                },
-                cx,
-                clock,
-            )
-            .await?;
-            if let Some(evidence) = progress.stage_evidence.as_mut() {
-                evidence.passages = passages;
-            }
-            excerpts
-        } else {
-            BTreeMap::new()
-        };
-    let rerank_builder = rerank::build_with_excerpts(
-        &roster,
-        &shortlist_ids,
-        &rendered_context,
-        effective.model().as_str(),
-        wire_variant,
-        &passage_excerpts,
-    )
-    .map_err(|e| failure(e.kind(), format!("Rerank build failed: {e:?}")))?;
-    progress.evaluated.quality.history_windowed |= rerank_builder.trimming().dropped_messages > 0;
-    if let Some(evidence) = progress.stage_evidence.as_mut() {
-        for passage in &mut evidence.passages {
-            passage.rerank_body_cap = Some(rerank_builder.trimming().body_cap);
-            passage.selected_passage_included = passage.rerank_body_cap.is_some_and(|cap| cap > 0)
-                && passage.selection_mode == "quill-heading-passage";
-        }
-    }
-
-    if let Some(frozen) = progress
-        .capture
-        .as_mut()
-        .and_then(|c| c.frozen_inputs.as_mut())
-    {
-        frozen.stages.push(
-            FrozenStage::capture(
-                "rerank",
-                rerank_builder.request(),
-                rerank_builder.options(),
-                &frozen.provider,
-            )
-            .map_err(|err| failure(err.kind(), format!("Rerank capture failed: {err}")))?,
-        );
-    }
-
-    // A cached wide answer arrives with its cached rerank answer. Otherwise
-    // rerank pairs with the wide answer this session produced; a wide answer
-    // from elsewhere is never paired with a fresh rerank.
-    let rerank_fresh = cached_rerank.is_none();
-    // Computed before the send rather than after it: an attempt row names the
-    // request it served, and a rerank send that fails still made an attempt.
-    let rerank_fp = rerank_fresh.then(|| {
-        fingerprint(
-            RequestStage::Rerank,
-            &shortlist_digests(&shortlisted),
-            rerank_builder.bytes(),
-            rerank::RERANK_POLICY_VERSION,
-            Some(&wide_req_fp),
-        )
-    });
-    let rerank_req_fp: Option<String> = rerank_fp.map(|fp| fp.to_hex());
-    // Published before any rerank attempt can be admitted, so a rerank attempt's durable
-    // row names the request it was made for rather than going unrecorded.
-    if let Some(fingerprint) = rerank_req_fp.as_ref()
-        && let Ok(mut held) = rerank_fingerprint_for_journal.lock()
-    {
-        *held = Some(fingerprint.clone());
-    }
-    let rerank_response = match cached_rerank.take() {
-        Some(response) => {
-            progress.metrics.rerank_hit = true;
-            response
-        }
-        None => {
-            if args.cursor.is_some() {
-                return Err(failure(
-                    ErrorKind::CacheMiss,
-                    "Trace continuation requires exact cached evaluation evidence",
-                ));
-            }
-            let Some(active) = session.as_mut() else {
-                return Err(failure(
-                    ErrorKind::CacheMiss,
-                    "A cached wide answer cannot be paired with a fresh rerank",
-                ));
-            };
-            let stage = provider_stage(
-                active,
-                RankingStage::Rerank,
-                rerank_builder.request(),
-                &config_files,
-                &resolved_config,
-                &mut current_receipt,
-                &gate,
-                allowance_paths.as_ref(),
-                progress.source_fence.as_ref(),
-                progress.lease.as_ref(),
-                &mut progress.metrics,
-                invocation,
-                cx,
-                clock,
-            )
-            .await;
-            progress.stash_failed_attempts(
-                session.as_ref(),
-                &wide_req_fp,
-                rerank_req_fp.as_deref(),
-                clock,
-            );
-            stage.map_err(|error| {
-                explain_failure(error, Some(&wide_outcome), &mut progress.evaluated)
-            })?
-        }
-    };
-
-    let rerank_outcome = rerank::evaluate(&rerank_builder, &rerank_response).map_err(|e| {
-        explain_failure(
-            failure(
-                ErrorKind::InvalidProviderResponse,
-                format!("Rerank evaluation failed: {e:?}"),
-            ),
-            Some(&wide_outcome),
-            &mut progress.evaluated,
-        )
-    })?;
-    if let Some(evidence) = progress.stage_evidence.as_mut() {
-        evidence.rerank = Some(RerankEvidence {
-            none_probability: rerank_outcome.none_probability,
-            candidates: rerank_outcome
-                .candidates
-                .iter()
-                .map(|(skill, estimate)| {
-                    (
-                        skill.binding.id.as_str().to_owned(),
-                        estimate.rerank,
-                        estimate.fit,
-                    )
-                })
-                .collect(),
-        });
-    }
-
-    if let Some(rerank_fp) = rerank_fp {
-        let rerank_entry = cache_entry(
-            RequestStage::Rerank,
-            rerank_fp,
-            &rerank_response,
-            active_model,
-        );
-        match pending_wide.take() {
-            Some(wide) => publish_evaluation(
-                &mut store,
-                invocation,
-                cx,
-                evaluation_slot,
-                wide,
-                Some(rerank_entry),
-                progress,
-            )?,
-            // Not reached while the cache serves only complete pairs; kept so
-            // a fresh rerank is never silently dropped.
-            None => {
-                if !persistent::record(
-                    &mut store,
-                    invocation,
-                    cx,
-                    evaluation_slot,
-                    rerank_entry,
-                    progress.lease.as_ref(),
-                )? {
-                    progress.cache_recording_failures += 1;
-                }
-            }
-        }
-    }
-    progress.evaluated.rerank_returned = Some(rerank_response.returned_model.clone());
-    progress.evaluated.choice_confidence = Some(rerank_outcome.choice_confidence);
-    progress.evaluated.none_probability = Some(rerank_outcome.none_probability);
-
-    if let Some(capture) = &mut progress.capture {
-        if let Some(manifest) = &mut capture.manifest {
-            manifest.stages_recorded.push("rerank".to_string());
-        }
-        if let Some(frozen) = &mut capture.frozen_inputs
-            && let Some(stage) = frozen.stages.iter_mut().find(|s| s.stage == "rerank")
-        {
-            stage
-                .record_response(&rerank_response)
-                .map_err(|err| failure(err.kind(), format!("Response capture failed: {err}")))?;
-        }
-        if let Some(crate::jev::codec::Answer::Choice(choice)) =
-            rerank_response.answers.get(rerank::RERANK)
-        {
-            let choice_str = if choice.choice() == wide::NONE_OPTION {
-                "__none__".to_string()
-            } else if let Ok(ResolvedOption::Skill(skill)) =
-                rerank_builder.options().resolve(choice.choice())
-            {
-                skill.binding.id.as_str().to_string()
-            } else {
-                choice.choice().to_string()
-            };
-            let mut distribution = Vec::new();
-            for (opt_id, prob) in choice.normalized_probabilities() {
-                let mapped_id = if opt_id == wide::NONE_OPTION {
-                    "__none__".to_string()
-                } else if let Ok(ResolvedOption::Skill(skill)) =
-                    rerank_builder.options().resolve(&opt_id)
-                {
-                    skill.binding.id.as_str().to_string()
-                } else {
-                    continue;
-                };
-                distribution.push(ChoiceDistributionItem {
-                    option_id: mapped_id,
-                    probability: prob,
-                });
-            }
-            distribution.sort_by(|a, b| a.option_id.cmp(&b.option_id));
-            let fits = rerank_outcome
-                .candidates
-                .iter()
-                .map(|(skill, estimate)| CandidateFitItem {
-                    skill_id: skill.binding.id.as_str().to_string(),
-                    fit: estimate.fit,
-                })
-                .collect();
-            capture.recorded_responses.rerank = Some(RecordedRerankChoice {
-                choice: choice_str,
-                choices_probability: choice
-                    .normalized_probability(choice.choice())
-                    .unwrap_or(0.0),
-                stated_confidence: Some(choice.confidence()),
-                fits,
-                distribution,
-            });
-        }
-    }
-
-    // 13. Local Eligibility & Fit Filtering after Rerank
+    let low_need = matches!(wide_outcome.decision, WideDecision::LowNeed);
+    // A complete-stage evaluation measures the same intrinsic shortlist even
+    // when the production gate abstains. Ordinary ranking still stops below.
+    let shortlisted = wide_outcome.intrinsic_shortlist.clone();
     let shortlisted_advisory: Vec<AdvisorySkill> = shortlisted.iter().map(|s| s.skill).collect();
-    let raw_estimates = rerank_outcome.estimates();
     if let Some(frozen) = progress
         .capture
         .as_mut()
@@ -4752,6 +4460,378 @@ async fn rank_once(
             }
         }
     }
+
+    let rerank_result = if !low_need || progress.complete_stages {
+        let measurement_started = clock.now();
+        let result = async {
+            let shortlist_ids: Vec<SkillId> = shortlisted
+                .iter()
+                .map(|s| s.skill.binding.id.clone())
+                .collect();
+
+            // 12. Stage 2 (Rerank). The shortlist is committed to a request.
+            progress.evaluated.shortlist = shortlisted.len();
+            progress.evaluated.rerank_set_id = Some(candidate_set_id(
+                "rerank",
+                shortlisted.iter().map(|s| &s.skill),
+            ));
+            let passage_excerpts =
+                if progress.ranking_experiment == Some(RankingExperiment::PassageExcerpts) {
+                    let (excerpts, passages) = select_rerank_passages(
+                        &roster,
+                        &shortlist_ids,
+                        QueryInput {
+                            latest_request: normalized_context.current_request.text.as_str(),
+                            active_task: task_anchor_text,
+                            recent_errors: recent_errors.as_str(),
+                        },
+                        cx,
+                        clock,
+                    )
+                    .await?;
+                    if let Some(evidence) = progress.stage_evidence.as_mut() {
+                        evidence.passages = passages;
+                    }
+                    excerpts
+                } else {
+                    BTreeMap::new()
+                };
+            let rerank_builder = rerank::build_with_excerpts(
+                &roster,
+                &shortlist_ids,
+                &rendered_context,
+                effective.model().as_str(),
+                wire_variant,
+                &passage_excerpts,
+            )
+            .map_err(|e| failure(e.kind(), format!("Rerank build failed: {e:?}")))?;
+            progress.evaluated.quality.history_windowed |=
+                rerank_builder.trimming().dropped_messages > 0;
+            if let Some(evidence) = progress.stage_evidence.as_mut() {
+                for passage in &mut evidence.passages {
+                    passage.rerank_body_cap = Some(rerank_builder.trimming().body_cap);
+                    passage.selected_passage_included =
+                        passage.rerank_body_cap.is_some_and(|cap| cap > 0)
+                            && passage.selection_mode == "quill-heading-passage";
+                }
+            }
+
+            if let Some(frozen) = progress
+                .capture
+                .as_mut()
+                .and_then(|c| c.frozen_inputs.as_mut())
+            {
+                frozen.stages.push(
+                    FrozenStage::capture(
+                        "rerank",
+                        rerank_builder.request(),
+                        rerank_builder.options(),
+                        &frozen.provider,
+                    )
+                    .map_err(|err| failure(err.kind(), format!("Rerank capture failed: {err}")))?,
+                );
+            }
+
+            // A cached wide answer arrives with its cached rerank answer. Otherwise
+            // rerank pairs with the wide answer this session produced; a wide answer
+            // from elsewhere is never paired with a fresh rerank.
+            let rerank_fresh = cached_rerank.is_none();
+            // Computed before the send rather than after it: an attempt row names the
+            // request it served, and a rerank send that fails still made an attempt.
+            let rerank_fp = rerank_fresh.then(|| {
+                fingerprint(
+                    RequestStage::Rerank,
+                    &shortlist_digests(&shortlisted),
+                    rerank_builder.bytes(),
+                    rerank::RERANK_POLICY_VERSION,
+                    Some(&wide_req_fp),
+                )
+            });
+            let rerank_req_fp: Option<String> = rerank_fp.map(|fp| fp.to_hex());
+            // Published before any rerank attempt can be admitted, so a rerank attempt's durable
+            // row names the request it was made for rather than going unrecorded.
+            if let Some(fingerprint) = rerank_req_fp.as_ref()
+                && let Ok(mut held) = rerank_fingerprint_for_journal.lock()
+            {
+                *held = Some(fingerprint.clone());
+            }
+            let rerank_response = match cached_rerank.take() {
+                Some(response) => {
+                    progress.metrics.rerank_hit = true;
+                    response
+                }
+                None => {
+                    if args.cursor.is_some() {
+                        return Err(failure(
+                            ErrorKind::CacheMiss,
+                            "Trace continuation requires exact cached evaluation evidence",
+                        ));
+                    }
+                    let Some(active) = session.as_mut() else {
+                        return Err(failure(
+                            ErrorKind::CacheMiss,
+                            "A cached wide answer cannot be paired with a fresh rerank",
+                        ));
+                    };
+                    let stage = provider_stage(
+                        active,
+                        RankingStage::Rerank,
+                        rerank_builder.request(),
+                        &config_files,
+                        &resolved_config,
+                        &mut current_receipt,
+                        &gate,
+                        allowance_paths.as_ref(),
+                        progress.source_fence.as_ref(),
+                        progress.lease.as_ref(),
+                        &mut progress.metrics,
+                        invocation,
+                        cx,
+                        clock,
+                    )
+                    .await;
+                    progress.stash_failed_attempts(
+                        session.as_ref(),
+                        &wide_req_fp,
+                        rerank_req_fp.as_deref(),
+                        clock,
+                    );
+                    stage.map_err(|error| {
+                        explain_failure(error, Some(&wide_outcome), &mut progress.evaluated)
+                    })?
+                }
+            };
+
+            let rerank_outcome =
+                rerank::evaluate(&rerank_builder, &rerank_response).map_err(|e| {
+                    explain_failure(
+                        failure(
+                            ErrorKind::InvalidProviderResponse,
+                            format!("Rerank evaluation failed: {e:?}"),
+                        ),
+                        Some(&wide_outcome),
+                        &mut progress.evaluated,
+                    )
+                })?;
+            if let Some(evidence) = progress.stage_evidence.as_mut() {
+                evidence.rerank = Some(RerankEvidence {
+                    none_probability: rerank_outcome.none_probability,
+                    candidates: rerank_outcome
+                        .candidates
+                        .iter()
+                        .map(|(skill, estimate)| {
+                            (
+                                skill.binding.id.as_str().to_owned(),
+                                estimate.rerank,
+                                estimate.fit,
+                            )
+                        })
+                        .collect(),
+                });
+            }
+
+            if let Some(rerank_fp) = rerank_fp {
+                let rerank_entry = cache_entry(
+                    RequestStage::Rerank,
+                    rerank_fp,
+                    &rerank_response,
+                    active_model,
+                );
+                match pending_wide.take() {
+                    Some(wide) => publish_evaluation(
+                        &mut store,
+                        invocation,
+                        cx,
+                        evaluation_slot,
+                        wide,
+                        Some(rerank_entry),
+                        progress,
+                    )?,
+                    // Not reached while the cache serves only complete pairs; kept so
+                    // a fresh rerank is never silently dropped.
+                    None => {
+                        if !persistent::record(
+                            &mut store,
+                            invocation,
+                            cx,
+                            evaluation_slot,
+                            rerank_entry,
+                            progress.lease.as_ref(),
+                        )? {
+                            progress.cache_recording_failures += 1;
+                        }
+                    }
+                }
+            }
+            progress.evaluated.rerank_returned = Some(rerank_response.returned_model.clone());
+            progress.evaluated.choice_confidence = Some(rerank_outcome.choice_confidence);
+            progress.evaluated.none_probability = Some(rerank_outcome.none_probability);
+
+            if let Some(capture) = &mut progress.capture {
+                if let Some(manifest) = &mut capture.manifest {
+                    manifest.stages_recorded.push("rerank".to_string());
+                }
+                if let Some(frozen) = &mut capture.frozen_inputs
+                    && let Some(stage) = frozen.stages.iter_mut().find(|s| s.stage == "rerank")
+                {
+                    stage.record_response(&rerank_response).map_err(|err| {
+                        failure(err.kind(), format!("Response capture failed: {err}"))
+                    })?;
+                }
+                if let Some(crate::jev::codec::Answer::Choice(choice)) =
+                    rerank_response.answers.get(rerank::RERANK)
+                {
+                    let choice_str = if choice.choice() == wide::NONE_OPTION {
+                        "__none__".to_string()
+                    } else if let Ok(ResolvedOption::Skill(skill)) =
+                        rerank_builder.options().resolve(choice.choice())
+                    {
+                        skill.binding.id.as_str().to_string()
+                    } else {
+                        choice.choice().to_string()
+                    };
+                    let mut distribution = Vec::new();
+                    for (opt_id, prob) in choice.normalized_probabilities() {
+                        let mapped_id = if opt_id == wide::NONE_OPTION {
+                            "__none__".to_string()
+                        } else if let Ok(ResolvedOption::Skill(skill)) =
+                            rerank_builder.options().resolve(&opt_id)
+                        {
+                            skill.binding.id.as_str().to_string()
+                        } else {
+                            continue;
+                        };
+                        distribution.push(ChoiceDistributionItem {
+                            option_id: mapped_id,
+                            probability: prob,
+                        });
+                    }
+                    distribution.sort_by(|a, b| a.option_id.cmp(&b.option_id));
+                    let fits = rerank_outcome
+                        .candidates
+                        .iter()
+                        .map(|(skill, estimate)| CandidateFitItem {
+                            skill_id: skill.binding.id.as_str().to_string(),
+                            fit: estimate.fit,
+                        })
+                        .collect();
+                    capture.recorded_responses.rerank = Some(RecordedRerankChoice {
+                        choice: choice_str,
+                        choices_probability: choice
+                            .normalized_probability(choice.choice())
+                            .unwrap_or(0.0),
+                        stated_confidence: Some(choice.confidence()),
+                        fits,
+                        distribution,
+                    });
+                }
+            }
+            Ok::<_, PipelineFailure>((
+                rerank_builder,
+                rerank_response,
+                rerank_outcome,
+                rerank_req_fp,
+            ))
+        }
+        .await;
+        if low_need && let Some(evidence) = progress.stage_evidence.as_mut() {
+            evidence.measurement_elapsed_ms = clock
+                .now()
+                .as_millis()
+                .saturating_sub(measurement_started.as_millis());
+            if let Err(error) = &result {
+                evidence.measurement_error = Some(error.1.to_owned());
+            }
+        }
+        Some(result)
+    } else {
+        None
+    };
+
+    if low_need {
+        if let Some(wide) = pending_wide.take() {
+            publish_evaluation(
+                &mut store,
+                invocation,
+                cx,
+                evaluation_slot,
+                wide,
+                None,
+                progress,
+            )?;
+        }
+        progress.pending_ledger = prepare_ledger_record(
+            &gate,
+            args.ledger_dir.as_deref(),
+            &roster,
+            Some(&historical_eligibility),
+            &normalized_context,
+            &record_identity,
+            crate::storage::DecisionKind::Abstain,
+            "low-need",
+            mode_channel,
+            clock.now().as_millis(),
+            &progress.metrics,
+            &[],
+            attempt_evidence(session.as_ref(), &wide_req_fp, None, clock).as_ref(),
+        );
+        let mut doc = build_abstain_document(
+            "low-need",
+            &normalized_context,
+            &record_identity,
+            &roster,
+            clock.now().as_millis(),
+            None,
+            &Evaluated {
+                metrics: progress.metrics.clone(),
+                ..progress.evaluated.clone()
+            },
+        );
+        if let Some(trace_val) = generate_trace(
+            &args,
+            &roster,
+            &trace_query_scope,
+            Some(&policy_view),
+            &retrieval_view,
+            Some(&wide_outcome),
+            gate_threshold,
+            None,
+            fits_threshold,
+            None,
+            None,
+            false,
+        )? {
+            doc = doc.with_trace(trace_val).map_err(|e| {
+                failure(
+                    ErrorKind::OutputLimit,
+                    format!("Trace contract error: {e:?}"),
+                )
+            })?;
+        }
+        validate_advisory_publication(
+            &roster_source,
+            &dependencies,
+            &config_files,
+            &resolved_config,
+            &current_receipt,
+            &snooze_check,
+            cx,
+            clock,
+        )
+        .await?;
+        return Ok(doc);
+    }
+
+    let (rerank_builder, rerank_response, rerank_outcome, rerank_req_fp) = rerank_result
+        .ok_or_else(|| {
+            failure(
+                ErrorKind::InvalidProviderResponse,
+                "Required rerank was not measured",
+            )
+        })??;
+
+    // 13. Local Eligibility & Fit Filtering after Rerank
+    let raw_estimates = rerank_outcome.estimates();
 
     let evaluation = after_rerank(
         &shortlisted_advisory,

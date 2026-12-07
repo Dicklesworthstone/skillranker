@@ -1301,6 +1301,19 @@ fn build_outcome(
         .unwrap_or(case.local_evidence.scoring_profile.gate_threshold);
     if hist_decision == "unavailable" {
         stages_req = 0;
+    } else if case
+        .recorded_responses
+        .wide
+        .as_ref()
+        .and_then(|wide| wide.gate_score)
+        .is_some_and(|gate| gate < threshold)
+    {
+        // An evaluation can capture an unanswered supplemental rerank after
+        // the production gate already abstained. This policy needs only the
+        // answered wide stage; the optional request remains visible in
+        // input_completeness. Keep counting additional received answers without
+        // making an unneeded answer a replay prerequisite.
+        stages_req = stages_comp.max(1);
     } else if case.recorded_responses.rerank.is_some()
         || case
             .recorded_responses

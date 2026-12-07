@@ -369,6 +369,7 @@ fn direct_live_frames_refuse_ambiguous_identities_before_any_provider_work() {
                 fit_threshold: 0.3,
                 gate_threshold: 0.3,
                 robustness_variants: false,
+                complete_stages: false,
             },
             &EntryClock::capture().unwrap(),
             1,

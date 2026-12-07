@@ -287,13 +287,15 @@ pub fn calibration_case_from_replay(
         && (decision != "abstain"
             || history["reason"].as_str() != Some("low-need")
             || gate
-                .is_none_or(|value| value >= replay.local_evidence.scoring_profile.gate_threshold)
-            || rerank_stage.is_some())
+                .is_none_or(|value| value >= replay.local_evidence.scoring_profile.gate_threshold))
     {
         return Err(invalid(
             "calibration success lacks its required detailed rerank",
         ));
     }
+    // A failed supplemental measurement can leave an unanswered frozen rerank
+    // request after a valid low-need production decision. Preserve that decision;
+    // lower gates remain unestimable because no stage-two answer is invented.
 
     for skill in historical_skills {
         let candidate = candidates

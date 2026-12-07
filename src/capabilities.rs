@@ -228,6 +228,17 @@ pub fn registry() -> Value {
             "monitor": crate::learning::BOUND_MONITOR_SCHEMA,
         },
         "evaluation": {
+            "complete_stages": {
+                "implemented": true,
+                "flag": "--complete-stages",
+                "requires": ["dataset", "labels", "online", "max-requests"],
+                "requires_network_authorization": true,
+                "default_enabled": false,
+                "shared_request_and_runtime_limits": true,
+                "preserves_production_gate": true,
+                "cache_and_ledger_isolated": true,
+                "receipt_schema": "sr.stage_measurement.v1",
+            },
             "replay_archive": {
                 "implemented": true,
                 "flag": "--save-replay-evidence",

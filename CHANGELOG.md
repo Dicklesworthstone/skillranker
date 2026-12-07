@@ -4,6 +4,14 @@
 
 ### Added
 
+- `sr eval --online --complete-stages` collects real rerank evidence below the
+  production gate under the existing request and runtime caps. Reports separate
+  measurement completeness from the gated decision, retain supplemental costs
+  and failures, and stop scheduling after authentication or consent failures.
+  Opt-in replay archives support lower-threshold calibration without inventing
+  missing responses; original low-need replay remains complete when an optional
+  supplemental response is absent. Ordinary ranking and hooks keep their
+  existing call pattern and deadline behavior.
 - Bare `sr` and `sr rank` can explicitly select among this workspace's local
   sessions through a foreground terminal. The bounded chooser supports pages,
   cancellation, and the existing invocation deadline while keeping source stdin

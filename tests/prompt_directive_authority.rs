@@ -458,7 +458,10 @@ fn invalid_or_oversized_explicit_diagnostics_withhold_the_whole_value() {
         ErrorKind, MAX_TEXT_BYTES, OutputDocument, UnresolvedReason, UnresolvedReference,
     };
 
-    for name in ["private\nreference".to_owned(), "x".repeat(MAX_TEXT_BYTES + 1)] {
+    for name in [
+        "private\nreference".to_owned(),
+        "x".repeat(MAX_TEXT_BYTES + 1),
+    ] {
         let document = OutputDocument::failure_with_details(
             ErrorKind::UnresolvedExplicit,
             &name,

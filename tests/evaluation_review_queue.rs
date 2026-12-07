@@ -65,6 +65,7 @@ fn stages(
                 .map(|(id, p)| ((*id).to_owned(), *p, 0.8))
                 .collect(),
         }),
+        ..StageEvidence::default()
     }
 }
 

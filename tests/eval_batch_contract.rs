@@ -256,6 +256,7 @@ fn capped_live_batches_attempt_cases_in_the_frozen_sample_order() {
                 fit_threshold: 0.3,
                 gate_threshold: 0.3,
                 robustness_variants: false,
+                complete_stages: false,
             },
             &EntryClock::capture().unwrap(),
             0,
@@ -300,6 +301,7 @@ fn the_runtime_cap_stops_scheduling_halfway_and_reports_unfinished_cases() {
             fit_threshold: 0.3,
             gate_threshold: 0.3,
             robustness_variants: false,
+            complete_stages: false,
         },
         &EntryClock::capture().unwrap(),
         0,
@@ -349,6 +351,7 @@ fn the_runtime_cap_stops_scheduling_halfway_and_reports_unfinished_cases() {
             fit_threshold: 0.3,
             gate_threshold: 0.3,
             robustness_variants: false,
+            complete_stages: false,
         },
         &EntryClock::capture().unwrap(),
         0,
@@ -387,6 +390,7 @@ fn a_refused_disclosure_preview_is_never_sent_and_the_preflight_is_frozen_first(
                 fit_threshold: 0.3,
                 gate_threshold: 0.3,
                 robustness_variants: false,
+                complete_stages: false,
             },
             &EntryClock::capture().unwrap(),
             0,
@@ -489,6 +493,7 @@ fn baselines_score_every_policy_on_the_same_judged_cohort_from_one_runs_answers(
                 .map(|(id, fit)| ((*id).into(), 0.5, *fit))
                 .collect(),
         }),
+        ..StageEvidence::default()
     };
     let report = execute_live_frame_evaluation(
         cases.iter().map(|id| live_case(id)).collect(),
@@ -502,6 +507,7 @@ fn baselines_score_every_policy_on_the_same_judged_cohort_from_one_runs_answers(
             fit_threshold: 0.3,
             gate_threshold: 0.3,
             robustness_variants: false,
+            complete_stages: false,
         },
         &EntryClock::capture().unwrap(),
         0,
@@ -799,6 +805,7 @@ fn context_ablation_ranks_history_cases_twice_within_the_caps() {
                 fit_threshold: 0.3,
                 gate_threshold: 0.3,
                 robustness_variants: false,
+                complete_stages: false,
             },
             &EntryClock::capture().unwrap(),
             0,
@@ -909,6 +916,7 @@ fn live_run(
             fit_threshold: 0.3,
             gate_threshold: 0.3,
             robustness_variants: false,
+            complete_stages: false,
         },
         &EntryClock::capture().unwrap(),
         0,
@@ -1294,7 +1302,11 @@ fn relevance_loss_does_not_claim_a_binomial_or_paired_harm_bound() {
             let card = explain(19, harmful, sample);
             assert_eq!(card.name, "harmful_outcome_rate_observed");
             assert_eq!(card.value, Some(rate));
-            assert!(card.would_change.unwrap().contains("controlled paired cohort"));
+            assert!(
+                card.would_change
+                    .unwrap()
+                    .contains("controlled paired cohort")
+            );
         }
     }
 }
@@ -1319,6 +1331,7 @@ fn a_case_any_policy_cannot_score_leaves_every_policy() {
             fit_threshold: 0.3,
             gate_threshold: 0.3,
             robustness_variants: false,
+            complete_stages: false,
         },
         &EntryClock::capture().unwrap(),
         0,
@@ -1349,6 +1362,7 @@ fn a_case_any_policy_cannot_score_leaves_every_policy() {
                     none_probability: 0.1,
                     candidates: vec![("s_alpha".into(), 0.8, 0.9)],
                 }),
+                ..StageEvidence::default()
             }),
             ..LiveRankOutcome::default()
         },
@@ -1403,6 +1417,7 @@ fn robustness_variants_report_decision_changes_on_leftover_budget() {
                 fit_threshold: 0.3,
                 gate_threshold: 0.3,
                 robustness_variants: true,
+                complete_stages: false,
             },
             &EntryClock::capture().unwrap(),
             0,
@@ -1545,6 +1560,7 @@ fn robustness_coverage_pairs_stage_evidence_without_inventing_misses_or_families
             fit_threshold: 0.3,
             gate_threshold: 0.3,
             robustness_variants: true,
+            complete_stages: false,
         },
         &EntryClock::capture().unwrap(),
         0,
@@ -1725,6 +1741,7 @@ fn unjudged_live_cases_enter_the_review_queue_and_missing_evidence_is_incomplete
             fit_threshold: 0.3,
             gate_threshold: 0.3,
             robustness_variants: false,
+            complete_stages: false,
         },
         &EntryClock::capture().unwrap(),
         0,
@@ -1850,6 +1867,7 @@ fn wire_arms_keep_refused_failed_and_unsent_cases_distinct() {
                 fit_threshold: 0.3,
                 gate_threshold: 0.3,
                 robustness_variants: true,
+                complete_stages: false,
             },
             &EntryClock::capture().unwrap(),
             0,
@@ -2029,6 +2047,7 @@ fn roster_arms_preview_separately_and_keep_failures_budget_and_family_identity()
             fit_threshold: 0.3,
             gate_threshold: 0.3,
             robustness_variants: true,
+            complete_stages: false,
         },
         &EntryClock::capture().unwrap(),
         0,

@@ -289,6 +289,9 @@ pub struct EvaluationBatchReport {
     /// A live batch's process memory and projected token use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_usage: Option<ResourceUsage>,
+    /// Explicit benchmark measurements, separate from production decisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_measurement: Option<StageMeasurementReport>,
     /// Present only when the caller explicitly requests private replay output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_archive: Option<super::replay_archive::ReplayArchiveReceipt>,
@@ -550,6 +553,7 @@ pub fn execute_evaluation_batch<R: BufRead>(
         baselines: None,
         explanation: None,
         resource_usage: None,
+        stage_measurement: None,
         replay_archive: None,
         cases: reports,
         error,
@@ -642,6 +646,7 @@ struct FrameRun {
     baselines: Option<BaselineComparison>,
     review_queue: Option<crate::evaluation::review::ReviewQueue>,
     resource_usage: Option<ResourceUsage>,
+    stage_measurement: Option<StageMeasurementReport>,
 }
 
 impl FrameRun {
@@ -656,6 +661,7 @@ impl FrameRun {
             baselines: None,
             review_queue: None,
             resource_usage: None,
+            stage_measurement: None,
         }
     }
 }
@@ -763,7 +769,20 @@ fn score_frame(
     };
 
     let requested = reports.len();
-    let complete = completed == requested;
+    let complete = completed == requested
+        && run
+            .stage_measurement
+            .as_ref()
+            .is_none_or(|measurement| measurement.complete);
+    let (stages_required, stages_completed) =
+        run.stage_measurement
+            .as_ref()
+            .map_or((0, 0), |measurement| {
+                (
+                    2 * (measurement.cases_requested - measurement.local_cases),
+                    measurement.wide_completed + measurement.rerank_completed,
+                )
+            });
     // A fatal error in a supplementary pass (context ablation, robustness)
     // leaves every main case complete. The artifact's top-level error means a
     // partial run, so report it with the comparison it cut short instead.
@@ -816,8 +835,8 @@ fn score_frame(
         completeness: CompletenessReport {
             cases_requested: requested,
             cases_completed: completed,
-            stages_required: 0,
-            stages_completed: 0,
+            stages_required,
+            stages_completed,
             evidence_compatible: reconciliation.reconciled,
         },
         loss_summary,
@@ -831,6 +850,7 @@ fn score_frame(
         baselines,
         explanation: None,
         resource_usage: run.resource_usage,
+        stage_measurement: run.stage_measurement,
         replay_archive: None,
         cases: reports,
         error: if complete { None } else { run.error },
@@ -958,6 +978,94 @@ pub struct LiveBatchLimits {
     /// Rank prespecified request variants of each judged case after every
     /// main ranking and ablation arm, on what budget remains.
     pub robustness_variants: bool,
+    /// Explicitly collect rerank measurements below the production gate.
+    /// The caller must pass the same choice into every ranking input.
+    pub complete_stages: bool,
+}
+
+/// Coverage of an explicitly requested complete-stage benchmark. The primary
+/// decision and quality metrics retain the production gate independently.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageMeasurementReport {
+    pub schema: String,
+    pub complete_stages_requested: bool,
+    pub scope: String,
+    pub cases_requested: usize,
+    /// Cases with both stage answers, plus proved local decisions needing none.
+    pub cases_completed: usize,
+    pub local_cases: usize,
+    pub unknown_cases: usize,
+    pub wide_completed: usize,
+    pub rerank_completed: usize,
+    pub low_gate_cases: usize,
+    pub low_gate_rerank_completed: usize,
+    pub low_gate_rerank_missing: usize,
+    /// Timely supplemental failures preserve a valid low-need decision;
+    /// exhausting the shared deadline can still fail primary publication.
+    pub failures: BTreeMap<String, usize>,
+    pub complete: bool,
+}
+
+fn stage_measurement_report(
+    requested: usize,
+    executed: &[EvaluationCaseRecord],
+    evidence: &BTreeMap<CaseKey, crate::pipeline::StageEvidence>,
+) -> StageMeasurementReport {
+    let mut report = StageMeasurementReport {
+        schema: "sr.stage_measurement.v1".into(),
+        complete_stages_requested: true,
+        scope: "Primary selected cases only; measurements retain the production gate. \
+            Timely measurements preserve its decision; the shared publication deadline can \
+            still make the primary outcome unavailable. Unstarted or unanswered measurements \
+            remain unknown. Accounting includes every \
+            extra attempt and known token; this mode does not project ordinary production cost."
+            .into(),
+        cases_requested: requested,
+        ..StageMeasurementReport::default()
+    };
+    for record in executed {
+        let Some(stages) = evidence
+            .get(&record.key)
+            .filter(|stages| stages.complete_stages)
+        else {
+            continue;
+        };
+        if let Some(kind) = &stages.measurement_error {
+            *report.failures.entry(kind.clone()).or_default() += 1;
+        }
+        report.wide_completed += usize::from(stages.wide.is_some());
+        report.rerank_completed += usize::from(stages.rerank.is_some());
+        if stages.wide.as_ref().is_some_and(|wide| wide.low_need) {
+            report.low_gate_cases += 1;
+            if stages.rerank.is_some() {
+                report.low_gate_rerank_completed += 1;
+            } else {
+                report.low_gate_rerank_missing += 1;
+            }
+        }
+        let local = !record.failed_operationally()
+            && matches!(record.decision.as_str(), "explicit" | "abstain")
+            && stages.admitted.is_empty()
+            && stages.wide.is_none()
+            && stages.rerank.is_none()
+            && stages.measurement_error.is_none();
+        report.local_cases += usize::from(local);
+        report.cases_completed += usize::from(
+            local
+                || (stages.wide.is_some()
+                    && stages.rerank.is_some()
+                    && stages.measurement_error.is_none()),
+        );
+    }
+    report.unknown_cases = requested.saturating_sub(report.cases_completed);
+    report.complete = report.unknown_cases == 0;
+    report
+}
+
+fn evaluation_overhead_ms(evidence: &crate::pipeline::StageEvidence) -> u64 {
+    evidence
+        .lexical_elapsed_ms
+        .saturating_add(evidence.measurement_elapsed_ms)
 }
 
 /// One explicitly selected, evaluation-only change to the ranking pipeline.
@@ -1050,6 +1158,17 @@ const FATAL_LIVE_KINDS: [(&str, u8); 3] = [
     ("credential-absent", 4),
     ("network-denied", 8),
 ];
+
+/// A later publication failure cannot hide a fatal supplemental provider error.
+/// This only decides scheduling; the observed primary outcome stays unchanged.
+fn has_live_error(outcome: &LiveRankOutcome, kind: &str) -> bool {
+    outcome.error_kind.as_deref() == Some(kind)
+        || outcome
+            .evidence
+            .as_ref()
+            .and_then(|stages| stages.measurement_error.as_deref())
+            == Some(kind)
+}
 
 /// Rank selected labeled cases live, then score them like a recorded frame.
 ///
@@ -1276,6 +1395,7 @@ fn execute_live_frame_variants<L: BufRead>(
         }
     }
     let (selected, manifest) = select_frame(stubs, &labels, sampling, created_at_unix_ms)?;
+    let requested_cases = selected.len();
     // Freeze the declared cohort before preflight, budget, or provider outcomes
     // can select a favorable subset. Off-roster and never-started arms remain
     // unknown in this fixed cohort.
@@ -1359,6 +1479,9 @@ fn execute_live_frame_variants<L: BufRead>(
     let mut frozen = DisclosurePreflight::default();
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"skillranker:live_disclosure_preflight:v1\n");
+    if limits.complete_stages {
+        hasher.update(b"complete-stages\0");
+    }
     if let Some(overlays) = variants.description_overlays {
         hasher.update(b"description-overlay\0");
         hasher.update(overlays.digest().as_bytes());
@@ -1575,16 +1698,13 @@ fn execute_live_frame_variants<L: BufRead>(
         run.elapsed_ms
             .insert(record.key.clone(), outcome.elapsed_ms);
         production_elapsed.push(
-            outcome.elapsed_ms.saturating_sub(
-                outcome
-                    .evidence
-                    .as_ref()
-                    .map_or(0, |evidence| evidence.lexical_elapsed_ms),
-            ),
+            outcome
+                .elapsed_ms
+                .saturating_sub(outcome.evidence.as_ref().map_or(0, evaluation_overhead_ms)),
         );
         if let Some((kind, code)) = FATAL_LIVE_KINDS
             .iter()
-            .find(|(kind, _)| outcome.error_kind.as_deref() == Some(*kind))
+            .find(|(kind, _)| has_live_error(&outcome, kind))
         {
             stopped = Some((
                 format!("stopped after a fatal {kind} error"),
@@ -1635,7 +1755,7 @@ fn execute_live_frame_variants<L: BufRead>(
             }
             if let Some((kind, code)) = FATAL_LIVE_KINDS
                 .iter()
-                .find(|(kind, _)| outcome.error_kind.as_deref() == Some(*kind))
+                .find(|(kind, _)| has_live_error(&outcome, kind))
             {
                 stopped = Some((
                     format!("stopped after a fatal {kind} error"),
@@ -1669,7 +1789,7 @@ fn execute_live_frame_variants<L: BufRead>(
         run.accounting.include(&usage);
         if let Some((kind, code)) = FATAL_LIVE_KINDS
             .iter()
-            .find(|(kind, _)| arm.error_kind.as_deref() == Some(*kind))
+            .find(|(kind, _)| has_live_error(&arm, kind))
         {
             // Like the main loop: no later arm can succeed, so none is sent.
             stopped = Some((
@@ -1752,7 +1872,7 @@ fn execute_live_frame_variants<L: BufRead>(
                 run.accounting.output_tokens += outcome.output_tokens;
                 if let Some((fatal, code)) = FATAL_LIVE_KINDS
                     .iter()
-                    .find(|(fatal, _)| outcome.error_kind.as_deref() == Some(*fatal))
+                    .find(|(fatal, _)| has_live_error(&outcome, fatal))
                 {
                     stopped = Some((
                         format!("stopped after a fatal {fatal} error"),
@@ -1837,7 +1957,8 @@ fn execute_live_frame_variants<L: BufRead>(
         limits.fit_threshold,
     );
     // Production latency: each ranking's time without the evaluation-only
-    // lexical pass (which still shares the case deadline).
+    // lexical pass and supplemental low-gate measurements. Both still share
+    // the case deadline and their usage stays in the actual accounting.
     comparison.latency_ms = latency_summary(production_elapsed);
     comparison.context_ablation = Some(context_ablation(
         &executed,
@@ -1895,9 +2016,7 @@ fn execute_live_frame_variants<L: BufRead>(
                     .filter_map(|key| {
                         run.elapsed_ms.get(key).map(|elapsed| {
                             elapsed.saturating_sub(
-                                evidence_by_case
-                                    .get(key)
-                                    .map_or(0, |evidence| evidence.lexical_elapsed_ms),
+                                evidence_by_case.get(key).map_or(0, evaluation_overhead_ms),
                             )
                         })
                     })
@@ -1908,10 +2027,7 @@ fn execute_live_frame_variants<L: BufRead>(
                     .values()
                     .map(|outcome| {
                         outcome.elapsed_ms.saturating_sub(
-                            outcome
-                                .evidence
-                                .as_ref()
-                                .map_or(0, |evidence| evidence.lexical_elapsed_ms),
+                            outcome.evidence.as_ref().map_or(0, evaluation_overhead_ms),
                         )
                     })
                     .collect(),
@@ -1957,10 +2073,17 @@ fn execute_live_frame_variants<L: BufRead>(
         }
     }
     run.baselines = Some(comparison);
+    run.stage_measurement = limits
+        .complete_stages
+        .then(|| stage_measurement_report(requested_cases, &executed, &evidence_by_case));
     run.resource_usage = Some(ResourceUsage {
         peak_rss_bytes: peak_rss_bytes(),
         peak_rss_scope: "the whole sr process, including evaluation bookkeeping".to_owned(),
-        projection: WorkloadProjection::from_main(&main, main_cases),
+        projection: if limits.complete_stages {
+            None
+        } else {
+            WorkloadProjection::from_main(&main, main_cases)
+        },
     });
     score_frame(executed, &labels, manifest, run)
 }
@@ -2697,10 +2820,11 @@ const BASELINE_POLICIES: [(&str, &str, Policy); 5] = [
          fit threshold; the rerank choice distribution is ignored.",
         |evidence, _, threshold| {
             let wide = evidence.wide.as_ref().ok_or(())?;
-            let Some(rerank) = evidence.rerank.as_ref() else {
-                // The gate stopped the run: this policy abstains with it.
-                return if wide.low_need { Ok(None) } else { Err(()) };
-            };
+            // Extra benchmark measurements cannot bypass this policy's gate.
+            if wide.low_need {
+                return Ok(None);
+            }
+            let rerank = evidence.rerank.as_ref().ok_or(())?;
             Ok(rerank
                 .candidates
                 .iter()

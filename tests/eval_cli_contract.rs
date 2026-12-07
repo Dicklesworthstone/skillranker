@@ -2905,3 +2905,158 @@ fn replay_capture_flag_requires_a_live_labeled_run_and_is_discoverable() {
         true
     );
 }
+
+#[test]
+fn complete_stages_collects_and_archives_low_gate_rerank_only_when_requested() {
+    for complete in [false, true] {
+        let root = live_workspace();
+        let ids = roster_ids(&root);
+        let (cases, labels) = live_inputs(&root, &[("low-gate", &ids)]);
+        let destination = root.join("replays.jsonl");
+        let provider = LiveProvider::start(&root, "low-need");
+        let mut args = vec![
+            "eval",
+            "--dataset",
+            &cases,
+            "--labels",
+            &labels,
+            "--online",
+            "--allow-network",
+            "--max-requests",
+            "4",
+            "--save-replay-evidence",
+            destination.to_str().unwrap(),
+            "--json",
+        ];
+        if complete {
+            args.push("--complete-stages");
+        }
+        let output = run_live(&root, provider.port, &args);
+        let served = provider.finish();
+        let report = json_report(&output);
+        let expected_requests = if complete { 2 } else { 1 };
+        assert_eq!(served.len(), expected_requests, "{report}");
+        assert_eq!(report["accounting"]["http_attempts"], expected_requests);
+        assert_eq!(report["run_status"], "complete", "{report}");
+        assert_eq!(report["cases"][0]["status"]["decision"], "abstain");
+        assert_eq!(report["loss_summary"]["total_loss"], 1);
+        if complete {
+            assert_eq!(served[1]["stage"], "rerank");
+            let measurement = &report["stage_measurement"];
+            assert_eq!(measurement["complete"], true, "{measurement}");
+            assert_eq!(measurement["cases_requested"], 1);
+            assert_eq!(measurement["cases_completed"], 1);
+            assert_eq!(measurement["low_gate_rerank_completed"], 1);
+            assert_eq!(measurement["low_gate_rerank_missing"], 0);
+            assert!(report["resource_usage"]["projection"].is_null());
+        } else {
+            assert!(report.get("stage_measurement").is_none());
+        }
+        let bytes = fs::read(&destination).unwrap();
+        let replay =
+            skillranker::replay::ReplayCase::from_json_bytes(bytes.strip_suffix(b"\n").unwrap())
+                .unwrap();
+        assert_eq!(replay.historical_decision["decision"], "abstain");
+        assert_eq!(replay.historical_decision["reason"], "low-need");
+        assert_eq!(replay.recorded_responses.rerank.is_some(), complete);
+        let offline = json_report(&run_sr(
+            &root,
+            &["eval", "--dataset", destination.to_str().unwrap(), "--json"],
+        ));
+        assert_eq!(offline["run_status"], "complete", "{offline}");
+        assert_eq!(offline["accounting"]["http_attempts"], 0);
+    }
+}
+
+#[test]
+fn complete_stages_reports_supplemental_auth_failure_and_stops_later_cases() {
+    let root = live_workspace();
+    let ids = roster_ids(&root);
+    let (cases, labels) = live_inputs(&root, &[("first", &ids), ("later", &ids)]);
+    let destination = root.join("partial-replays.jsonl");
+    let provider = LiveProvider::start(&root, "low-need-unauthorized-rerank");
+    let output = run_live(
+        &root,
+        provider.port,
+        &[
+            "eval",
+            "--dataset",
+            &cases,
+            "--labels",
+            &labels,
+            "--online",
+            "--allow-network",
+            "--max-requests",
+            "8",
+            "--complete-stages",
+            "--save-replay-evidence",
+            destination.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    let served = provider.finish();
+    let report = json_report(&output);
+    assert_eq!(
+        served.len(),
+        2,
+        "no second case after authentication failure: {report}"
+    );
+    assert_eq!(report["accounting"]["http_attempts"], 2);
+    assert_eq!(report["run_status"], "partial");
+    assert_eq!(report["cases"][0]["status"]["decision"], "abstain");
+    assert_eq!(report["loss_summary"]["total_loss"], 1);
+    assert_eq!(report["stage_measurement"]["complete"], false);
+    assert_eq!(report["stage_measurement"]["low_gate_rerank_missing"], 1);
+    assert_eq!(report["stage_measurement"]["failures"]["authentication"], 1);
+    assert_eq!(report["replay_archive"]["captured_cases"], 1);
+    assert_eq!(report["replay_archive"]["missing_cases"], 1);
+    let bytes = fs::read(&destination).unwrap();
+    let replay =
+        skillranker::replay::ReplayCase::from_json_bytes(bytes.strip_suffix(b"\n").unwrap())
+            .unwrap();
+    assert!(replay.recorded_responses.rerank.is_none());
+    assert_eq!(replay.historical_decision["decision"], "abstain");
+    let offline = json_report(&run_sr(
+        &root,
+        &["eval", "--dataset", destination.to_str().unwrap(), "--json"],
+    ));
+    assert_eq!(offline["run_status"], "complete", "{offline}");
+    assert_eq!(offline["accounting"]["http_attempts"], 0);
+}
+
+#[test]
+fn complete_stages_requires_explicit_live_limits_and_is_discoverable() {
+    let root = temp_root();
+    let help = run_sr(&root, &["eval", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--complete-stages"));
+    for args in [
+        vec!["eval", "--dataset", "unused", "--complete-stages", "--json"],
+        vec![
+            "eval",
+            "--dataset",
+            "unused",
+            "--labels",
+            "unused",
+            "--complete-stages",
+            "--json",
+        ],
+        vec![
+            "eval",
+            "--dataset",
+            "unused",
+            "--labels",
+            "unused",
+            "--online",
+            "--complete-stages",
+            "--json",
+        ],
+    ] {
+        assert_eq!(run_sr(&root, &args).status.code(), Some(2), "{args:?}");
+    }
+    let capabilities = json_report(&run_sr(&root, &["capabilities", "--json"]));
+    let mode = &capabilities["evaluation"]["complete_stages"];
+    assert_eq!(mode["implemented"], true);
+    assert_eq!(mode["default_enabled"], false);
+    assert_eq!(mode["shared_request_and_runtime_limits"], true);
+}

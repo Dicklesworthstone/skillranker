@@ -19,7 +19,9 @@ fn unusable(message: &str) -> Failure {
 
 fn runtime_error(error: RuntimeError) -> Failure {
     match error {
-        RuntimeError::Deadline(_) | RuntimeError::Cancelled | RuntimeError::LateResultSuppressed => {
+        RuntimeError::Deadline(_)
+        | RuntimeError::Cancelled
+        | RuntimeError::LateResultSuppressed => {
             (6, "timeout", "Roster export exceeded its deadline".into())
         }
         _ => unusable("The roster export worker is unavailable"),
@@ -118,15 +120,22 @@ pub(super) fn export(
 ) -> Result<String, Failure> {
     let harness_id = HarnessId::new(harness).map_err(|_| unusable("Invalid native harness"))?;
     let invocation = ProcessInvocation::from_clock(*clock).map_err(runtime_error)?;
-    let outcome = invocation.request_cx().map_err(runtime_error).and_then(|cx| {
-        let work_cx = cx.clone();
-        let clock = *clock;
-        run_blocking_leaf(&invocation, &cx, BlockingLeafKind::Filesystem, false, move || {
-            prepare(&clock, &work_cx, &workspace, &roots, &harness_id, &include)
-        })
-        .map_err(runtime_error)?
-        .value
-    });
+    let outcome = invocation
+        .request_cx()
+        .map_err(runtime_error)
+        .and_then(|cx| {
+            let work_cx = cx.clone();
+            let clock = *clock;
+            run_blocking_leaf(
+                &invocation,
+                &cx,
+                BlockingLeafKind::Filesystem,
+                false,
+                move || prepare(&clock, &work_cx, &workspace, &roots, &harness_id, &include),
+            )
+            .map_err(runtime_error)?
+            .value
+        });
     let (bytes, count) = finish_invocation(invocation, outcome)?;
     timely(clock)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -144,6 +153,10 @@ pub(super) fn export(
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (bytes, count, target);
-        Err((9, "storage-failure", "Manifest export is unavailable on this platform".into()))
+        Err((
+            9,
+            "storage-failure",
+            "Manifest export is unavailable on this platform".into(),
+        ))
     }
 }

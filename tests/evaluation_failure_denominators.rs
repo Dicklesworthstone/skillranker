@@ -319,6 +319,7 @@ fn live_summary_agrees_with_its_blend_baseline_when_nine_of_ten_cases_fail() {
             fit_threshold: 0.3,
             gate_threshold: 0.3,
             robustness_variants: false,
+            complete_stages: false,
         },
         &EntryClock::capture().unwrap(),
         1,

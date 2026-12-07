@@ -407,6 +407,7 @@ request or runtime limit is reached and reports unfinished cases.
 | `--labels FILE` | Off | Independent judged labels; `--dataset` is then a labeled case frame scored with the frozen 0/1/2 loss |
 | `--online` | Off | With `--labels`, rank each case's request context fresh against the current roster when network access is separately authorized |
 | `--max-requests N` | Required for live runs | Maximum HTTP attempts across the batch, including retries |
+| `--complete-stages` | Off | Measure rerank even below the production gate, within the same request and runtime caps; report missing measurements explicitly |
 | `--save-replay-evidence FILE` | Off | Explicitly retain original primary live cases as private frozen replay JSONL at a new path; no extra provider requests |
 | `--max-runtime-ms N` | `600000` | Overall batch deadline, in addition to per-case deadlines |
 | `--ranking-experiment multiview\|passages` | Off | Compare one retrieval or excerpt intervention with fresh baseline requests on the same judged advisory cases; requires explicit live consent and shares the batch caps |
@@ -453,6 +454,38 @@ Sampling does not grant network access or enlarge the request budget. Missing
 stage responses remain unevaluated in replay; they are never replaced with
 invented scores. See [evaluation and sampling](#evaluation-sampling-and-risk-monitoring)
 for the report's denominators and uncertainty rules.
+
+### Measure stages below the production gate
+
+Use `--complete-stages` when evaluating lower gate thresholds. Ordinary ranking
+stops after a low-need wide answer; this explicit benchmark mode also measures
+the intrinsic shortlist with a real rerank request:
+
+```bash
+sr eval --dataset scratch/live-cases.jsonl --labels scratch/labels.jsonl \
+  --online --allow-network --max-requests 400 --complete-stages \
+  --save-replay-evidence scratch/complete-replays.jsonl --json
+```
+
+The production gate still determines the case's recommendation. A low-need case
+continues to abstain even when its supplemental rerank finds a useful skill.
+The extra measurement shares the existing two-stage, four-attempt, per-case
+deadline and batch limits. It does not enable extra calls in ordinary ranking or
+hooks. If the extra work exhausts the invocation deadline, the case is reported
+as `unavailable / timeout`; no late decision bypasses publication checks.
+
+The `stage_measurement` receipt reports completed and missing stages, low-gate
+rerank coverage, local decisions, and failures. A timely supplemental provider
+failure can leave the original abstention valid while making measurement
+coverage partial. Authentication and consent failures stop later scheduling.
+Actual attempts and token usage include the supplemental work, and ordinary-turn
+cost projections are omitted because this mode deliberately collects more data.
+
+Combine the mode with `--save-replay-evidence` to retain those measurements for
+offline calibration. Lower gates require actual rerank responses; unanswered
+supplemental requests never become invented scores. A capture with a missing
+optional rerank can still replay the original low-need decision, while a policy
+requiring that response remains incomplete.
 
 ### Retain live evaluation evidence
 
@@ -1705,8 +1738,8 @@ Optional set recall measures the fraction of all acceptable skills recovered and
 is reported separately. This matters when a case has twenty acceptable skills
 but the shortlist holds eight.
 
-Benchmark retrieval and rerank stages run independently of the production gate
-so low-gate cases do not disappear from the comparison. Reports also show the
+Use `--complete-stages` to measure rerank below the production gate so low-gate
+cases have evidence for lower-threshold comparisons. Reports also show the
 actual gated decisions, operational failures over all attempted cases, and counts
 of unjudged cases. Baselines include Quill-only lexical selection, the
 cookbook-style selector, Choice-only, fit-only, and the default blend, with both

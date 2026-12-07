@@ -9,7 +9,8 @@ sends DONE ends the run with a final report line.
 
 Scenarios:
   useful          high wide gate; rerank favors its first skill with high fits
-  low-need        low wide gate, so no rerank should follow
+  low-need        low wide gate; rerank follows only in explicit measurement mode
+  low-need-unauthorized-rerank  low gate, then a 401 for supplemental rerank
   none            rerank puts most mass on __none__
   low-fit         rerank favors a skill but every fit is low
   write-on-wide   like useful; before answering wide, write TEXT to PATH
@@ -78,7 +79,7 @@ def answer(key, question, stage):
                 "confidence": 0.8}
     value = 0.5
     if key.startswith("gate::"):
-        need = scenario != "low-need"
+        need = scenario not in ("low-need", "low-need-unauthorized-rerank")
         value = {"gate::specialized_method": 0.85 if need else 0.1,
                  "gate::material_help": 0.9 if need else 0.1,
                  "gate::context_suffices": 0.1 if need else 0.9}.get(key, 0.5)
@@ -172,7 +173,8 @@ while True:
             scenario == "retry-wide" and stages.count("wide") == 1 and stage == "wide"):
         status = "503 Service Unavailable"
     elif first_leader_fails or scenario == "unauthorized" or (
-            scenario == "unauthorized-rerank" and stage == "rerank") or (
+            scenario in ("unauthorized-rerank", "low-need-unauthorized-rerank")
+            and stage == "rerank") or (
             scenario == "unauthorized-variant-rerank" and stage == "rerank"
             and stages.count("rerank") == 2):
         status = "401 Unauthorized"
