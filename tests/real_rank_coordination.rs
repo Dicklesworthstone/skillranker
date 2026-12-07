@@ -601,6 +601,46 @@ fn stale_leader_superseded_cannot_overwrite_newer_cache_or_complete_lease() {
 }
 
 #[test]
+fn follower_recovers_after_the_owner_finishes_without_a_cache_pair() {
+    let f = Fixture::new(CONSENT);
+    f.claude_session("failed-leader", TASK);
+    let marker = f.root.join("failed-leader-wide");
+    let provider = Provider::start(
+        &f,
+        "failed-leader+write-on-wide",
+        &[marker.as_os_str(), "2".as_ref()],
+    );
+    let spawn = || {
+        OwnedRank(Some(
+            f.sr_command(&provider, &["--timeout-ms", "12000"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ))
+    };
+    let leader = spawn();
+    wait_for_marker(&marker);
+    let follower = spawn();
+    assert!(!leader.wait().status.success());
+    let result = follower.wait();
+    let json: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(result.status.success(), "{json}");
+    assert_eq!(json["decision"], "ranked");
+    assert_eq!(json["usage"]["http_attempts"], 2);
+    let cache = rusqlite::Connection::open(f.cache_dir().join("sr/cache.sqlite3")).unwrap();
+    let state: (i64, i64) = cache
+        .query_row(
+            "SELECT fencing_generation, is_completed FROM sr_coordination_leases",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state, (2, 1));
+    assert_eq!(stages(&provider.finish()), ["wide", "wide", "rerank"]);
+}
+
+#[test]
 fn completed_lease_with_absent_pair_reacquires_leadership_before_fresh_evaluation() {
     let f = Fixture::new(CONSENT);
     f.claude_session("expired-pair", TASK);

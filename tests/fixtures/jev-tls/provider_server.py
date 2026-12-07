@@ -18,6 +18,7 @@ Scenarios:
   retry-wide      like useful, but the first wide attempt is a 503 with
                   Retry-After: 0
   always-503      every attempt is a 503 with Retry-After: 0
+  failed-leader   delay and reject the first wide request, then answer normally
   unauthorized    every attempt is a 401
   unauthorized-variant-rerank  only the second rerank is a 401, after its wide answer
   foreign-variant-option  only the second wide answer chooses an invented handle
@@ -159,7 +160,8 @@ while True:
             handle.write("\nChanged while the provider answered.\n")
     if scenario == "late-rerank" and stage == "rerank":
         time.sleep(float(text))
-    if scenario == "slow-wide" and stage == "wide":
+    first_leader_fails = scenario == "failed-leader" and stages == ["wide"]
+    if (scenario == "slow-wide" and stage == "wide") or first_leader_fails:
         time.sleep(float(text))
     if scenario == "hold-wide" and stage == "wide":
         target.write_text("wide held\n")
@@ -169,7 +171,7 @@ while True:
     if scenario == "always-503" or (
             scenario == "retry-wide" and stages.count("wide") == 1 and stage == "wide"):
         status = "503 Service Unavailable"
-    elif scenario == "unauthorized" or (
+    elif first_leader_fails or scenario == "unauthorized" or (
             scenario == "unauthorized-variant-rerank" and stage == "rerank"
             and stages.count("rerank") == 2):
         status = "401 Unauthorized"

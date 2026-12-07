@@ -3915,39 +3915,42 @@ async fn rank_once(
     {
         let leases = dir.join(persistent::LEASES_FILE);
         let key = CoordinationKey::compute(&cache_key, &cache_ns, &wide_req_fp);
-        let acquired = persistent::acquire(invocation, cx, clock, &leases, key).await;
-        if matches!(acquired, Some(LeaseAcquisition::AlreadyCompleted)) {
-            cached = lookup_pair(&mut store);
-        }
-        let acquired = refresh_completed_lease(acquired, cached.is_some(), || {
-            persistent::force_reacquire(invocation, cx, &leases, key)
-        });
-        match acquired {
-            Some(LeaseAcquisition::Leading(leader)) => progress.lease = Some((leases, leader)),
-            Some(LeaseAcquisition::Following(follower)) => {
-                persistent::wait_for_leader(
-                    invocation,
-                    cx,
-                    clock,
-                    &leases,
-                    key,
-                    follower.lease_expires_at_unix_ms,
-                )
-                .await;
+        loop {
+            let acquired = persistent::acquire(invocation, cx, clock, &leases, key).await;
+            if matches!(acquired, Some(LeaseAcquisition::AlreadyCompleted)) {
                 cached = lookup_pair(&mut store);
-                // Take over only with a second left for our own evaluation.
-                // A shorter remainder means the leader is still the owner:
-                // do not acquire and send.
-                if cached.is_none()
-                    && clock.remaining_before_cleanup().as_millis() >= 1_000
-                    && let Some(LeaseAcquisition::Leading(leader)) =
-                        persistent::acquire(invocation, cx, clock, &leases, key).await
-                {
-                    progress.lease = Some((leases, leader));
-                }
-                deferred_to_leader = cached.is_none() && progress.lease.is_none();
             }
-            Some(LeaseAcquisition::AlreadyCompleted) | None => {}
+            match refresh_completed_lease(acquired, cached.is_some(), || {
+                persistent::force_reacquire(invocation, cx, &leases, key)
+            }) {
+                Some(LeaseAcquisition::Leading(leader)) => {
+                    progress.lease = Some((leases, leader));
+                    deferred_to_leader = false;
+                    break;
+                }
+                Some(LeaseAcquisition::Following(follower)) => {
+                    persistent::wait_for_leader(
+                        invocation,
+                        cx,
+                        clock,
+                        &leases,
+                        key,
+                        follower.lease_expires_at_unix_ms,
+                    )
+                    .await;
+                    cached = lookup_pair(&mut store);
+                    deferred_to_leader = cached.is_none();
+                    if !deferred_to_leader
+                        || cx.is_cancel_requested()
+                        || clock.remaining_before_cleanup().as_millis() < 1_000
+                    {
+                        break;
+                    }
+                    // The owner may have failed without publishing. Recheck
+                    // completion and the cache, or follow the next owner.
+                }
+                Some(LeaseAcquisition::AlreadyCompleted) | None => break,
+            }
         }
     }
     // Armed before any send. A run that fails after paying for an attempt unwinds
