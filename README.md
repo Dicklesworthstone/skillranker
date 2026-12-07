@@ -2582,6 +2582,11 @@ requires durable enforcement, so it withholds provider calls under `--no-persist
 while leaving local explicit resolution usable. Explicit case capture is
 incompatible with `--no-persist`.
 
+An exact response stays available offline when you evaluate another request in
+the same session. Returning to the earlier inputs, model, and endpoint can
+reuse the recorded wide and rerank answers until their original expiry.
+A wide-only abstention also remains available on its own.
+
 Local data uses platform directories, including `$XDG_DATA_HOME/sr` on Linux
 with `~/.local/share/sr` as the fallback. Database and cache files are owner-only.
 Raw transcripts and request bodies are not retained by default. Event metadata

@@ -757,6 +757,38 @@ fn why_not_preserves_evidence_up_to_the_failed_stage() {
 }
 
 #[test]
+fn distinct_evaluations_in_one_session_remain_available_offline() {
+    let f = Fixture::new(CONSENT);
+    f.claude_session("offline-history", TASK);
+    let ranked = Provider::start(&f, "useful", &[]);
+    let abstained = Provider::start(&f, "low-need", &[]);
+
+    for (provider, decision, expected_requests) in
+        [(&ranked, "ranked", 2), (&abstained, "abstain", 1)]
+    {
+        let out = f.sr_command(provider, &[]).output().unwrap();
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{doc}");
+        assert_eq!(doc["decision"], decision);
+        assert_eq!(doc["usage"]["requests"], expected_requests);
+    }
+
+    let ranked_port = ranked.port;
+    let abstained_port = abstained.port;
+    assert_eq!(stages(&ranked.finish()), ["wide", "rerank"]);
+    assert_eq!(stages(&abstained.finish()), ["wide"]);
+    for (port, decision) in [(ranked_port, "ranked"), (abstained_port, "abstain")] {
+        let out = f.sr_command_at(port, &["--offline"]).output().unwrap();
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{doc}");
+        assert_eq!(doc["decision"], decision);
+        assert_eq!(doc["usage"]["http_attempts"], 0);
+        assert_eq!(doc["cache"]["wide_hit"], true);
+        assert_eq!(doc["cache"]["rerank_hit"], decision == "ranked");
+    }
+}
+
+#[test]
 fn cache_only_misses_do_not_own_provider_work() {
     let f = Fixture::new(CONSENT);
     f.claude_session("read-only-consumers", TASK);

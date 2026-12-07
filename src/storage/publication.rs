@@ -23,9 +23,9 @@ impl CacheStore {
     /// lease in one transaction. `rerank=None` is only for a validated Wide
     /// outcome that needs no Rerank. Callers must not publish a partial failure.
     ///
-    /// A namespace retains at most one complete evaluation. Otherwise two Wide
-    /// fingerprints sharing a Rerank fingerprint could form a mixed pair even
-    /// when each writer commits atomically. Other namespaces are not replaced.
+    /// Each storage slot retains one complete evaluation. Rank supplies its
+    /// session-bound Wide request fingerprint as the slot, so publishing a
+    /// different request preserves earlier pairs through their original TTL.
     /// The combined response-byte cap equals the existing single-record cap,
     /// keeping transaction size within the cache's existing mutation allowance.
     ///

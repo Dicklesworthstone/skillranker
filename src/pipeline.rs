@@ -3593,7 +3593,7 @@ async fn rank_once(
     if let Some(leaf) = active_branch.and_then(|branch| branch.leaf_event_id.clone()) {
         cache_ns = cache_ns.with_leaf_event(leaf);
     }
-    let namespace = MemoryResponseCache::namespace_hash(&cache_key, &cache_ns);
+    let legacy_namespace = MemoryResponseCache::namespace_hash(&cache_key, &cache_ns);
 
     let candidate_ids: Vec<SkillId> = candidate_skills
         .iter()
@@ -3912,6 +3912,11 @@ async fn rank_once(
         None,
     );
 
+    // The wide fingerprint already binds the private session namespace, model,
+    // endpoint and exact request. Replace only this request's response pair so
+    // other still-fresh evaluations in the same session remain usable offline.
+    let evaluation_slot = *wide_req_fp.as_bytes();
+
     // An exact cached pair is served without a send. A cached wide answer is
     // used only when it needs no rerank, or when the rerank answer for its
     // shortlist is cached too: under an unpinned model alias a cached wide
@@ -3919,16 +3924,24 @@ async fn rank_once(
     let mut store = CacheSlot { store, lost: false };
     let lookup_pair = |store: &mut CacheSlot| -> Option<(Response, u64, Option<Response>)> {
         let now_unix_ms = wall_clock_ms();
-        let (bytes, age_ms) = persistent::lookup(
-            store,
-            invocation,
-            cx,
-            namespace,
-            RequestStage::Wide,
-            wide_req_fp,
-            active_model,
-            now_unix_ms,
-        )?;
+        // Older binaries stored one pair in the session namespace. Read either
+        // layout until those entries expire, always reading both stages from
+        // the slot that actually supplied the wide response.
+        let (pair_slot, (bytes, age_ms)) = [evaluation_slot, legacy_namespace]
+            .into_iter()
+            .find_map(|slot| {
+                let wide = persistent::lookup(
+                    store,
+                    invocation,
+                    cx,
+                    slot,
+                    RequestStage::Wide,
+                    wide_req_fp,
+                    active_model,
+                    now_unix_ms,
+                )?;
+                Some((slot, wide))
+            })?;
         let response = wide_builder.request().decode_response(&bytes).ok()?;
         let outcome = wide::evaluate(&wide_builder, &response, gate_threshold, sizes).ok()?;
         let mut rerank = None;
@@ -3955,7 +3968,7 @@ async fn rank_once(
                 store,
                 invocation,
                 cx,
-                namespace,
+                pair_slot,
                 RequestStage::Rerank,
                 rerank_fp,
                 active_model,
@@ -4341,7 +4354,15 @@ async fn rank_once(
     let shortlisted = match &wide_outcome.decision {
         WideDecision::LowNeed => {
             if let Some(wide) = pending_wide.take() {
-                publish_evaluation(&mut store, invocation, cx, namespace, wide, None, progress)?;
+                publish_evaluation(
+                    &mut store,
+                    invocation,
+                    cx,
+                    evaluation_slot,
+                    wide,
+                    None,
+                    progress,
+                )?;
             }
             progress.pending_ledger = prepare_ledger_record(
                 &gate,
@@ -4592,7 +4613,7 @@ async fn rank_once(
                 &mut store,
                 invocation,
                 cx,
-                namespace,
+                evaluation_slot,
                 wide,
                 Some(rerank_entry),
                 progress,
@@ -4604,7 +4625,7 @@ async fn rank_once(
                     &mut store,
                     invocation,
                     cx,
-                    namespace,
+                    evaluation_slot,
                     rerank_entry,
                     progress.lease.as_ref(),
                 )? {
