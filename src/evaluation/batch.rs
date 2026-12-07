@@ -141,6 +141,27 @@ pub struct BatchAccounting {
     pub output_tokens: u64,
 }
 
+impl BatchAccounting {
+    fn live(outcome: &LiveRankOutcome, attempts_per_case: usize) -> Self {
+        let (http_attempts, unknown_usage_attempts) = charged_attempts(outcome, attempts_per_case);
+        Self {
+            requests: outcome.requests,
+            http_attempts,
+            unknown_usage_attempts,
+            input_tokens: outcome.input_tokens,
+            output_tokens: outcome.output_tokens,
+        }
+    }
+
+    fn include(&mut self, other: &Self) {
+        self.requests += other.requests;
+        self.http_attempts += other.http_attempts;
+        self.unknown_usage_attempts += other.unknown_usage_attempts;
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+    }
+}
+
 /// Process memory and token use of a live batch, projected to a named
 /// workload. No price is attached: prices are separately versioned estimates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1272,6 +1293,18 @@ fn execute_live_frame_variants<L: BufRead>(
                 .is_some_and(|label| label.explicit_directive.is_some())
         })
         .count();
+    // Eligibility for the history comparison must not depend on how either
+    // ranking turned out. Keep unstarted eligible cases in the declared cohort.
+    let ablation_cohort: BTreeSet<CaseKey> = selected
+        .iter()
+        .filter(|record| {
+            judgments
+                .get(&record.key.case_id)
+                .is_some_and(|label| label.explicit_directive.is_none())
+                && has_history(by_key[&record.key])
+        })
+        .map(|record| record.key.clone())
+        .collect();
     let mut paired_baseline_accounting = BatchAccounting::default();
 
     let expires = clock
@@ -1467,7 +1500,9 @@ fn execute_live_frame_variants<L: BufRead>(
     // `None`: the second arm failed operationally.
     let mut ablations: BTreeMap<CaseKey, Option<Vec<String>>> = BTreeMap::new();
     let mut ablation_queue = Vec::new();
-    let (mut ablation_failures, mut ablation_skipped) = (0, 0);
+    let mut paired_usage = ContextAblationUsage::default();
+    let mut ablation_skipped = 0;
+    let mut ablation_preview_refused = 0;
     let mut stopped: Option<(String, ReportError)> = None;
     for mut record in admitted {
         let case = by_key[&record.key];
@@ -1507,20 +1542,14 @@ fn execute_live_frame_variants<L: BufRead>(
             continue;
         }
         let outcome = rank(case, None);
-        let (attempts, unknown_usage) = charged_attempts(&outcome, limits.attempts_per_case);
-        for accounting in [&mut run.accounting, &mut main] {
-            accounting.requests += outcome.requests;
-            accounting.http_attempts += attempts;
-            accounting.unknown_usage_attempts += unknown_usage;
-            accounting.input_tokens += outcome.input_tokens;
-            accounting.output_tokens += outcome.output_tokens;
-        }
+        let usage = BatchAccounting::live(&outcome, limits.attempts_per_case);
+        run.accounting.include(&usage);
+        main.include(&usage);
         if paired_kind.is_some() && judgments[&record.key.case_id].explicit_directive.is_none() {
-            paired_baseline_accounting.requests += outcome.requests;
-            paired_baseline_accounting.http_attempts += attempts;
-            paired_baseline_accounting.unknown_usage_attempts += unknown_usage;
-            paired_baseline_accounting.input_tokens += outcome.input_tokens;
-            paired_baseline_accounting.output_tokens += outcome.output_tokens;
+            paired_baseline_accounting.include(&usage);
+        }
+        if ablation_cohort.contains(&record.key) && !outcome.preview_refused {
+            ablation_queue.push((record.key.clone(), usage));
         }
         main_cases += usize::from(!outcome.preview_refused);
         // The request changed after its preview (for example a newly dirtied
@@ -1570,17 +1599,6 @@ fn execute_live_frame_variants<L: BufRead>(
         record.relevance_abstention = outcome.decision == "abstain";
         record.operational_failure = outcome.decision == "unavailable";
         record.suggested_skills = outcome.suggested_skills;
-        // The latest-request-only arm runs after every main ranking, on what
-        // budget remains: the primary evaluation always has priority.
-        let advisory = judgments
-            .get(&record.key.case_id)
-            .is_some_and(|label| label.explicit_directive.is_none());
-        if advisory
-            && !record.operational_failure
-            && let Some(ablated) = latest_request_only(case)
-        {
-            ablation_queue.push((record.key.clone(), ablated));
-        }
         executed.push(record);
     }
     // A prespecified intervention gets a dedicated paired arm after the
@@ -1631,7 +1649,7 @@ fn execute_live_frame_variants<L: BufRead>(
             }
         }
     }
-    for (key, ablated) in ablation_queue {
+    for (key, recent_usage) in ablation_queue {
         let fits = stopped.is_none()
             && run.accounting.http_attempts + limits.attempts_per_case <= limits.max_requests
             && clock.now().as_millis() < expires;
@@ -1639,14 +1657,11 @@ fn execute_live_frame_variants<L: BufRead>(
             ablation_skipped += 1;
             continue;
         }
+        let mut ablated = by_key[&key].clone();
+        ablated.context["events"] = Value::Array(Vec::new());
         let arm = rank(&ablated, None);
-        let (attempts, unknown_usage) = charged_attempts(&arm, limits.attempts_per_case);
-        let accounting = &mut run.accounting;
-        accounting.requests += arm.requests;
-        accounting.http_attempts += attempts;
-        accounting.unknown_usage_attempts += unknown_usage;
-        accounting.input_tokens += arm.input_tokens;
-        accounting.output_tokens += arm.output_tokens;
+        let usage = BatchAccounting::live(&arm, limits.attempts_per_case);
+        run.accounting.include(&usage);
         if let Some((kind, code)) = FATAL_LIVE_KINDS
             .iter()
             .find(|(kind, _)| arm.error_kind.as_deref() == Some(*kind))
@@ -1663,12 +1678,13 @@ fn execute_live_frame_variants<L: BufRead>(
                 },
             ));
         }
-        if arm.decision == "unavailable" {
-            // A failed second arm keeps its case in the ablation at loss 2.
-            ablation_failures += 1;
-            ablations.insert(key, None);
+        if arm.preview_refused {
+            ablation_preview_refused += 1;
         } else {
-            ablations.insert(key, Some(arm.suggested_skills));
+            paired_usage.recent_context.include(&recent_usage);
+            paired_usage.latest_request_only.include(&usage);
+            let suggestion = (arm.decision != "unavailable").then_some(arm.suggested_skills);
+            ablations.insert(key, suggestion);
         }
     }
     let kinds: Vec<_> = variant_rosters
@@ -1822,8 +1838,10 @@ fn execute_live_frame_variants<L: BufRead>(
         &executed,
         &judgments,
         &ablations,
-        ablation_failures,
+        ablation_cohort.len(),
         ablation_skipped,
+        ablation_preview_refused,
+        paired_usage,
     ));
     comparison
         .not_computed
@@ -2430,11 +2448,31 @@ fn compare_paired_intervention(
     }
 }
 
+/// Usage charged to each arm on the same pairs, including operational failures.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContextAblationUsage {
+    pub recent_context: BatchAccounting,
+    pub latest_request_only: BatchAccounting,
+}
+
 /// Recent context against the latest request alone. Only judged advisory
 /// cases whose context carries history run the second arm; single-turn cases
 /// would send the same request twice.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContextAblation {
+    /// Every selected, judged advisory case with removable history.
+    #[serde(default)]
+    pub cohort_cases: usize,
+    /// Eligible cases without two attempted rankings.
+    #[serde(default)]
+    pub unknown_cases: usize,
+    /// Latest-only minus recent-context mean loss, only on a complete cohort.
+    pub mean_loss_delta: Option<f64>,
+    /// Second arms withheld because their disclosure changed before sending.
+    #[serde(default)]
+    pub preview_refused: usize,
+    /// Matched usage over the same pairs as both scores. Older reports omit this field.
+    pub paired_usage: Option<ContextAblationUsage>,
     /// Cases whose second arm ran, answered or failed: the shared cohort.
     pub cases: usize,
     pub recent_context: PolicyScore,
@@ -2447,36 +2485,33 @@ pub struct ContextAblation {
     pub skipped_for_budget: usize,
 }
 
-/// The same case with its history removed: the latest request alone.
-/// `None` when there is no history to remove.
-fn latest_request_only(case: &LiveEvaluationCase) -> Option<LiveEvaluationCase> {
-    let events = case.context.get("events")?.as_array()?;
+/// Whether removing history would change this case's context.
+fn has_history(case: &LiveEvaluationCase) -> bool {
+    let Some(events) = case.context["events"].as_array() else {
+        return false;
+    };
     // The pipeline's own test for history: an event that is the current
     // request itself is not history, so a single-turn case whose only event
     // repeats it would send the same request twice.
     let current = case.context["current_request"]["event_id"].as_str();
-    let has_history = events.iter().any(|event| {
+    events.iter().any(|event| {
         let id = event["event_id"].as_str();
         id.is_none() || id != current
-    });
-    if !has_history {
-        return None;
-    }
-    let mut ablated = case.clone();
-    ablated.context["events"] = Value::Array(Vec::new());
-    Some(ablated)
+    })
 }
 
 fn context_ablation(
     executed: &[EvaluationCaseRecord],
     judgments: &BTreeMap<String, crate::evaluation::JudgedLabel>,
     ablations: &BTreeMap<CaseKey, Option<Vec<String>>>,
-    arm_failures: usize,
+    cohort_cases: usize,
     skipped_for_budget: usize,
+    preview_refused: usize,
+    paired_usage: ContextAblationUsage,
 ) -> ContextAblation {
     type Pair<'a> = (
         &'a crate::evaluation::JudgedLabel,
-        &'a [String],
+        Option<&'a [String]>,
         Option<&'a [String]>,
     );
     let pairs: Vec<Pair<'_>> = executed
@@ -2486,7 +2521,7 @@ fn context_ablation(
             let ablated = ablations.get(&record.key)?;
             (label.explicit_directive.is_none()).then_some((
                 label,
-                record.suggested_skills.as_slice(),
+                (!record.operational_failure).then_some(record.suggested_skills.as_slice()),
                 ablated.as_deref(),
             ))
         })
@@ -2495,7 +2530,7 @@ fn context_ablation(
         pairs
             .iter()
             .map(|&(label, recent, latest)| {
-                let list = if second { latest } else { Some(recent) };
+                let list = if second { latest } else { recent };
                 Pick {
                     label,
                     top: Ok(list.and_then(|list| list.first().cloned())),
@@ -2505,19 +2540,32 @@ fn context_ablation(
             })
             .collect::<Vec<_>>()
     };
+    let recent_context = score_picks(
+        "blend (recent context)",
+        "The production decision on the full supplied context, on attempted pairs.",
+        &arm(false),
+    );
+    let latest_request_only = score_picks(
+        "blend (latest request only)",
+        "The production decision with every history event removed, on attempted pairs.",
+        &arm(true),
+    );
+    let unknown_cases = cohort_cases - pairs.len();
+    let mean_loss_delta = latest_request_only
+        .mean_loss
+        .zip(recent_context.mean_loss)
+        .filter(|_| unknown_cases == 0)
+        .map(|(latest, recent)| latest - recent);
     ContextAblation {
         cases: pairs.len(),
-        recent_context: score_picks(
-            "blend (recent context)",
-            "The production decision on the full supplied context.",
-            &arm(false),
-        ),
-        latest_request_only: score_picks(
-            "blend (latest request only)",
-            "The production decision with every history event removed.",
-            &arm(true),
-        ),
-        arm_failures,
+        cohort_cases,
+        unknown_cases,
+        mean_loss_delta,
+        preview_refused,
+        paired_usage: Some(paired_usage),
+        arm_failures: latest_request_only.operational_failures,
+        recent_context,
+        latest_request_only,
         skipped_for_budget,
     }
 }

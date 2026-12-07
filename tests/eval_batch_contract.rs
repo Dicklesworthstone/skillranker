@@ -831,6 +831,11 @@ fn context_ablation_ranks_history_cases_twice_within_the_caps() {
     assert_eq!(report.run_status, skillranker::output::RunStatus::Complete);
     let ablation = report.baselines.unwrap().context_ablation.unwrap();
     assert_eq!((ablation.cases, ablation.skipped_for_budget), (1, 1));
+    assert_eq!((ablation.cohort_cases, ablation.unknown_cases), (2, 1));
+    assert_eq!(ablation.mean_loss_delta, None);
+    let usage = ablation.paired_usage.unwrap();
+    assert_eq!(usage.recent_context.http_attempts, 2);
+    assert_eq!(usage.latest_request_only.http_attempts, 2);
 }
 
 /// Run a live batch over `cases` with every case judged `s_alpha`-positive.
@@ -997,6 +1002,96 @@ fn history_case(
         "context": {"events": events, "current_request": current}
     }))
     .unwrap()
+}
+
+#[test]
+fn a_transient_baseline_failure_can_recover_under_latest_only_context() {
+    use skillranker::evaluation::batch::LiveRankOutcome;
+    let cases = vec![
+        history_case(
+            "hist",
+            json!([{"event_id": "e0"}]),
+            json!({"event_id": "e1"}),
+        ),
+        history_case("single", json!([]), json!({"event_id": "s"})),
+    ];
+    let report = live_run(cases, 100, |case| {
+        if !case.context["events"].as_array().unwrap().is_empty() {
+            LiveRankOutcome {
+                decision: "unavailable".into(),
+                error_kind: Some("network-failure".into()),
+                attempts_unknown: true,
+                ..LiveRankOutcome::default()
+            }
+        } else {
+            LiveRankOutcome {
+                decision: "ranked".into(),
+                suggested_skills: vec!["s_alpha".into()],
+                http_attempts: 1,
+                input_tokens: if case.key.case_id == "single" { 100 } else { 9 },
+                ..LiveRankOutcome::default()
+            }
+        }
+    });
+    assert_eq!(report.accounting.http_attempts, 6);
+    assert_eq!(report.accounting.input_tokens, 109);
+    let ablation = report.baselines.unwrap().context_ablation.unwrap();
+    assert_eq!(
+        (
+            ablation.cohort_cases,
+            ablation.cases,
+            ablation.unknown_cases
+        ),
+        (1, 1, 0)
+    );
+    assert_eq!(ablation.recent_context.operational_failures, 1);
+    assert_eq!(ablation.recent_context.mean_loss, Some(2.0));
+    assert_eq!(ablation.latest_request_only.mean_loss, Some(0.0));
+    assert_eq!(ablation.mean_loss_delta, Some(-2.0));
+    let usage = ablation.paired_usage.unwrap();
+    assert_eq!(usage.recent_context.unknown_usage_attempts, 4);
+    assert_eq!(usage.recent_context.http_attempts, 4);
+    assert_eq!(usage.latest_request_only.http_attempts, 1);
+    assert_eq!(usage.latest_request_only.input_tokens, 9);
+}
+
+#[test]
+fn withheld_second_arm_is_unknown_and_contributes_no_matched_cost() {
+    use skillranker::evaluation::batch::LiveRankOutcome;
+    let cases = vec![history_case(
+        "hist",
+        json!([{"event_id": "e0"}]),
+        json!({"event_id": "e1"}),
+    )];
+    let report = live_run(cases, 100, |case| {
+        if case.context["events"].as_array().unwrap().is_empty() {
+            LiveRankOutcome {
+                decision: "unavailable".into(),
+                preview_refused: true,
+                ..LiveRankOutcome::default()
+            }
+        } else {
+            LiveRankOutcome {
+                decision: "ranked".into(),
+                suggested_skills: vec!["s_alpha".into()],
+                http_attempts: 2,
+                ..LiveRankOutcome::default()
+            }
+        }
+    });
+    assert_eq!(report.accounting.http_attempts, 2);
+    let ablation = report.baselines.unwrap().context_ablation.unwrap();
+    assert_eq!((ablation.cohort_cases, ablation.unknown_cases), (1, 1));
+    assert_eq!(
+        (
+            ablation.cases,
+            ablation.arm_failures,
+            ablation.preview_refused
+        ),
+        (0, 0, 1)
+    );
+    assert_eq!(ablation.mean_loss_delta, None);
+    assert_eq!(ablation.paired_usage.unwrap(), Default::default());
 }
 
 #[test]
