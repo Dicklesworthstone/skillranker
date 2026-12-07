@@ -1731,19 +1731,34 @@ fn resolve_loaded_reference_aliases(roster: &ResolvedRoster, records: &mut [Load
     }
 }
 
-/// A completed lease is only an observation, not permission to refresh.
-/// Reacquisition may discover a rival that already became the new leader.
-/// Return that current disposition to the same follower path as an ordinary
-/// acquire; only an actual storage failure permits uncoordinated fallback.
-fn refresh_completed_lease(
+/// A completed lease may have a usable answer. If refresh is necessary, another
+/// owner can publish a complete pair before acquisition returns. Recheck under
+/// newly acquired leadership before authorizing fresh spend.
+fn resolve_cache_lease<T>(
     observed: Option<LeaseAcquisition>,
-    cache_hit: bool,
+    mut lookup_pair: impl FnMut() -> Option<T>,
     refresh: impl FnOnce() -> Option<LeaseAcquisition>,
-) -> Option<LeaseAcquisition> {
-    match observed {
-        Some(LeaseAcquisition::AlreadyCompleted) if !cache_hit => refresh(),
-        current => current,
-    }
+) -> (Option<LeaseAcquisition>, Option<T>) {
+    let current = match observed {
+        Some(LeaseAcquisition::AlreadyCompleted) => {
+            if let Some(pair) = lookup_pair() {
+                return (Some(LeaseAcquisition::AlreadyCompleted), Some(pair));
+            }
+            refresh()
+        }
+        other => other,
+    };
+    let pair = match &current {
+        // No earlier owner could have completed a first-generation lease.
+        // Keep the ordinary cold miss to its original cache lookup.
+        Some(LeaseAcquisition::Leading(leader))
+            if leader.fencing_generation > crate::cache::FencingGeneration::initial() =>
+        {
+            lookup_pair()
+        }
+        _ => None,
+    };
+    (current, pair)
 }
 
 async fn rank_once(
@@ -3995,12 +4010,13 @@ async fn rank_once(
         let key = CoordinationKey::compute(&cache_key, &cache_ns, &wide_req_fp);
         loop {
             let acquired = persistent::acquire(invocation, cx, clock, &leases, key).await;
-            if matches!(acquired, Some(LeaseAcquisition::AlreadyCompleted)) {
-                cached = lookup_pair(&mut store);
-            }
-            match refresh_completed_lease(acquired, cached.is_some(), || {
-                persistent::force_reacquire(invocation, cx, &leases, key)
-            }) {
+            let (disposition, pair) = resolve_cache_lease(
+                acquired,
+                || lookup_pair(&mut store),
+                || persistent::force_reacquire(invocation, cx, &leases, key),
+            );
+            cached = pair;
+            match disposition {
                 Some(LeaseAcquisition::Leading(leader)) => {
                     progress.lease = Some((leases, leader));
                     deferred_to_leader = false;

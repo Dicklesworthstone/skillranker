@@ -3,8 +3,11 @@
 //! zero-attempt deadlines, cache reuse and no-cache controls for the shared
 //! follower path are exercised by tests/real_rank_coordination.rs.
 
-use super::refresh_completed_lease;
-use crate::cache::{CoordinationKey, LeaderContext, LeaseAcquisition, PublishOutcome};
+use super::resolve_cache_lease;
+use crate::cache::{
+    CachedResponseEntry, CoordinationKey, LeaderContext, LeaseAcquisition, PublishOutcome,
+    RequestFingerprint, RequestStage,
+};
 use crate::limits::DurationMillis;
 use crate::runtime::{EntryClock, ProcessInvocation};
 use crate::storage::{CacheAccess, CacheLocation, CacheOpen, CacheStore, open_cache};
@@ -16,6 +19,10 @@ mod support;
 const KEY: CoordinationKey = CoordinationKey::from_bytes([47; 32]);
 
 fn fixture() -> (ProcessInvocation, Cx, CacheStore) {
+    fixture_in(support::private_store_dir("pipeline-completed-lease"))
+}
+
+fn fixture_in(directory: std::path::PathBuf) -> (ProcessInvocation, Cx, CacheStore) {
     let clock = EntryClock::capture_with(
         DurationMillis::new("test", 10_000, 30_000).unwrap(),
         DurationMillis::new("cleanup", 500, 30_000).unwrap(),
@@ -27,7 +34,7 @@ fn fixture() -> (ProcessInvocation, Cx, CacheStore) {
         &invocation,
         &cx,
         CacheAccess::Initialize,
-        CacheLocation::Directory(support::private_store_dir("pipeline-completed-lease")),
+        CacheLocation::Directory(directory),
     )
     .unwrap() else {
         panic!("qualified private cache unavailable");
@@ -69,11 +76,16 @@ fn a_rival_refresh_after_the_completed_observation_enters_the_shared_follower_pa
     assert_ne!(rival.owner_token, first.owner_token);
 
     let mut updated = None;
-    let disposition = refresh_completed_lease(Some(observed), false, || {
-        let (store, refreshed) = store.acquire_lease(&invocation, &cx, KEY, true).unwrap();
-        updated = Some(store);
-        Some(refreshed)
-    });
+    let (disposition, pair) = resolve_cache_lease(
+        Some(observed),
+        || None::<()>,
+        || {
+            let (store, refreshed) = store.acquire_lease(&invocation, &cx, KEY, true).unwrap();
+            updated = Some(store);
+            Some(refreshed)
+        },
+    );
+    assert!(pair.is_none());
     let Some(LeaseAcquisition::Following(follower)) = disposition else {
         panic!("a rival refresh must reach the same follower branch as an initial acquire");
     };
@@ -98,11 +110,16 @@ fn an_uncontended_completed_cache_miss_obtains_real_new_leadership() {
     let (invocation, cx, store) = fixture();
     let (store, observed, first) = observed_completion(store, &invocation, &cx);
     let mut updated = None;
-    let disposition = refresh_completed_lease(Some(observed), false, || {
-        let (store, refreshed) = store.acquire_lease(&invocation, &cx, KEY, true).unwrap();
-        updated = Some(store);
-        Some(refreshed)
-    });
+    let (disposition, pair) = resolve_cache_lease(
+        Some(observed),
+        || None::<()>,
+        || {
+            let (store, refreshed) = store.acquire_lease(&invocation, &cx, KEY, true).unwrap();
+            updated = Some(store);
+            Some(refreshed)
+        },
+    );
+    assert!(pair.is_none());
     let Some(LeaseAcquisition::Leading(current)) = disposition else {
         panic!("an uncontended refresh must remain eligible to send");
     };
@@ -120,9 +137,12 @@ fn an_uncontended_completed_cache_miss_obtains_real_new_leadership() {
 fn an_exact_cached_pair_does_not_reacquire_its_completed_lease() {
     let (invocation, cx, store) = fixture();
     let (store, observed, first) = observed_completion(store, &invocation, &cx);
-    let disposition = refresh_completed_lease(Some(observed), true, || {
-        panic!("an exact cached pair needs no new owner");
-    });
+    let (disposition, pair) = resolve_cache_lease(
+        Some(observed),
+        || Some(()),
+        || panic!("an exact cached pair needs no new owner"),
+    );
+    assert_eq!(pair, Some(()));
     assert!(matches!(
         disposition,
         Some(LeaseAcquisition::AlreadyCompleted)
@@ -137,8 +157,111 @@ fn an_exact_cached_pair_does_not_reacquire_its_completed_lease() {
 
 #[test]
 fn optional_coordination_failure_does_not_invent_an_active_leader() {
-    assert!(refresh_completed_lease(None, false, || panic!("no completed observation")).is_none());
-    assert!(
-        refresh_completed_lease(Some(LeaseAcquisition::AlreadyCompleted), false, || None).is_none()
+    let (disposition, pair) = resolve_cache_lease(None, || None::<()>, || panic!("no lease"));
+    assert!(disposition.is_none() && pair.is_none());
+    let (disposition, pair) = resolve_cache_lease(
+        Some(LeaseAcquisition::AlreadyCompleted),
+        || None::<()>,
+        || None,
     );
+    assert!(disposition.is_none() && pair.is_none());
+}
+
+#[test]
+fn a_first_generation_owner_keeps_the_initial_cache_miss() {
+    let (invocation, cx, store) = fixture();
+    let (_, first) = store.acquire_lease(&invocation, &cx, KEY, false).unwrap();
+    let (disposition, pair) = resolve_cache_lease::<()>(
+        Some(first),
+        || panic!("a first owner has no predecessor to recheck"),
+        || panic!("a first owner already holds its lease"),
+    );
+    assert!(matches!(disposition, Some(LeaseAcquisition::Leading(_))));
+    assert!(pair.is_none());
+    assert!(invocation.shutdown());
+}
+
+#[test]
+fn a_rival_pair_committed_between_miss_and_new_leadership_is_reused() {
+    let directory = support::private_store_dir("pipeline-rival-completed-pair");
+    let (invocation, cx, store) = fixture_in(directory.clone());
+    let (store, observed, _) = observed_completion(store, &invocation, &cx);
+    let slot = [51; 32];
+    let wide = RequestFingerprint::from_bytes([52; 32]);
+    let rerank = RequestFingerprint::from_bytes([53; 32]);
+    let mut lookups = 0;
+    let mut new_owner_store = None;
+
+    let (disposition, pair) = resolve_cache_lease(
+        Some(observed),
+        || {
+            lookups += 1;
+            let CacheOpen::Ready(reader) = open_cache(
+                &invocation,
+                &cx,
+                CacheAccess::ExistingOnly,
+                CacheLocation::Directory(directory.clone()),
+            )
+            .unwrap() else {
+                panic!("cache must exist");
+            };
+            let (reader, first) = reader
+                .response(&invocation, &cx, slot, RequestStage::Wide, wide)
+                .unwrap();
+            let first = first?;
+            let (_, second) = reader
+                .response(&invocation, &cx, slot, RequestStage::Rerank, rerank)
+                .unwrap();
+            Some((first.response_bytes, second?.response_bytes))
+        },
+        || {
+            // The first lookup missed. A rival reacquires and publishes both
+            // stages with its lease, all before our own refresh acquires.
+            let (store, rival) = store.acquire_lease(&invocation, &cx, KEY, true).unwrap();
+            let now = super::wall_clock_ms();
+            let entry = |stage, request_fingerprint, body: &[u8]| CachedResponseEntry {
+                stage,
+                request_fingerprint,
+                response_bytes: body.to_vec(),
+                received_at_unix_ms: now,
+                ttl_seconds: 600,
+                model: "jev-test".into(),
+                model_revision: None,
+                original_usage: crate::jev::codec::Usage {
+                    input_tokens: 1,
+                    output_tokens: 1,
+                },
+                attempt_id: None,
+            };
+            let store = store
+                .publish_evaluation(
+                    &invocation,
+                    &cx,
+                    slot,
+                    entry(RequestStage::Wide, wide, b"rival wide"),
+                    Some(entry(RequestStage::Rerank, rerank, b"rival rerank")),
+                    Some((directory.join(crate::storage::CACHE_FILE), leading(rival))),
+                )
+                .unwrap();
+            let (store, acquired) = store.acquire_lease(&invocation, &cx, KEY, true).unwrap();
+            new_owner_store = Some(store);
+            Some(acquired)
+        },
+    );
+    assert_eq!(
+        lookups, 2,
+        "refresh must check once on each side of acquisition"
+    );
+    assert_eq!(
+        pair,
+        Some((b"rival wide".to_vec(), b"rival rerank".to_vec()))
+    );
+    let owner = leading(disposition.unwrap());
+    assert_eq!(owner.fencing_generation.as_u64(), 3);
+    let (_, completion) = new_owner_store
+        .unwrap()
+        .complete_lease(&invocation, &cx, owner)
+        .unwrap();
+    assert_eq!(completion, PublishOutcome::Published);
+    assert!(invocation.shutdown());
 }
