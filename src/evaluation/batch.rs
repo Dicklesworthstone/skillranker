@@ -1247,7 +1247,7 @@ pub fn execute_live_frame_evaluation<L: BufRead>(
         cases,
         labels,
         sampling,
-        current_roster,
+        LiveRosters::Shared(current_roster),
         EvaluationVariants {
             rosters: &BTreeMap::new(),
             wire: false,
@@ -1282,7 +1282,7 @@ pub fn execute_live_frame_evaluation_with_roster_variants<L: BufRead>(
         cases,
         labels,
         sampling,
-        current_roster,
+        LiveRosters::Shared(current_roster),
         EvaluationVariants {
             rosters: variant_rosters,
             wire: true,
@@ -1353,7 +1353,7 @@ pub fn execute_live_frame_evaluation_with_ranking_experiment<L: BufRead>(
         cases,
         labels,
         sampling,
-        current_roster,
+        LiveRosters::Shared(current_roster),
         EvaluationVariants {
             rosters: variant_rosters,
             wire: true,
@@ -1368,11 +1368,38 @@ pub fn execute_live_frame_evaluation_with_ranking_experiment<L: BufRead>(
     )
 }
 
-struct EvaluationVariants<'a> {
-    rosters: &'a BTreeMap<VariantKind, BTreeSet<String>>,
-    wire: bool,
-    description_overlays: Option<&'a crate::experiments::DescriptionOverlays>,
-    ranking_experiment: Option<RankingExperiment>,
+/// A library fixture can supply a single inventory. The CLI looks up the
+/// inventory attached to each normalized session before admitting its labels.
+pub(crate) enum LiveRosters<'a> {
+    Shared(&'a BTreeSet<String>),
+    ByHarness(&'a BTreeMap<String, BTreeSet<String>>),
+}
+
+impl LiveRosters<'_> {
+    fn contains(&self, case: &LiveEvaluationCase, skill: &str) -> bool {
+        match self {
+            Self::Shared(ids) => ids.contains(skill),
+            Self::ByHarness(by_harness) => case.context["harness"]
+                .as_str()
+                .and_then(|id| by_harness.get(id))
+                .is_some_and(|ids| ids.contains(skill)),
+        }
+    }
+
+    fn strictly_extended_by(&self, variant: &BTreeSet<String>) -> bool {
+        let extends = |ids: &BTreeSet<String>| ids.len() < variant.len() && ids.is_subset(variant);
+        match self {
+            Self::Shared(ids) => extends(ids),
+            Self::ByHarness(by_harness) => by_harness.values().all(extends),
+        }
+    }
+}
+
+pub(crate) struct EvaluationVariants<'a> {
+    pub(crate) rosters: &'a BTreeMap<VariantKind, BTreeSet<String>>,
+    pub(crate) wire: bool,
+    pub(crate) description_overlays: Option<&'a crate::experiments::DescriptionOverlays>,
+    pub(crate) ranking_experiment: Option<RankingExperiment>,
 }
 
 impl EvaluationVariants<'_> {
@@ -1388,37 +1415,52 @@ fn execute_live_frame_variants<L: BufRead>(
     cases: Vec<LiveEvaluationCase>,
     labels: L,
     sampling: impl Into<FrameSelection>,
-    current_roster: &BTreeSet<String>,
+    current_roster: LiveRosters<'_>,
     variants: EvaluationVariants<'_>,
     limits: LiveBatchLimits,
     clock: &EntryClock,
     created_at_unix_ms: u64,
-    mut preflight: impl FnMut(&LiveEvaluationCase, Option<VariantKind>) -> Result<Option<Value>, String>,
-    mut rank: impl FnMut(&LiveEvaluationCase, Option<VariantKind>) -> LiveRankOutcome,
+    preflight: impl FnMut(&LiveEvaluationCase, Option<VariantKind>) -> Result<Option<Value>, String>,
+    rank: impl FnMut(&LiveEvaluationCase, Option<VariantKind>) -> LiveRankOutcome,
 ) -> Result<EvaluationBatchReport, EvaluationError> {
-    if variants.description_overlays.is_some() && variants.ranking_experiment.is_some() {
-        return Err(EvaluationError::InvalidField(
-            "description overlays and ranking experiments require separate paired runs".into(),
-        ));
+    let frame = prepare_live_frame(&cases, labels, sampling, created_at_unix_ms)?;
+    execute_prepared_live_frame(
+        frame,
+        current_roster,
+        variants,
+        limits,
+        clock,
+        preflight,
+        rank,
+    )
+}
+
+pub(crate) struct PreparedLiveFrame<'a> {
+    by_key: BTreeMap<&'a CaseKey, &'a LiveEvaluationCase>,
+    labels: Vec<crate::evaluation::JudgedLabel>,
+    judgments: BTreeMap<String, crate::evaluation::JudgedLabel>,
+    selected: Vec<EvaluationCaseRecord>,
+    manifest: Option<FrozenSampleManifest>,
+    source: Option<SampleManifestSource>,
+}
+
+impl<'a> PreparedLiveFrame<'a> {
+    /// Only these sessions can send a request. An unselected or unjudged row
+    /// must not introduce a new filesystem authority or invalidate the draw.
+    pub(crate) fn judged_cases(&self) -> impl Iterator<Item = &'a LiveEvaluationCase> + '_ {
+        self.selected
+            .iter()
+            .filter(move |row| self.judgments.contains_key(&row.key.case_id))
+            .map(move |row| self.by_key[&row.key])
     }
-    let paired_kind = variants.paired_kind();
-    let variant_rosters = variants.rosters;
-    if variant_rosters.iter().any(|(kind, ids)| {
-        !limits.robustness_variants
-            || !kind.is_roster_variant()
-            || !current_roster.is_subset(ids)
-            || ids.len() <= current_roster.len()
-    }) {
-        return Err(EvaluationError::InvalidField(
-            "roster variants require robustness and a strict superset of the baseline roster"
-                .into(),
-        ));
-    }
-    if limits.max_requests == 0 || limits.attempts_per_case == 0 || limits.max_runtime_ms == 0 {
-        return Err(EvaluationError::InvalidField(
-            "live batches need positive request, attempt and runtime caps".into(),
-        ));
-    }
+}
+
+pub(crate) fn prepare_live_frame<'a>(
+    cases: &'a [LiveEvaluationCase],
+    labels: impl BufRead,
+    sampling: impl Into<FrameSelection>,
+    created_at_unix_ms: u64,
+) -> Result<PreparedLiveFrame<'a>, EvaluationError> {
     let labels = parse_labels_streaming(labels)?;
     let judgments = resolve_label_revisions(&labels)?;
     let stub = |case: &LiveEvaluationCase| EvaluationCaseRecord {
@@ -1437,7 +1479,7 @@ fn execute_live_frame_variants<L: BufRead>(
     let stubs: Vec<EvaluationCaseRecord> = cases.iter().map(stub).collect();
     verify_split_isolation(&stubs)?;
     let mut by_key = BTreeMap::new();
-    for case in &cases {
+    for case in cases {
         if case.key.is_null() || by_key.insert(&case.key, case).is_some() {
             return Err(EvaluationError::CardinalityViolation(
                 "empty or duplicate live case key".into(),
@@ -1447,6 +1489,55 @@ fn execute_live_frame_variants<L: BufRead>(
     let sampling = sampling.into();
     let source = sampling.source();
     let (selected, manifest) = select_frame(stubs, &labels, sampling, created_at_unix_ms)?;
+    Ok(PreparedLiveFrame {
+        by_key,
+        labels,
+        judgments,
+        selected,
+        manifest,
+        source,
+    })
+}
+
+pub(crate) fn execute_prepared_live_frame(
+    frame: PreparedLiveFrame<'_>,
+    current_roster: LiveRosters<'_>,
+    variants: EvaluationVariants<'_>,
+    limits: LiveBatchLimits,
+    clock: &EntryClock,
+    mut preflight: impl FnMut(&LiveEvaluationCase, Option<VariantKind>) -> Result<Option<Value>, String>,
+    mut rank: impl FnMut(&LiveEvaluationCase, Option<VariantKind>) -> LiveRankOutcome,
+) -> Result<EvaluationBatchReport, EvaluationError> {
+    if variants.description_overlays.is_some() && variants.ranking_experiment.is_some() {
+        return Err(EvaluationError::InvalidField(
+            "description overlays and ranking experiments require separate paired runs".into(),
+        ));
+    }
+    let paired_kind = variants.paired_kind();
+    let variant_rosters = variants.rosters;
+    if variant_rosters.iter().any(|(kind, ids)| {
+        !limits.robustness_variants
+            || !kind.is_roster_variant()
+            || !current_roster.strictly_extended_by(ids)
+    }) {
+        return Err(EvaluationError::InvalidField(
+            "roster variants require robustness and a strict superset of the baseline roster"
+                .into(),
+        ));
+    }
+    if limits.max_requests == 0 || limits.attempts_per_case == 0 || limits.max_runtime_ms == 0 {
+        return Err(EvaluationError::InvalidField(
+            "live batches need positive request, attempt and runtime caps".into(),
+        ));
+    }
+    let PreparedLiveFrame {
+        by_key,
+        labels,
+        judgments,
+        selected,
+        manifest,
+        source,
+    } = frame;
     let requested_cases = selected.len();
     // Freeze the declared cohort before preflight, budget, or provider outcomes
     // can select a favorable subset. Off-roster and never-started arms remain
@@ -1505,7 +1596,7 @@ fn execute_live_frame_variants<L: BufRead>(
                 .acceptable_skills
                 .iter()
                 .chain(label.explicit_directive.as_ref())
-                .any(|skill| !current_roster.contains(skill))
+                .any(|skill| !current_roster.contains(by_key[&record.key], skill))
         });
         if judgment.is_none() {
             unjudged.push((record.key.clone(), record.split));

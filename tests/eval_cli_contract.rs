@@ -1605,8 +1605,7 @@ fn invalid_roster_variants_fail_before_any_provider_request() {
     }
 }
 
-#[test]
-fn automatic_live_evaluation_keeps_harness_specific_configured_inventory() {
+fn configured_eval_workspace() -> (PathBuf, Vec<String>) {
     let root = live_workspace();
     // These exist alongside Claude's distinct alpha/beta inventory.
     for name in ["gamma", "delta"] {
@@ -1638,6 +1637,12 @@ fn automatic_live_evaluation_keeps_harness_specific_configured_inventory() {
         .map(|record| record["skill_id"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(ids.len(), 2, "{listing}");
+    (root, ids)
+}
+
+#[test]
+fn automatic_live_evaluation_keeps_harness_specific_configured_inventory() {
+    let (root, ids) = configured_eval_workspace();
     let (cases, labels) = live_inputs(&root, &[("configured", &ids)]);
     let mut case: Value = serde_json::from_str(&fs::read_to_string(&cases).unwrap()).unwrap();
     // General normalized input; this is not a native Codex hook qualification.
@@ -1668,9 +1673,112 @@ fn automatic_live_evaluation_keeps_harness_specific_configured_inventory() {
     assert_eq!(report["completeness"]["cases_completed"], 1);
     assert_eq!(report["loss_summary"]["total_loss"], 0);
     assert_eq!(report["disclosure_preflight"]["cases_refused"], 0);
-    assert_eq!(
-        report["disclosure_preflight"]["roster_snapshots"],
-        serde_json::json!({})
+    assert!(report["disclosure_preflight"]["roster_snapshots"]["baseline"].is_string());
+}
+
+#[test]
+fn exported_native_manifests_authorize_live_evaluations_for_the_matching_harness() {
+    let (root, ids) = configured_eval_workspace();
+    let (cases, labels) = live_inputs(&root, &[("configured", &ids)]);
+    let mut case: Value = serde_json::from_str(&fs::read_to_string(&cases).unwrap()).unwrap();
+    for harness in ["codex", "pi_agent_rust"] {
+        let manifest = root.join(format!("{harness}-roster.json"));
+        let path = manifest.to_str().unwrap();
+        let export = run_sr(
+            &root,
+            &["roster", "--export-manifest", path, "--harness", harness],
+        );
+        assert!(export.status.success(), "{export:?}");
+        case["context"]["harness"] = serde_json::json!(harness);
+        let mut unjudged = case.clone();
+        unjudged["key"]["case_id"] = serde_json::json!("unjudged");
+        unjudged["key"]["family_id"] = serde_json::json!("unjudged-family");
+        unjudged["context"]["harness"] = serde_json::json!("claude_code");
+        write_jsonl(&root, "live-cases.jsonl", &[case.clone(), unjudged]);
+        let provider = LiveProvider::start(&root, "useful");
+        let args = [
+            "eval",
+            "--dataset",
+            &cases,
+            "--labels",
+            &labels,
+            "--online",
+            "--allow-network",
+            "--roster",
+            path,
+            "--max-requests",
+            "4",
+            "--json",
+        ];
+        let output = run_live(&root, provider.port, &args);
+        let served = provider.finish();
+        let report = json_report(&output);
+        assert_eq!(report["completeness"]["cases_completed"], 1, "{report}");
+        assert_eq!(served.len(), 2);
+        assert_eq!(served[0]["options"], 3);
+
+        case["context"]["harness"] = serde_json::json!("claude_code");
+        fs::write(&cases, format!("{case}\n")).unwrap();
+        let provider = LiveProvider::start(&root, "useful");
+        let output = run_live(&root, provider.port, &args);
+        assert!(provider.finish().is_empty());
+        assert_eq!(output.status.code(), Some(5), "{output:?}");
+    }
+}
+
+#[test]
+fn mixed_harness_batch_skips_labels_visible_only_in_another_harness() {
+    let (root, native) = configured_eval_workspace();
+    let claude: Vec<_> = roster_ids(&root)
+        .into_iter()
+        .filter(|id| !native.contains(id))
+        .collect();
+    assert_eq!(claude.len(), 2);
+    let (cases, labels) = live_inputs(
+        &root,
+        &[
+            ("claude", &claude),
+            ("codex", &native),
+            ("codex-off-roster", &claude),
+        ],
+    );
+    let mut rows: Vec<Value> = fs::read_to_string(&cases)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for case in &mut rows[1..] {
+        case["context"]["harness"] = serde_json::json!("codex");
+    }
+    write_jsonl(&root, "live-cases.jsonl", &rows);
+    let provider = LiveProvider::start(&root, "useful");
+    let output = run_live(
+        &root,
+        provider.port,
+        &[
+            "eval",
+            "--dataset",
+            &cases,
+            "--labels",
+            &labels,
+            "--online",
+            "--allow-network",
+            "--max-requests",
+            "12",
+            "--json",
+        ],
+    );
+    let served = provider.finish();
+    let report = json_report(&output);
+    assert_eq!(served.len(), 4, "{report}");
+    assert_eq!(report["completeness"]["cases_completed"], 2);
+    assert_eq!(report["loss_summary"]["not_estimable_cases"], 1);
+    let snapshots = &report["disclosure_preflight"]["roster_snapshots"];
+    assert!(snapshots["baseline/claude_code"].is_string());
+    assert!(snapshots["baseline/codex"].is_string());
+    assert_ne!(
+        snapshots["baseline/claude_code"],
+        snapshots["baseline/codex"]
     );
 }
 

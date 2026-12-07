@@ -645,7 +645,7 @@ fn rewind_to_a_retained_checkpoint_preserves_the_latest_compaction_summary() {
             "branch_summary",
             "intervening",
             Some("a"),
-            json!({"summary":"old branch summary"}),
+            json!({"fromId":"root","summary":"old branch summary"}),
         ),
         row(
             "custom",

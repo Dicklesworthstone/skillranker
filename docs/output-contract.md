@@ -206,10 +206,12 @@ bound separately to request bytes and the frozen physical inventory.
 these supplementary previews separately from main cases. Aggregate disclosure
 bytes/redactions include them. `roster_snapshots` maps `baseline` and supplied
 roster-arm names to frozen local inventory digests (identities, content and
-eligibility), with no file paths or skill text. An empty map means no physical
-snapshot evidence was supplied by a library caller, or automatic discovery was
-used without an explicit manifest or robustness arms. CLI wire arms freeze the
-baseline inventory even when it is discovered automatically. A refused roster preview increments its variant
+eligibility), with no file paths or skill text. The CLI freezes the inventory of
+each selected, judged harness, including automatically discovered inventories.
+Single-harness runs use the bare arm name. Mixed runs append the harness, for
+example `baseline/codex` and `baseline/claude_code`. An empty map means the
+caller supplied no physical snapshots or the selected cohort had no judged
+cases. A refused roster preview increments its variant
 `preflight_refused` and `not_run`, with no charged attempt or invented stage.
 These new counters default to zero in older schema-v1 reports.
 `--hostile-roster` selects operator-prespecified hostile descriptions in added

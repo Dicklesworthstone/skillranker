@@ -1755,6 +1755,14 @@ prompts, policy, runtime, and returned model identities/time ranges. Related
 sessions and task variants stay in one split. An unversioned Jev alias limits
 reproducibility even when the local sample and arithmetic replay exactly.
 
+Live evaluation checks each judged skill against the inventory of that case's
+normalized harness before sending a request. A mixed Claude and Codex frame
+can use automatic discovery for Claude and configured roots for Codex. To
+evaluate an explicitly selected Codex or Pi inventory, pass the file from
+`sr roster --export-manifest` as `sr eval --roster FILE`. The manifest must
+be authorized for every selected, judged harness. The disclosure report records
+the roster digest used by each.
+
 Robustness evaluation tests option-order permutations and opaque-ID renaming as
 exact local parsing/scoring invariants. `sr eval --online --robustness` ranks
 equivalent-whitespace, distracting-text, and hostile-instruction variants on the

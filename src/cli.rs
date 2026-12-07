@@ -13,6 +13,7 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
+mod eval_rosters;
 mod roster_manifest;
 
 const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--exclude-skill NAME_OR_ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--json] [--limit N] [--cursor TOKEN]\n       sr roster --snapshot FILE | --diff FILE\n       sr roster --export-manifest FILE --harness codex|pi_agent_rust [--include-skill NAME ...]\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S] | --sample-manifest FILE] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--complete-stages] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--min-split-cases N] [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr tui --live (--context FILE | --transcript FILE --harness NAME) [--offline | --allow-network] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
@@ -5288,21 +5289,6 @@ fn eval_live_command(
     let labels = std::io::BufReader::new(open_eval_input(labels_str, "labels")?);
     timely(clock)?;
     let baseline_manifest = eval_matches.get_one::<String>("roster").map(PathBuf::from);
-    let roster = resolve_workspace_roster_with_manifest(
-        clock,
-        &workspace,
-        home.as_deref(),
-        config.effective().roster_roots(),
-        crate::roster::Visibility::Verified {
-            contract_version: crate::pipeline::PROVISIONAL_CLAUDE_CONTRACT.into(),
-        },
-        baseline_manifest.as_deref(),
-    )?;
-    let current_roster: std::collections::BTreeSet<String> = roster
-        .skills()
-        .iter()
-        .flat_map(|skill| skill.bindings().iter().map(|b| b.id.as_str().to_owned()))
-        .collect();
     let description_overlays = eval_matches
         .get_one::<String>("description-overlay")
         .map(|path| {
@@ -5313,14 +5299,6 @@ fn eval_live_command(
             )?;
             let overlays =
                 crate::experiments::DescriptionOverlays::parse(&bytes).map_err(|error| {
-                    let kind = error.kind();
-                    (kind.exit_code() as u8, kind.as_str(), error.to_string())
-                })?;
-            // Validate the entire intervention against the authorized inventory
-            // before preflighting or sending any case. Each case revalidates it.
-            roster
-                .with_description_overlays(&overlays)
-                .map_err(|error| {
                     let kind = error.kind();
                     (kind.exit_code() as u8, kind.as_str(), error.to_string())
                 })?;
@@ -5336,29 +5314,7 @@ fn eval_live_command(
         None => None,
         Some(_) => return Err(invalid("Unknown ranking experiment")),
     };
-    let mut variant_manifests = std::collections::BTreeMap::new();
-    let mut variant_rosters = std::collections::BTreeMap::new();
-    let mut roster_digests = std::collections::BTreeMap::new();
-    if baseline_manifest.is_some()
-        || eval_matches.get_flag("robustness")
-        || description_overlays.is_some()
-        || ranking_experiment.is_some()
-    {
-        roster_digests.insert(None, crate::pipeline::evaluation_roster_digest(&roster));
-    }
-    if description_overlays.is_some() {
-        roster_digests.insert(
-            Some(crate::evaluation::batch::VariantKind::DescriptionOverlay),
-            crate::pipeline::evaluation_roster_digest(&roster),
-        );
-    }
-    if let Some(experiment) = ranking_experiment {
-        roster_digests.insert(
-            Some(experiment.variant_kind()),
-            crate::pipeline::evaluation_roster_digest(&roster),
-        );
-    }
-    for (flag, kind) in [
+    let variant_manifests = [
         (
             "decoy-roster",
             crate::evaluation::batch::VariantKind::DecoyRoster,
@@ -5371,39 +5327,33 @@ fn eval_live_command(
             "hostile-roster",
             crate::evaluation::batch::VariantKind::HostileDescriptionRoster,
         ),
-    ] {
-        if let Some(path) = eval_matches.get_one::<String>(flag) {
-            let path = PathBuf::from(path);
-            let varied = resolve_workspace_roster_with_manifest(
-                clock,
-                &workspace,
-                home.as_deref(),
-                config.effective().roster_roots(),
-                crate::roster::Visibility::Verified {
-                    contract_version: crate::pipeline::PROVISIONAL_CLAUDE_CONTRACT.into(),
-                },
-                Some(&path),
-            )?;
-            validate_eval_roster_variant(&roster, &varied, kind)?;
-            let ids = varied
-                .skills()
-                .iter()
-                .flat_map(|skill| skill.bindings().iter().map(|b| b.id.as_str().to_owned()))
-                .collect();
-            variant_manifests.insert(kind, path);
-            variant_rosters.insert(kind, ids);
-            roster_digests.insert(
-                Some(kind),
-                crate::pipeline::evaluation_roster_digest(&varied),
-            );
-        }
-    }
-    let per_case_ms = config.effective().timeout_ms();
+    ]
+    .into_iter()
+    .filter_map(|(flag, kind)| {
+        eval_matches
+            .get_one::<String>(flag)
+            .map(|path| (kind, PathBuf::from(path)))
+    })
+    .collect();
     let now_unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| {
             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
         });
+    let frame = crate::evaluation::batch::prepare_live_frame(&cases, labels, sampling, now_unix_ms)
+        .map_err(eval_error)?;
+    let rosters = eval_rosters::EvaluationRosters::resolve(
+        clock,
+        &workspace,
+        home.as_deref(),
+        config.effective().roster_roots(),
+        frame.judged_cases(),
+        baseline_manifest.as_deref(),
+        &variant_manifests,
+        description_overlays.as_ref(),
+        ranking_experiment,
+    )?;
+    let per_case_ms = config.effective().timeout_ms();
     let complete_stages = eval_matches.get_flag("complete-stages");
     let limits = crate::evaluation::batch::LiveBatchLimits {
         max_requests: max_requests as usize,
@@ -5467,104 +5417,79 @@ fn eval_live_command(
     let experiment_for = |variant| {
         ranking_experiment.filter(|experiment| variant == Some(experiment.variant_kind()))
     };
-    let mut report =
-        crate::evaluation::batch::execute_live_frame_evaluation_with_ranking_experiment(
-            cases,
-            labels,
-            sampling,
-            &current_roster,
-            &variant_rosters,
-            description_overlays.as_ref(),
+    let mut report = crate::evaluation::batch::execute_prepared_live_frame(
+        frame,
+        crate::evaluation::batch::LiveRosters::ByHarness(&rosters.ids),
+        crate::evaluation::batch::EvaluationVariants {
+            rosters: &rosters.variant_ids,
+            wire: true,
+            description_overlays: description_overlays.as_ref(),
             ranking_experiment,
-            limits,
-            clock,
-            now_unix_ms,
-            |case, variant| {
-                preview_live_case(
-                    clock,
-                    per_case_ms,
-                    case_args(case, variant, preview_gate),
-                    case,
-                    &previews,
-                    variant,
-                    roster_digests
-                        .get(&variant)
-                        .or_else(|| roster_digests.get(&None))
-                        .copied(),
-                    overlay_for(variant),
-                    experiment_for(variant),
-                    complete_stages,
-                )
-            },
-            |case, variant| {
-                // Only the previewed context is bound; an ablation arm or a
-                // robustness variant of the same case is a different request.
-                let context = serde_json::to_vec(&case.context).unwrap_or_default();
-                let expected = previews
-                    .borrow()
-                    .get(&(case.key.clone(), variant))
-                    .filter(|(previewed, _)| *previewed == context)
-                    .map(|(_, preview)| *preview)
-                    .or_else(|| {
-                        roster_digests
-                            .get(&variant)
-                            .or_else(|| roster_digests.get(&None))
-                            .copied()
-                            .map(crate::pipeline::WidePreview::Roster)
-                    });
-                let capture_primary = variant.is_none()
-                    && replay_archive
-                        .as_ref()
-                        .is_some_and(|archive| archive.wants_case(case));
-                let mut capture = crate::pipeline::EvaluationReplayCapture::default();
-                let outcome = rank_live_case(
-                    clock,
-                    per_case_ms,
-                    case_args(case, variant, gate),
-                    case,
-                    expected,
-                    variant.map_or(crate::jev::codec::WireVariant::Canonical, |kind| {
-                        kind.wire_variant()
-                    }),
-                    overlay_for(variant),
-                    experiment_for(variant),
-                    complete_stages,
-                    capture_primary.then_some(&mut capture),
-                );
-                if capture_primary
-                    && let Some(archive) = replay_archive.as_mut()
-                    && let Err(error) = archive.record(&case.key, capture)
-                {
-                    archive_error.get_or_insert(error);
-                }
-                outcome
-            },
-        )
-        .map_err(eval_error)?;
+        },
+        limits,
+        clock,
+        |case, variant| {
+            preview_live_case(
+                clock,
+                per_case_ms,
+                case_args(case, variant, preview_gate),
+                case,
+                &previews,
+                variant,
+                rosters.digest(case, variant),
+                overlay_for(variant),
+                experiment_for(variant),
+                complete_stages,
+            )
+        },
+        |case, variant| {
+            // Only the previewed context is bound; an ablation arm or a
+            // robustness variant of the same case is a different request.
+            let context = serde_json::to_vec(&case.context).unwrap_or_default();
+            let expected = previews
+                .borrow()
+                .get(&(case.key.clone(), variant))
+                .filter(|(previewed, _)| *previewed == context)
+                .map(|(_, preview)| *preview)
+                .or_else(|| {
+                    rosters
+                        .digest(case, variant)
+                        .map(crate::pipeline::WidePreview::Roster)
+                });
+            let capture_primary = variant.is_none()
+                && replay_archive
+                    .as_ref()
+                    .is_some_and(|archive| archive.wants_case(case));
+            let mut capture = crate::pipeline::EvaluationReplayCapture::default();
+            let outcome = rank_live_case(
+                clock,
+                per_case_ms,
+                case_args(case, variant, gate),
+                case,
+                expected,
+                variant.map_or(crate::jev::codec::WireVariant::Canonical, |kind| {
+                    kind.wire_variant()
+                }),
+                overlay_for(variant),
+                experiment_for(variant),
+                complete_stages,
+                capture_primary.then_some(&mut capture),
+            );
+            if capture_primary
+                && let Some(archive) = replay_archive.as_mut()
+                && let Err(error) = archive.record(&case.key, capture)
+            {
+                archive_error.get_or_insert(error);
+            }
+            outcome
+        },
+    )
+    .map_err(eval_error)?;
     if let Some(error) = archive_error {
         return Err(eval_error(error));
     }
     if let Some(preflight) = report.disclosure_preflight.as_mut() {
-        for (kind, digest) in &roster_digests {
-            let name = match kind {
-                None => "baseline",
-                Some(crate::evaluation::batch::VariantKind::DescriptionOverlay) => {
-                    "description-overlay"
-                }
-                Some(crate::evaluation::batch::VariantKind::MultiviewRetrieval) => "multiview",
-                Some(crate::evaluation::batch::VariantKind::PassageExcerpts) => "passages",
-                Some(crate::evaluation::batch::VariantKind::DecoyRoster) => "decoy-roster",
-                Some(crate::evaluation::batch::VariantKind::LookalikeRoster) => "lookalike-roster",
-                Some(crate::evaluation::batch::VariantKind::HostileDescriptionRoster) => {
-                    "hostile-description-roster"
-                }
-                Some(_) => continue,
-            };
-            preflight.roster_snapshots.insert(
-                name.into(),
-                blake3::Hash::from(*digest).to_hex().to_string(),
-            );
-        }
+        preflight.roster_snapshots = rosters.report_snapshots();
     }
     if let Some(archive) = replay_archive {
         publish_live_replay_archive(report, archive, eval_matches, clock)
@@ -7643,17 +7568,6 @@ fn resolve_workspace_roster(
     configured: &[crate::privacy::SkillRoot],
     visibility: crate::roster::Visibility,
 ) -> Result<crate::roster::resolution::ResolvedRoster, Failure> {
-    resolve_workspace_roster_with_manifest(clock, workspace, home, configured, visibility, None)
-}
-
-fn resolve_workspace_roster_with_manifest(
-    clock: &EntryClock,
-    workspace: &Path,
-    home: Option<&Path>,
-    configured: &[crate::privacy::SkillRoot],
-    visibility: crate::roster::Visibility,
-    manifest: Option<&Path>,
-) -> Result<crate::roster::resolution::ResolvedRoster, Failure> {
     let unusable = |message: &str| (5u8, "unusable-roster", message.to_owned());
     let runtime_failure = |error| {
         if matches!(error, crate::runtime::RuntimeError::Deadline(_)) {
@@ -7683,37 +7597,6 @@ fn resolve_workspace_roster_with_manifest(
                 }
                 _ => unusable("The documented skill roots could not be planned"),
             })?;
-            if let Some(path) = manifest {
-                let path = if path.is_absolute() {
-                    path.to_owned()
-                } else {
-                    workspace.join(path)
-                };
-                let bytes = crate::roster::import::read_roster_file(&path)
-                    .map_err(|_| unusable("The evaluation roster could not be read"))?;
-                return crate::roster::import::import_authorized(
-                    &bytes,
-                    &plan,
-                    &std::collections::BTreeMap::new(),
-                    &cx,
-                    clock,
-                )
-                .map_err(|error| {
-                    if matches!(
-                        error,
-                        crate::roster::import::ImportError::Deadline
-                            | crate::roster::import::ImportError::Cancelled
-                            | crate::roster::import::ImportError::Resolution(
-                                crate::roster::resolution::ResolutionError::Deadline
-                                    | crate::roster::resolution::ResolutionError::Cancelled
-                            )
-                    ) {
-                        (6u8, "timeout", "Local inspection deadline exceeded".into())
-                    } else {
-                        unusable("The evaluation roster could not be authorized")
-                    }
-                });
-            }
             crate::roster::resolution::resolve_claude_plan(
                 &plan,
                 &std::collections::BTreeMap::new(),
