@@ -1148,6 +1148,22 @@ pub fn execute_replay(
             );
         }
 
+        // A zero-weight capture deliberately skips the prior store. Its zero
+        // deltas are unused placeholders, not measured neutral priors. A policy
+        // that now needs those inputs can still establish abstention above,
+        // but cannot rank these candidates with the uncaptured snapshot.
+        if case.frozen_inputs.is_some() && profile.w_prior == 0.0 && w_prior > 0.0 {
+            return build_outcome(
+                (case, policy),
+                RunStatus::Partial,
+                GateStatus::NotEstablished,
+                &hist_decision_str,
+                None,
+                None,
+                Some("prior weighting was disabled at capture; ranking under this policy needs uncaptured prior evidence".into()),
+            );
+        }
+
         // Older cases retain weights but not the per-candidate adjustments.
         // A policy may inherit an active weight even if it only overrides K.
         // Eligibility above is independent of scoring, so an established

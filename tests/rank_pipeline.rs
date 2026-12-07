@@ -1649,7 +1649,7 @@ fn saved_learned_case_keeps_the_priors_used_before_inference() {
         CURRENT_PRIOR_POLICY_VERSION, PooledPriorCell, PriorSnapshot, SerializedPriorSnapshot,
         current_prior_delta, load_active_prior_snapshot, save_active_prior_snapshot,
     };
-    use skillranker::replay::ReplayCase;
+    use skillranker::replay::{ReplayCase, ReplayPolicy, execute_replay, execute_replay_comparison};
     use skillranker::roster::Visibility;
     use skillranker::roster::discovery::claude_code_plan;
     use skillranker::roster::resolution::resolve_claude_plan;
@@ -1826,10 +1826,10 @@ fn saved_learned_case_keeps_the_priors_used_before_inference() {
     };
     let doc = invocation
         .runtime()
-        .block_on(async { execute_pipeline(&invocation, &cx, args, Some(&transport)).await })
+        .block_on(async { execute_pipeline(&invocation, &cx, args.clone(), Some(&transport)).await })
         .unwrap();
     assert_eq!(doc.as_value()["decision"], "ranked");
-    let captured = ReplayCase::from_json_bytes(&fs::read(destination).unwrap()).unwrap();
+    let captured = ReplayCase::from_json_bytes(&fs::read(&destination).unwrap()).unwrap();
     let frozen = captured.frozen_inputs.as_ref().unwrap();
     assert_eq!(captured.local_evidence.scoring_profile.w_prior, 0.5);
     assert_eq!(frozen.prior_snapshot, Some(snapshot.to_serialized()));
@@ -1848,4 +1848,69 @@ fn saved_learned_case_keeps_the_priors_used_before_inference() {
         assert!(!encoded.contains("prior_snapshot"));
         assert!(!encoded.contains("outside_private_aggregate"));
     }
+
+    drop(requests);
+    assert!(invocation.shutdown());
+    let policy = ReplayPolicy {
+        w_prior: Some(0.2),
+        ..Default::default()
+    };
+    let reweighted = execute_replay(&captured, Some(&policy)).unwrap();
+    assert_eq!(reweighted.document.as_value()["run_status"], "complete");
+    assert_eq!(
+        reweighted.document.as_value()["recomputed"]["decision"],
+        "ranked"
+    );
+
+    // The same workspace still has live priors, but the ordinary default
+    // ranking never opened them. Its saved zeros cannot stand in for the
+    // snapshot a newly weighted ranking would have used.
+    fs::write(
+        args.workspace.join(".sr/config.toml"),
+        "[ranking]\nw_prior = 0.0\n",
+    )
+    .unwrap();
+    let unweighted_path = destination.with_file_name("unweighted.json");
+    let args = RankArgs {
+        save_case: Some(unweighted_path.clone()),
+        ..args
+    };
+    let fresh = ProcessInvocation::from_clock(test_clock()).unwrap();
+    let fresh_cx = fresh.request_cx().unwrap();
+    let transport = DynamicMockTransport::new(vec![Box::new(response), Box::new(response)]);
+    let doc = fresh
+        .runtime()
+        .block_on(async { execute_pipeline(&fresh, &fresh_cx, args, Some(&transport)).await })
+        .unwrap();
+    assert!(fresh.shutdown());
+    assert_eq!(doc.as_value()["decision"], "ranked");
+    let unweighted = ReplayCase::load_from_file(&unweighted_path).unwrap();
+    let frozen = unweighted.frozen_inputs.as_ref().unwrap();
+    assert!(frozen.prior_snapshot.is_none());
+    assert_eq!(frozen.numeric_inputs[0].prior_delta, 0.0);
+    let comparison = execute_replay_comparison(&unweighted, None, Some(&policy)).unwrap();
+    let value = comparison.document.as_value();
+    assert_eq!(value["run_status"], "partial");
+    assert_eq!(value["recomputed"]["decision"], "ranked");
+    assert!(value.get("comparison").is_none());
+    assert!(
+        value["replay_note"]
+            .as_str()
+            .unwrap()
+            .contains("uncaptured prior evidence")
+    );
+
+    let abstain = execute_replay(
+        &unweighted,
+        Some(&ReplayPolicy {
+            fit_threshold: Some(1.0),
+            ..policy
+        }),
+    )
+    .unwrap();
+    assert_eq!(abstain.document.as_value()["run_status"], "complete");
+    assert_eq!(
+        abstain.document.as_value()["recomputed"]["reason"],
+        "low-fit"
+    );
 }
