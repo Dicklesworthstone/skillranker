@@ -1444,20 +1444,23 @@ fn make_recomputed_abstain(case: &ReplayCase, reason: &str) -> Value {
             .as_ref()
             .and_then(FrozenReplayInputs::phase)
             .map_or(Value::Null, Value::from);
-        if reason != "low-need" {
-            recomputed["choice_confidence"] = case
-                .recorded_responses
-                .rerank
-                .as_ref()
-                .and_then(|r| r.stated_confidence)
-                .map_or(Value::Null, Value::from);
-            recomputed["none_probability"] = case
-                .recorded_responses
-                .rerank
-                .as_ref()
-                .and_then(|r| r.distribution.iter().find(|d| d.option_id == "__none__"))
-                .map_or(Value::Null, |d| Value::from(d.probability));
-        }
+        // Complete-stage evaluation can measure rerank after the production
+        // gate abstains. Retain those observed distribution fields regardless
+        // of the abstention reason; an unmeasured or unanswered stage stays
+        // null. Read the validated response, never the historical decision we
+        // are checking for parity.
+        recomputed["choice_confidence"] = case
+            .recorded_responses
+            .rerank
+            .as_ref()
+            .and_then(|r| r.stated_confidence)
+            .map_or(Value::Null, Value::from);
+        recomputed["none_probability"] = case
+            .recorded_responses
+            .rerank
+            .as_ref()
+            .and_then(|r| r.distribution.iter().find(|d| d.option_id == "__none__"))
+            .map_or(Value::Null, |d| Value::from(d.probability));
     }
 
     // The captured options can be only a prefiltered subset. Keep the declared

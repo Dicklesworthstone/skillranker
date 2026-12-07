@@ -19,12 +19,13 @@ use skillranker::learning::{
     CURRENT_PRIOR_POLICY_VERSION, ManagedRankingPolicy, PriorSnapshot, evaluate_case_loss,
 };
 use skillranker::limits::DurationMillis;
-use skillranker::output::RunStatus;
+use skillranker::output::{GateStatus, RunStatus};
 use skillranker::pipeline::{
     EvaluationInput, EvaluationReplayCapture, JevTransport, RankArgs, StageEvidence,
     execute_pipeline_with_context, execute_pipeline_with_context_and_capture,
 };
 use skillranker::privacy::{EffectFlags, NetworkConsent};
+use skillranker::replay::frozen::FrozenReplayInputs;
 use skillranker::replay::{ReplayPolicy, execute_replay};
 use skillranker::roster::LocalPath;
 use skillranker::runtime::{EntryClock, ProcessInvocation};
@@ -350,6 +351,9 @@ fn low_gate_measurement_is_opt_in_and_keeps_the_production_abstention() {
             assert!(result.requests[1].questions().contains_key(rerank::RERANK));
             assert_eq!(result.output["usage"]["input_tokens"], 200);
             assert_eq!(result.output["usage"]["output_tokens"], 20);
+        } else {
+            assert!(result.output["choice_confidence"].is_null());
+            assert!(result.output["none_probability"].is_null());
         }
     }
 }
@@ -381,6 +385,25 @@ fn real_low_gate_capture_supports_lower_gate_replay_and_calibration() {
     let baseline = execute_replay(&replay, None).unwrap();
     assert_eq!(baseline.recomputed_decision.as_deref(), Some("abstain"));
     assert_eq!(baseline.run_status, RunStatus::Complete);
+    assert_eq!(baseline.gate_status, GateStatus::Passed);
+    for field in ["choice_confidence", "none_probability"] {
+        assert!(result.output[field].is_number());
+        assert_eq!(
+            baseline.document.as_value()["recomputed"][field],
+            result.output[field]
+        );
+        // A digest is an integrity check, not a truth source. Resealing altered
+        // history must not make replay copy it instead of checking the answer.
+        let mut forged = replay.clone();
+        forged.historical_decision[field] = json!(0.35);
+        FrozenReplayInputs::seal(&mut forged).unwrap();
+        let checked = execute_replay(&forged, None).unwrap();
+        assert_eq!(checked.gate_status, GateStatus::Failed, "{field}");
+        assert_eq!(
+            checked.document.as_value()["recomputed"][field],
+            result.output[field]
+        );
+    }
     assert_stage_counts(baseline.document.as_value(), 2, 2);
     let lowered = ReplayPolicy {
         gate_threshold: Some(0.1),
@@ -443,6 +466,61 @@ fn real_low_gate_capture_supports_lower_gate_replay_and_calibration() {
 }
 
 #[test]
+fn ordinary_low_gate_capture_keeps_unmeasured_fields_null_and_replays_exactly() {
+    let result = run(
+        false,
+        0.2,
+        DetailedReply::Answer,
+        PROMPT,
+        true,
+        isolated_flags(),
+    );
+    assert_eq!(result.requests.len(), 1);
+    assert!(result.capture.error.is_none(), "{:?}", result.capture.error);
+    let replay = result.capture.replay.unwrap();
+    assert!(replay.recorded_responses.rerank.is_none());
+    let baseline = execute_replay(&replay, None).unwrap();
+    assert_eq!(baseline.gate_status, GateStatus::Passed);
+    assert_eq!(baseline.recomputed_decision.as_deref(), Some("abstain"));
+    assert_stage_counts(baseline.document.as_value(), 1, 1);
+    for field in ["choice_confidence", "none_probability"] {
+        assert!(baseline.document.as_value()["recomputed"][field].is_null());
+    }
+}
+
+#[test]
+fn a_raised_replay_gate_preserves_observed_fields_without_authorizing_a_suggestion() {
+    let result = run(
+        false,
+        0.8,
+        DetailedReply::Answer,
+        PROMPT,
+        true,
+        isolated_flags(),
+    );
+    assert_eq!(result.output["decision"], "ranked");
+    assert!(result.capture.error.is_none(), "{:?}", result.capture.error);
+    let replay = result.capture.replay.unwrap();
+    let raised = execute_replay(
+        &replay,
+        Some(&ReplayPolicy {
+            gate_threshold: Some(0.9),
+            ..ReplayPolicy::default()
+        }),
+    )
+    .unwrap();
+    assert_eq!(raised.run_status, RunStatus::Complete);
+    assert_eq!(raised.gate_status, GateStatus::NotEstablished);
+    let recomputed = &raised.document.as_value()["recomputed"];
+    assert_eq!(recomputed["decision"], "abstain");
+    assert_eq!(recomputed["reason"], "low-need");
+    assert_eq!(recomputed["skills"], json!([]));
+    for field in ["choice_confidence", "none_probability"] {
+        assert_eq!(recomputed[field], result.output[field]);
+    }
+}
+
+#[test]
 fn immediate_supplemental_failures_keep_the_gate_and_actual_attempt_cost() {
     for (detailed, expected_error) in [
         (DetailedReply::Authentication, "authentication"),
@@ -468,7 +546,12 @@ fn immediate_supplemental_failures_keep_the_gate_and_actual_attempt_cost() {
         assert!(stages[1].response_json.is_none());
         let baseline = execute_replay(&replay, None).unwrap();
         assert_eq!(baseline.run_status, RunStatus::Complete);
+        assert_eq!(baseline.gate_status, GateStatus::Passed);
         assert_eq!(baseline.recomputed_decision.as_deref(), Some("abstain"));
+        for field in ["choice_confidence", "none_probability"] {
+            assert!(result.output[field].is_null());
+            assert!(baseline.document.as_value()["recomputed"][field].is_null());
+        }
         assert_stage_counts(baseline.document.as_value(), 1, 1);
         assert_eq!(
             baseline.document.as_value()["input_completeness"]["stages"][1]["response"],
