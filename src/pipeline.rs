@@ -6584,18 +6584,17 @@ pub(crate) fn derive_request_event_id(context: &NormalizedContext) -> String {
     }
     hasher.update(b"\n");
 
-    let prior_events: &[NormalizedEvent] = match context.events.last() {
-        Some(last) if context.current_request.event_id.is_none() && last.event_id.is_none() => {
-            &context.events[..context.events.len().saturating_sub(1)]
-        }
-        Some(last)
-            if context.current_request.event_id.is_some()
-                && last.event_id == context.current_request.event_id =>
-        {
-            &context.events[..context.events.len().saturating_sub(1)]
-        }
-        _ => &context.events[..],
-    };
+    // Native transcripts may retain assistant or tool work after the selected
+    // user message. That continuation belongs to this turn and cannot change
+    // its feedback target. A pending hook prompt is the final user message.
+    let current = context.events.iter().rposition(|event| {
+        event.role == Role::User
+            && event.kind == crate::context::EventKind::Message
+            && event.event_id == context.current_request.event_id
+            && event.text == context.current_request.text
+    });
+    let prior_events: &[NormalizedEvent] =
+        &context.events[..current.unwrap_or(context.events.len())];
 
     let last_event_id = prior_events
         .iter()
@@ -6608,6 +6607,19 @@ pub(crate) fn derive_request_event_id(context: &NormalizedContext) -> String {
 
     let prior_count = prior_events.iter().filter(|e| e.event_id.is_some()).count();
     hasher.update(&prior_count.to_le_bytes());
+    if prior_count < prior_events.len() {
+        // Legacy transcripts can contain entire turns without UUIDs. Their
+        // position in the observed prefix distinguishes repeated prompts;
+        // delivering the same prefix again must still find the same event.
+        hasher.update(b"\nanonymous-history-v1\n");
+        let anonymous_count = (prior_events.len() - prior_count) as u64;
+        hasher.update(&anonymous_count.to_le_bytes());
+        for event in prior_events.iter().filter(|event| event.event_id.is_none()) {
+            if let Some(timestamp) = event.timestamp_unix_ms {
+                hasher.update(&timestamp.to_le_bytes());
+            }
+        }
+    }
     hasher.update(b"\n");
     hasher.update(context.current_request.text.as_str().as_bytes());
 

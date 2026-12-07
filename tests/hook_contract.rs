@@ -717,6 +717,50 @@ fn cli_errors_retain_exit_code() {
 }
 
 #[test]
+fn repeated_anonymous_turns_have_distinct_feedback_targets_and_stable_retries() {
+    let fixture = HookFixture::new();
+    let init = fixture.run_cli(&[
+        "ledger",
+        "init",
+        "--dir",
+        fixture.ledger_dir().to_str().unwrap(),
+    ]);
+    assert!(init.status.success());
+    let prompt = "Please use skill test-repair.";
+    let payload = serde_json::to_vec(&json!({
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": prompt,
+        "session_id": fixture.session_id,
+        "transcript_path": fixture.transcript_path(),
+        "cwd": fixture.workspace(),
+    }))
+    .unwrap();
+    let db =
+        rusqlite::Connection::open(fixture.ledger_dir().join(skillranker::storage::LEDGER_FILE))
+            .unwrap();
+    let mut history = Vec::new();
+    for turns in 1..=3 {
+        fixture.write_transcript(&history);
+        for _ in 0..2 {
+            let out = fixture.run_hook(&payload, &["--shadow"]);
+            assert!(out.status.success());
+            let rows: i64 = db
+                .query_row(
+                    "SELECT count(DISTINCT event_id) FROM ranking_events WHERE decision='explicit'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(rows, turns);
+        }
+        history.extend([
+            json!({"type":"user", "sessionId":fixture.session_id, "message":{"role":"user","content":prompt}}),
+            json!({"type":"assistant", "sessionId":fixture.session_id, "message":{"role":"assistant","content":"Done."}}),
+        ]);
+    }
+}
+
+#[test]
 fn shadow_hook_unique_events_across_turns_and_unix_timestamps() {
     let fixture = HookFixture::new();
 
