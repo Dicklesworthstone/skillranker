@@ -331,6 +331,11 @@ fn replay_renders_table_format() {
     assert_eq!(output.status.code(), Some(0));
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("ARTIFACT: REPLAY"));
+    assert!(text.contains("Offline, non-actionable. Evidence: recorded"));
+    assert!(text.contains("Historical: ranked"));
+    assert!(text.contains("Recomputed: ranked"));
+    assert_eq!(text.matches("1. rust-test-triage [s_triage]").count(), 2);
+    assert!(!text.contains("Comparison:"));
     assert!(text.contains("Run Status:  complete"));
     assert!(text.contains("Gate Status: not-established"));
 }
@@ -392,6 +397,24 @@ fn replay_with_policy_and_compare_policy() {
     let val: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(val["recomputed"]["decision"], "ranked");
     assert_eq!(val["comparison"]["decision"], "abstain");
+
+    let output = run_sr(
+        &root,
+        &[
+            "replay",
+            "case.json",
+            "--policy",
+            "baseline.json",
+            "--compare-policy",
+            "candidate.json",
+            "--table",
+        ],
+    );
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Recomputed: ranked"));
+    assert!(text.contains("Comparison: abstain (low-fit)"));
+    assert!(text.contains("Changed fields: decision, reason, skills"));
 }
 
 #[test]
@@ -476,6 +499,22 @@ fn replay_low_gate_lowering_without_rerank_reports_partial_and_not_established()
     assert!(val.get("recomputed").is_none());
     assert_eq!(val["completeness"]["stages_required"], 2);
     assert_eq!(val["completeness"]["stages_completed"], 1);
+
+    let output = run_sr(
+        &root,
+        &[
+            "replay",
+            "case.json",
+            "--policy",
+            "lower_gate_policy.json",
+            "--table",
+        ],
+    );
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Recomputed: unavailable evidence"));
+    assert!(text.contains("missing recorded rerank response"));
+    assert!(text.contains("Recorded stages: 1 of 2 required"));
 }
 
 #[test]

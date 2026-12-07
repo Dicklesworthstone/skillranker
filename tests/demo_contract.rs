@@ -207,12 +207,24 @@ fn offline_demo() {
 fn demo_table_rendering() {
     let f = DemoTestFixture::new();
 
-    for case in ["useful", "none", "explicit", "unavailable"] {
+    for (case, decision, detail) in [
+        (
+            "useful",
+            "ranked",
+            "1. rust-test-triage [s_01]  score 0.8889",
+        ),
+        ("none", "abstain", "no-shortlist-match"),
+        ("explicit", "explicit", "1. rust-test-triage [s_01]"),
+        ("unavailable", "unavailable", "credential-absent"),
+    ] {
         let out = f.run(&["demo", "--case", case, "--table"]);
         assert_eq!(out.status.code(), Some(0), "case: {case}");
         assert!(out.stderr.is_empty(), "case: {case}");
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains("ARTIFACT: DEMO"), "case: {case}");
+        assert!(text.contains("Offline, non-actionable. Evidence: synthetic"));
+        assert!(text.contains(&format!("Example: {decision}")), "{text}");
+        assert!(text.contains(detail), "{text}");
         assert!(text.contains("Run Status:  complete"), "case: {case}");
         assert!(text.contains("Gate Status: not-applicable"), "case: {case}");
     }

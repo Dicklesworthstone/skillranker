@@ -372,7 +372,85 @@ fn render_artifact_view(val: &Value) -> String {
     out.push_str("==================\n");
     out.push_str(&format!("Run Status:  {run_status}\n"));
     out.push_str(&format!("Gate Status: {gate_status}\n"));
+    if matches!(kind, "demo" | "replay") {
+        let origin = val["evidence_origin"].as_str().unwrap_or("unknown");
+        out.push_str(&format!("Offline, non-actionable. Evidence: {origin}\n"));
+        if kind == "demo" {
+            render_case_decision(&mut out, "Example", &val["historical"]);
+        } else {
+            render_case_decision(&mut out, "Historical", &val["historical"]);
+            render_case_decision(&mut out, "Recomputed", &val["recomputed"]);
+            if let Some(comparison) = val.get("comparison") {
+                render_case_decision(&mut out, "Comparison", comparison);
+            }
+            if let Some(changes) = val["comparison_changes"].as_array() {
+                let names: Vec<_> = changes
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(case_text)
+                    .collect();
+                let fields = if names.is_empty() {
+                    "none".to_string()
+                } else {
+                    names.join(", ")
+                };
+                out.push_str(&format!("Changed fields: {fields}\n"));
+            }
+            if let Some(note) = val["replay_note"].as_str() {
+                out.push_str(&format!("Replay note: {}\n", case_text(note)));
+            }
+            if run_status == "partial" {
+                let stages = &val["completeness"];
+                out.push_str(&format!(
+                    "Recorded stages: {} of {} required\n",
+                    stages["stages_completed"], stages["stages_required"]
+                ));
+            }
+        }
+    }
     out
+}
+
+// Captured prose and identifiers occupy a single terminal row, even when
+// the original file contained an escape sequence or an embedded newline.
+fn case_text(value: &str) -> String {
+    sanitize_terminal_text(value).replace('\n', " ")
+}
+
+fn render_case_decision(out: &mut String, label: &str, decision: &Value) {
+    let Some(kind) = decision["decision"].as_str() else {
+        out.push_str(&format!("\n{label}: unavailable evidence\n"));
+        return;
+    };
+    out.push_str(&format!("\n{label}: {}", case_text(kind)));
+    if let Some(reason) = decision["reason"]
+        .as_str()
+        .or_else(|| decision["error"]["kind"].as_str())
+    {
+        out.push_str(&format!(" ({})", case_text(reason)));
+    }
+    out.push('\n');
+    if let Some(message) = decision["error"]["message"].as_str() {
+        out.push_str(&format!("  {}\n", case_text(message)));
+    }
+    if let Some(skills) = decision["skills"].as_array() {
+        for skill in skills {
+            let rank = skill["rank"].as_u64().unwrap_or(0);
+            let id = case_text(skill["skill_id"].as_str().unwrap_or(""));
+            let name = case_text(skill["invocation_name"].as_str().unwrap_or(""));
+            out.push_str(&format!("  {rank}. {name} [{id}]"));
+            if let Some(score) = skill["rank_score"].as_f64() {
+                out.push_str(&format!("  score {score:.4}"));
+            }
+            if let Some(fit) = skill["fits"].as_f64() {
+                out.push_str(&format!("  fit {fit:.4}"));
+            }
+            if skill["manual_only"].as_bool() == Some(true) {
+                out.push_str("  user invocation only");
+            }
+            out.push('\n');
+        }
+    }
 }
 
 /// A stateless dry run: what would be sent, or the local result that sends
