@@ -393,6 +393,51 @@ fn selected_ids(report: &Value) -> Vec<String> {
 }
 
 #[test]
+fn sampled_eval_reuses_the_same_draw_when_provider_outcomes_change() {
+    let root = temp_root();
+    let (cases, labels) = uniform_frame(&root, 12);
+    let sample = |path: &str| {
+        json_report(&run_sr(
+            &root,
+            &[
+                "eval",
+                "--dataset",
+                path,
+                "--labels",
+                &labels,
+                "--sample-size",
+                "5",
+                "--seed",
+                "17",
+                "--json",
+            ],
+        ))
+    };
+    let before = sample(&cases);
+    let unavailable: Vec<Value> = fs::read_to_string(&cases)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            row["decision"] = serde_json::json!("unavailable");
+            row["suggested_skills"] = serde_json::json!([]);
+            row
+        })
+        .collect();
+    let after = sample(&write_jsonl(&root, "failed-frame.jsonl", &unavailable));
+    assert_eq!(
+        before["sample_manifest"]["frame_digest"],
+        after["sample_manifest"]["frame_digest"]
+    );
+    assert_eq!(
+        before["sample_manifest"]["selected_cases"],
+        after["sample_manifest"]["selected_cases"]
+    );
+    assert_eq!(before["loss_summary"]["total_loss"], 0);
+    assert_eq!(after["loss_summary"]["total_loss"], 10);
+}
+
+#[test]
 fn labeled_frame_scores_the_frozen_loss_and_keeps_unjudged_cases_visible() {
     let root = temp_root();
     let cases = write_jsonl(

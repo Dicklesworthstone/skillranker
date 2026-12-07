@@ -274,6 +274,122 @@ fn test_observable_stratum_classification_and_invariants() {
 }
 
 #[test]
+fn changing_observed_rankings_preserves_the_frozen_sampling_design() {
+    let frame: Vec<_> = (0..12)
+        .map(|index| {
+            make_test_case(
+                &format!("family-{index}"),
+                &format!("case-{index}"),
+                0,
+                EvaluationSplit::Holdout,
+                if index % 2 == 0 { 0 } else { 260 },
+                if index % 2 == 0 {
+                    None
+                } else {
+                    Some("history")
+                },
+                "ranked",
+                false,
+                false,
+            )
+        })
+        .collect();
+    let mut updated = frame.clone();
+    for (i, case) in updated.iter_mut().enumerate() {
+        case.decision = if i % 3 == 0 { "abstain" } else { "unavailable" }.into();
+        case.relevance_abstention = i % 3 == 0;
+        case.operational_failure = i % 3 == 1; // also exercise implicit unavailable
+        case.suggested_skills.clear();
+        case.gate_score = None;
+    }
+    let draw = |rows: &[EvaluationCaseRecord]| {
+        draw_stratified_sample(
+            rows,
+            EvaluationSplit::Holdout,
+            5,
+            &AllocationMethod::Proportional { min_floor: 1 },
+            RandomizationProvenance::OsRandom {
+                entropy_source: "test fixture".into(),
+                seed: 7,
+            },
+            "policy-prod-v1",
+            1,
+        )
+        .unwrap()
+    };
+    let manifest = draw(&frame);
+    assert_eq!(manifest, draw(&updated));
+    assert_eq!(manifest.strata["unknown:unknown"].population_size, 6);
+    assert_eq!(manifest.strata["overflow:complete"].population_size, 6);
+    let replayed = replay_manifest_sample(&manifest, &updated).unwrap();
+    assert_eq!(replayed.len(), 5);
+    assert!(replayed.iter().all(|case| case.decision != "ranked"));
+
+    // An input change remains detectable, even when the outcome is unchanged.
+    updated[0].prompt_summary = Some("newly supplied input".into());
+    assert!(matches!(
+        verify_manifest_against_frame(&manifest, &updated),
+        Err(EvaluationError::FrameDigestMismatch { .. })
+    ));
+}
+
+#[test]
+fn legacy_frame_digests_verify_only_under_matching_input_strata() {
+    // Historical v2 digests of these one-family frames.
+    for (roster_count, prompt, digest, compatible) in [
+        (
+            12,
+            Some("hello"),
+            "87a5f2cbd5c2fb99a5a21316b90d021eb8a27f76add8c33e7d5cb08c17a0f0d2",
+            true,
+        ),
+        (
+            0,
+            None,
+            "011cef077d64c8ab9719f941542edc5684ce792de7e55877629f5bcdfac47c80",
+            false,
+        ),
+    ] {
+        let frame = [make_test_case(
+            "fam-1",
+            "c1",
+            0,
+            EvaluationSplit::Holdout,
+            roster_count,
+            prompt,
+            "ranked",
+            false,
+            false,
+        )];
+        let mut manifest = draw_stratified_sample(
+            &frame,
+            EvaluationSplit::Holdout,
+            1,
+            &AllocationMethod::Proportional { min_floor: 1 },
+            RandomizationProvenance::Census,
+            "policy-prod-v1",
+            1,
+        )
+        .unwrap();
+        if !compatible {
+            // V2 put a successful run with no roster or prompt in this stratum.
+            let mut old_stratum = manifest.strata.remove("unknown:unknown").unwrap();
+            old_stratum.stratum_key = "normal:degraded".into();
+            manifest
+                .strata
+                .insert(old_stratum.stratum_key.clone(), old_stratum);
+            manifest.selected_cases[0].stratum_key = "normal:degraded".into();
+        }
+        manifest.frame_digest = digest.into();
+        manifest.manifest_id = format!("man-{}", &manifest.compute_manifest_digest()[..16]);
+        assert_eq!(
+            verify_manifest_against_frame(&manifest, &frame).is_ok(),
+            compatible
+        );
+    }
+}
+
+#[test]
 fn test_allocation_methods_and_floors() {
     let mut strata_sizes = BTreeMap::new();
     strata_sizes.insert("normal:complete".to_string(), 90);

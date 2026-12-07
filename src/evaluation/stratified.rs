@@ -64,7 +64,7 @@ impl ObservableStratum {
     /// Classify an evaluation case record into its observable stratum.
     #[must_use]
     pub fn classify(case: &EvaluationCaseRecord) -> Self {
-        let retrieval = if case.roster_skills.is_empty() && case.failed_operationally() {
+        let retrieval = if case.roster_skills.is_empty() {
             RetrievalProfile::Unknown
         } else if case.roster_skills.len() > 254 {
             RetrievalProfile::Overflow
@@ -76,7 +76,7 @@ impl ObservableStratum {
             Some(p) if !p.trim().is_empty() => InputQuality::Complete,
             Some(_) => InputQuality::Degraded,
             None => {
-                if case.failed_operationally() && case.roster_skills.is_empty() {
+                if case.roster_skills.is_empty() {
                     InputQuality::Unknown
                 } else {
                     InputQuality::Degraded
@@ -190,8 +190,19 @@ pub fn select_family_representatives(
 /// preventing silent replay against modified evaluation frames.
 #[must_use]
 pub fn compute_frame_digest(cases: &[EvaluationCaseRecord]) -> String {
+    frame_digest(cases, false)
+}
+
+// The previous format mixed the operational outcome into the digest. Use
+// its encoding only to recognize already frozen manifests that agree with
+// today's input-only strata, never to draw a new sample.
+fn frame_digest(cases: &[EvaluationCaseRecord], legacy_v2: bool) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"skillranker:evaluation:frame:v2\n");
+    hasher.update(if legacy_v2 {
+        b"skillranker:evaluation:frame:v2\n"
+    } else {
+        b"skillranker:evaluation:frame:v3\n"
+    });
 
     let mut sorted_cases: Vec<&EvaluationCaseRecord> = cases.iter().collect();
     sorted_cases.sort_by(|a, b| a.key.cmp(&b.key));
@@ -224,7 +235,9 @@ pub fn compute_frame_digest(cases: &[EvaluationCaseRecord]) -> String {
         hasher.update(&(stratum_key.len() as u64).to_le_bytes());
         hasher.update(stratum_key.as_bytes());
 
-        hasher.update(&[if c.failed_operationally() { 1 } else { 0 }]);
+        if legacy_v2 {
+            hasher.update(&[u8::from(c.failed_operationally())]);
+        }
     }
     hasher.finalize().to_hex().to_string()
 }
@@ -843,7 +856,9 @@ pub fn verify_manifest_against_frame(
     }
 
     let actual_frame_digest = compute_frame_digest(&reps);
-    if actual_frame_digest != manifest.frame_digest {
+    if actual_frame_digest != manifest.frame_digest
+        && frame_digest(&reps, true) != manifest.frame_digest
+    {
         return Err(EvaluationError::FrameDigestMismatch {
             expected: manifest.frame_digest.clone(),
             actual: actual_frame_digest,
