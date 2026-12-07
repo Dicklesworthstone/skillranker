@@ -4,7 +4,7 @@
 #![cfg(unix)]
 
 use serde_json::{Value, json};
-use skillranker::context::jsonl::parse_line;
+use skillranker::context::jsonl::{SkipKind, parse_line};
 use skillranker::context::pi::{PiError, PiSnapshot, parse_pi_transcript};
 use skillranker::context::tool::{SimpleSkillResolver, SkillMatch};
 use skillranker::context::{
@@ -171,6 +171,77 @@ fn unnamed_claude_results_remain_unnamed_until_matched_by_call_id() {
             } else {
                 assert_eq!(calls.len(), 1);
                 assert_eq!(calls[0].status, ToolStatus::Succeeded);
+            }
+        }
+    }
+}
+
+#[test]
+fn claude_single_tool_blocks_require_the_native_role_and_call_id() {
+    for (role, other, mut block, id) in [
+        (
+            "assistant",
+            "user",
+            json!({"type":"tool_use","id":"c","name":"Read"}),
+            "id",
+        ),
+        (
+            "user",
+            "assistant",
+            json!({"type":"tool_result","tool_use_id":"c","is_error":false}),
+            "tool_use_id",
+        ),
+    ] {
+        let row = |outer: &str, inner: &str, block: &Value| json!({"type":outer, "uuid":"e", "message":{"role":inner,"content":[block]}});
+        let parse = |row: Value| parse_line(&serde_json::to_vec(&row).unwrap());
+        assert!(parse(row(role, role, &block)).is_ok());
+        for (outer, inner) in [
+            (other, other),
+            (other, role),
+            (role, other),
+            (role, "invalid"),
+        ] {
+            assert_eq!(parse(row(outer, inner, &block)), Err(SkipKind::Corrupt));
+        }
+        block.as_object_mut().unwrap().remove(id);
+        assert_eq!(parse(row(role, role, &block)), Err(SkipKind::Corrupt));
+    }
+}
+
+#[test]
+fn explicit_claude_tool_name_aliases_must_agree_before_inheriting_a_call() {
+    for (role, block) in [
+        ("assistant", json!({"type":"tool_use","id":"c"})),
+        (
+            "user",
+            json!({"type":"tool_result","tool_use_id":"c","is_error":false}),
+        ),
+    ] {
+        for nested in [false, true] {
+            let parse = |names: Value| {
+                let mut record = block.clone();
+                record
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(names.as_object().unwrap().clone());
+                if nested {
+                    record = json!({"type":role, "message":{"role":role, "content":[record]}});
+                }
+                parse_line(&serde_json::to_vec(&record).unwrap())
+            };
+            for names in [
+                json!({"name":"Read","tool_name":"Skill"}),
+                json!({"name":null,"tool_name":"Read"}),
+                json!({"tool_name":["Read"]}),
+                json!({"name":""}),
+            ] {
+                assert_eq!(parse(names), Err(SkipKind::Corrupt));
+            }
+            for names in [
+                json!({"name":"Read","tool_name":"Read"}),
+                json!({"tool_name":"Read"}),
+            ] {
+                assert_eq!(parse(names).unwrap().tool.unwrap().name.as_str(), "Read");
             }
         }
     }

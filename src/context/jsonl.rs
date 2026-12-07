@@ -30,7 +30,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 // Identity validation and attribution changed: rebuild prior cursor state.
-pub const PARSER_VERSION: u32 = 5;
+pub const PARSER_VERSION: u32 = 6;
 
 /// Physical records and their logical expansion share a fixed event budget.
 /// A single record is never partially admitted or split across cursor commits.
@@ -1075,12 +1075,6 @@ pub(crate) fn project_native_events(
         if !matches!(block_type, "tool_use" | "tool_result") {
             continue;
         }
-        if !matches!(
-            (role, block_type),
-            (Role::Assistant, "tool_use") | (Role::User, "tool_result")
-        ) {
-            return Err(invalid);
-        }
         let parsed =
             parse_blocks(std::slice::from_ref(block), role, EventKind::Message).ok_or(invalid)?;
         let tool = parsed.tool.ok_or(invalid)?;
@@ -1405,7 +1399,7 @@ fn parse_native_content(
     ) {
         let call_id = native_identity(object, &["call_id", "tool_use_id", "id"], ToolCallId::new)?;
         let call_id = call_id?;
-        let name = string_field(object, &["name", "tool_name"]);
+        let name = native_tool_name(object)?;
         let text = string_field(object, &["text"]).unwrap_or("").to_owned();
         if default_kind == EventKind::ToolInvocation {
             let name = name?;
@@ -1475,13 +1469,23 @@ fn parse_native_content(
         match msg {
             Value::String(_) => (Some(msg), None),
             Value::Object(m) => {
-                let role_hint = match m.get("role").and_then(Value::as_str) {
-                    Some("user") => Some(Role::User),
-                    Some("assistant") => Some(Role::Assistant),
-                    Some("system") => Some(Role::System),
-                    Some("tool") => Some(Role::Tool),
-                    _ => None,
+                let role_hint = match m.get("role") {
+                    None => None,
+                    Some(value) => Some(match value.as_str()? {
+                        "user" => Role::User,
+                        "assistant" => Role::Assistant,
+                        "system" => Role::System,
+                        "tool" => Role::Tool,
+                        _ => return None,
+                    }),
                 };
+                if matches!(
+                    object.get("type").and_then(Value::as_str),
+                    Some("user" | "assistant" | "system")
+                ) && role_hint.is_some_and(|role| role != default_role)
+                {
+                    return None;
+                }
                 if let Some(c) = m.get("content") {
                     (Some(c), role_hint)
                 } else {
@@ -1538,13 +1542,21 @@ fn parse_blocks(
                 let part = block_obj.get("text").and_then(Value::as_str)?;
                 text_parts.push(part.to_owned());
             }
+            "tool_use" | "tool_result"
+                if !matches!(
+                    (default_role, block_type),
+                    (Role::Assistant, "tool_use") | (Role::User, "tool_result")
+                ) =>
+            {
+                return None;
+            }
             "tool_use" => {
-                let name = block_obj.get("name").and_then(Value::as_str)?;
+                let name = native_tool_name(block_obj)??;
                 let call_id = native_identity(
                     block_obj,
                     &["call_id", "tool_use_id", "id"],
                     ToolCallId::new,
-                )?;
+                )??;
                 let arguments = if let Some(input) = block_obj.get("input") {
                     match input {
                         Value::String(s) => Some(PrivateText::new(s.clone())),
@@ -1559,7 +1571,7 @@ fn parse_blocks(
                     None
                 };
                 tool_event = Some(ToolEvent {
-                    call_id,
+                    call_id: Some(call_id),
                     name: PrivateText::new(name),
                     status: ToolStatus::Attempted,
                     arguments,
@@ -1572,7 +1584,7 @@ fn parse_blocks(
                     block_obj,
                     &["call_id", "tool_use_id", "id"],
                     ToolCallId::new,
-                )?;
+                )??;
                 let status = match block_obj.get("is_error").and_then(Value::as_bool) {
                     Some(true) => ToolStatus::Failed,
                     Some(false) => ToolStatus::Succeeded,
@@ -1602,9 +1614,9 @@ fn parse_blocks(
                 } else {
                     None
                 };
-                let name = string_field(block_obj, &["name", "tool_name"]).unwrap_or("");
+                let name = native_tool_name(block_obj)?.unwrap_or("");
                 tool_event = Some(ToolEvent {
-                    call_id,
+                    call_id: Some(call_id),
                     name: PrivateText::new(name),
                     status,
                     arguments: None,
@@ -1653,25 +1665,41 @@ fn parse_blocks(
     })
 }
 
-/// Outer None rejects malformed/conflicting declarations; inner None is genuine
-/// absence. Null is an explicit absence and cannot mask a conflicting alias.
-fn native_identity<T: Eq>(
+/// Only a missing or null native name may inherit the invoked tool's identity.
+fn native_tool_name(object: &serde_json::Map<String, Value>) -> Option<Option<&str>> {
+    let name = native_text_identity(object, &["name", "tool_name"])?;
+    if name.is_some_and(|value| value.trim().is_empty()) {
+        return None;
+    }
+    Some(name)
+}
+
+fn native_identity<T>(
     object: &serde_json::Map<String, Value>,
     names: &[&str],
     construct: impl Fn(String) -> Result<T, IdentityError>,
 ) -> Option<Option<T>> {
-    let mut declared: Option<Option<T>> = None;
+    native_text_identity(object, names)?
+        .map(|value| construct(value.to_owned()))
+        .transpose()
+        .ok()
+}
+
+/// Outer None rejects malformed/conflicting declarations; inner None is genuine
+/// absence. Null is an explicit absence and cannot mask a conflicting alias.
+fn native_text_identity<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    names: &[&str],
+) -> Option<Option<&'a str>> {
+    let mut declared = None;
     for name in names {
         if let Some(value) = object.get(*name) {
             let parsed = if value.is_null() {
                 None
             } else {
-                Some(construct(value.as_str()?.to_owned()).ok()?)
+                Some(value.as_str()?)
             };
-            if declared
-                .as_ref()
-                .is_some_and(|previous| previous != &parsed)
-            {
+            if declared.is_some_and(|previous| previous != parsed) {
                 return None;
             }
             declared = Some(parsed);
