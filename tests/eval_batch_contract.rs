@@ -1241,7 +1241,7 @@ fn a_fatal_error_in_a_second_arm_stops_the_remaining_arms() {
 }
 
 #[test]
-fn the_harm_card_bounds_only_a_justified_sample_and_explains_zero() {
+fn relevance_loss_does_not_claim_a_binomial_or_paired_harm_bound() {
     use skillranker::evaluation::batch::{FrameSampling, execute_labeled_frame_evaluation};
     // `families` one-case families, `harmful` of them wrong; `sample` draws a
     // fresh OS-random probability sample of that many families.
@@ -1286,27 +1286,17 @@ fn the_harm_card_bounds_only_a_justified_sample_and_explains_zero() {
             .find(|q| q.name.starts_with("harmful_outcome_rate"))
             .unwrap()
     };
-    // An unsampled frame: cases are not independent draws, so no bound.
-    let card = explain(18, 0, None);
-    assert_eq!(card.name, "harmful_outcome_rate_observed");
-    assert_eq!(card.value, Some(0.0));
-    assert!(card.would_change.unwrap().contains("No 95% upper bound"));
-
-    // A fresh probability sample of 18 families, one case each: zero of 18 is
-    // bounded, recomputed rather than copied, with what would change it.
-    let card = explain(19, 0, Some(18));
-    assert_eq!(card.name, "harmful_outcome_rate_upper_95");
-    let expected = 1.0 - 0.05f64.powf(1.0 / 18.0);
-    assert!(
-        (card.value.unwrap() - expected).abs() < 1e-9,
-        "{:?}",
-        card.value
-    );
-    let change = card.would_change.unwrap();
-    assert!(
-        change.contains("Zero of 18") && change.contains("59"),
-        "{change}"
-    );
+    for sample in [None, Some(18)] {
+        // The stratified sample has one independently judged case per family
+        // and equal inclusion probabilities. Those facts establish neither
+        // an i.i.d. endpoint model nor harm caused by advice.
+        for (harmful, rate) in [(0, 0.0), (19, 1.0)] {
+            let card = explain(19, harmful, sample);
+            assert_eq!(card.name, "harmful_outcome_rate_observed");
+            assert_eq!(card.value, Some(rate));
+            assert!(card.would_change.unwrap().contains("controlled paired cohort"));
+        }
+    }
 }
 
 #[test]

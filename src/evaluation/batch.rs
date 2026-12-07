@@ -3230,27 +3230,17 @@ fn push_design_quantities(
     });
 }
 
-/// Harmful outcomes (loss 2: a wrong or needless suggestion, or an
-/// operational failure), with a 95% upper bound only where a binomial model
-/// is justified: a probability sample of families with equal inclusion
-/// probabilities and one attempted case per family. Otherwise cases share
-/// families and context and are not independent draws, so only the observed
-/// rate is reported (AGENTS: independent families alone do not justify an
-/// arbitrary binomial confidence claim).
+/// Loss 2 counts wrong suggestions and operational failures. A relevance
+/// frame does not predeclare an i.i.d. Bernoulli endpoint model, and its
+/// stratified draw samples families without replacement.
 fn harmful_outcome_card(report: &EvaluationBatchReport) -> Option<ExplainedQuantity> {
     let n = report.loss_summary.attempted_cases;
     if n == 0 {
         return None;
     }
-    let attempted = report.cases.iter().filter(|case| {
-        matches!(
-            case.status,
-            CaseExecutionStatus::Completed { loss: Some(_), .. }
-                | CaseExecutionStatus::OperationalFailure { loss: Some(_), .. }
-        )
-    });
-    let harmful = attempted
-        .clone()
+    let harmful = report
+        .cases
+        .iter()
         .filter(|case| {
             matches!(
                 case.status,
@@ -3259,66 +3249,17 @@ fn harmful_outcome_card(report: &EvaluationBatchReport) -> Option<ExplainedQuant
             )
         })
         .count();
-    let one_per_family = {
-        let mut families = BTreeSet::new();
-        attempted
-            .clone()
-            .all(|case| families.insert(case.family_id.clone()))
-    };
-    let equal_probability_sample = report.sample_manifest.as_ref().is_some_and(|manifest| {
-        let mut probabilities = manifest
-            .selected_cases
-            .iter()
-            .map(|entry| entry.inclusion_probability);
-        let first = probabilities.next().flatten();
-        manifest.design_status == DesignStatus::StratifiedProbabilitySample
-            && n == manifest.selected_cases.len()
-            && first.is_some()
-            && probabilities.all(|p| p.zip(first).is_some_and(|(p, f)| (p - f).abs() < 1e-12))
-    });
-    if !(equal_probability_sample && one_per_family) {
-        return Some(ExplainedQuantity {
-            name: "harmful_outcome_rate_observed".into(),
-            equation: "k / n over attempted cases; no confidence bound".to_owned(),
-            substituted: format!("{harmful} / {n}"),
-            value: Some(harmful as f64 / n as f64),
-            would_change: Some(
-                "No 95% upper bound is claimed: these cases are not independent draws under \
-                 a fully scored probability sample of families with equal inclusion probabilities and one \
-                 case per family. Evaluate such a sample to bound the harmful rate."
-                    .to_owned(),
-            ),
-        });
-    }
-    let upper =
-        crate::evaluation::numerics::clopper_pearson_one_sided_upper(harmful, n, 0.95).ok()?;
-    let (equation, substituted, would_change) = if harmful == 0 {
-        // The smallest n whose zero-event bound is below 5%.
-        let needed = ((0.05f64).ln() / (0.95f64).ln()).ceil() as usize;
-        (
-            "U = 1 - (1 - 0.95)^(1 / n) for zero harmful outcomes in n sampled families".to_owned(),
-            format!("1 - 0.05^(1 / {n})"),
-            format!(
-                "Zero of {n} still allows a harmful rate up to {upper:.4}; about {needed} \
-                 harm-free sampled families are needed before U falls below 0.05."
-            ),
-        )
-    } else {
-        (
-            "U = Beta(k + 1, n - k).ppf(0.95), the exact Clopper-Pearson upper bound".to_owned(),
-            format!("k = {harmful}, n = {n}"),
-            format!(
-                "U cannot fall below the observed rate {harmful} / {n}; it falls only as more \
-                 harm-free sampled families are added."
-            ),
-        )
-    };
     Some(ExplainedQuantity {
-        name: "harmful_outcome_rate_upper_95".into(),
-        equation,
-        substituted,
-        value: Some(upper),
-        would_change: Some(would_change),
+        name: "harmful_outcome_rate_observed".into(),
+        equation: "judged advisory cases with loss 2 / scored advisory cases".into(),
+        substituted: format!("{harmful} / {n}"),
+        value: Some(harmful as f64 / n as f64),
+        would_change: Some(
+            "The relevance frame supplies a descriptive rate. A confidence bound for new \
+             harm from advice requires a controlled paired cohort with a prespecified \
+             population, endpoint model and interval method."
+                .into(),
+        ),
     })
 }
 
