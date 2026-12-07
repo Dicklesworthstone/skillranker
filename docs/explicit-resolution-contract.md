@@ -27,7 +27,7 @@ If any explicit requirement cannot be resolved with certainty (e.g., it is missi
 ### Invariant 3: Multi-Channel Directive Sources
 Explicit requirements and exclusions are aggregated from:
 1. **CLI flags**: `--require-skill <name|id>` and `--exclude-skill <name|id>`.
-2. **Context envelope**: `context_skill_references` and `context_excluded_skills`.
+2. **Structured references** resolve by stable skill ID. A normalized envelope supplies them in `explicit_skill_references`. An unknown ID reports `missing` even when a skill has the same invocation name.
 3. **Prompt slash commands**: `/use-skill <target>`, `/require-skill <target>`, `/skill <target>`, `/exclude-skill <target>`, `/no-skill <target>`.
 4. **Natural language directives**:
    - Positive: `use skill <target>`, `require skill <target>`, `run skill <target>`, `invoke skill <target>`, `execute skill <target>`.

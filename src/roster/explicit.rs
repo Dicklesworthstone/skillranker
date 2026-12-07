@@ -538,30 +538,27 @@ pub(crate) fn resolve_with_unresolved_count(
     // Context references
     for id in &request.context_skill_references {
         if seen_positive.insert(id.as_str().to_string()) {
-            positive_targets.push(id.as_str().to_string());
+            positive_targets.push((id.as_str().to_owned(), Some(id)));
         }
     }
 
     // CLI required skills
     for req in &request.cli_required_skills {
         if seen_positive.insert(req.clone()) {
-            positive_targets.push(req.clone());
+            positive_targets.push((req.clone(), None));
         }
     }
 
     // Prompt positive directives
     for d in &prompt_directives {
         if d.kind == DirectiveKind::Require && seen_positive.insert(d.target.clone()) {
-            positive_targets.push(d.target.clone());
+            positive_targets.push((d.target.clone(), None));
         }
     }
 
     // 4. Collect negative targets (exclusions)
     let mut negative_targets = HashSet::new();
 
-    for id in &request.context_excluded_skills {
-        negative_targets.insert(id.as_str().to_string());
-    }
     for exc in &request.cli_excluded_skills {
         negative_targets.insert(exc.clone());
     }
@@ -581,28 +578,8 @@ pub(crate) fn resolve_with_unresolved_count(
         });
     }
 
-    // 6. Check for conflicting directives (target present in both positive and negative)
-    let mut unresolved = Vec::new();
-    for target in &positive_targets {
-        if negative_targets.contains(target) {
-            unresolved.push(UnresolvedRecord {
-                target: target.clone(),
-                reason: UnresolvedReason::ConflictingDirective,
-                diagnostic: format!(
-                    "conflicting positive and negative directives for skill '{target}'"
-                ),
-            });
-        }
-    }
-
-    // If conflicting directives found, immediately fail as Unavailable
-    if !unresolved.is_empty() {
-        return Ok(ExplicitResolutionResult::Unavailable { unresolved });
-    }
-
-    // 7. If no positive explicit requirements were specified, return NoneSpecified
-    let resolved_exclusions = resolve_exclusions(&negative_targets, roster);
-
+    let excluded_ids = request.context_excluded_skills.iter().cloned().collect();
+    let resolved_exclusions = resolve_exclusions(&negative_targets, &excluded_ids, roster);
     if positive_targets.is_empty() {
         return Ok(ExplicitResolutionResult::NoneSpecified {
             excluded_skills: resolved_exclusions,
@@ -613,10 +590,27 @@ pub(crate) fn resolve_with_unresolved_count(
     let mut resolved_skills = Vec::new();
     let mut resolved_ids = HashSet::new();
 
-    for target in positive_targets {
-        // Try resolution by SkillId first if it parses, otherwise by exact name
-        let exact_res = if let Ok(skill_id) = SkillId::new(target.clone()) {
-            match roster.exact_id(&skill_id) {
+    let mut unresolved = Vec::new();
+    for (target, structured_id) in positive_targets {
+        if (structured_id.is_none() && negative_targets.contains(&target))
+            || structured_id.is_some_and(|id| excluded_ids.contains(id))
+        {
+            unresolved.push(UnresolvedRecord {
+                target: target.clone(),
+                reason: UnresolvedReason::ConflictingDirective,
+                diagnostic: format!(
+                    "conflicting positive and negative directives for skill '{target}'"
+                ),
+            });
+            continue;
+        }
+
+        // A supplied stable ID cannot authorize a different binding just
+        // because its invocation name happens to spell the missing ID.
+        let exact_res = if let Some(id) = structured_id {
+            roster.exact_id(id)
+        } else if let Ok(id) = SkillId::new(target.as_str()) {
+            match roster.exact_id(&id) {
                 ExactResolution::Missing => roster.exact_name(&target),
                 other => other,
             }
@@ -706,11 +700,18 @@ pub(crate) fn resolve_with_unresolved_count(
 /// and invocation names even for ambiguous/unverified bindings, then exclude
 /// every binding of that physical skill so another alias cannot bypass it.
 /// ID syntax alone cannot distinguish an invocation name from an opaque ID.
-fn resolve_exclusions(targets: &HashSet<String>, roster: &ResolvedRoster) -> Vec<SkillId> {
+fn resolve_exclusions(
+    targets: &HashSet<String>,
+    ids: &BTreeSet<SkillId>,
+    roster: &ResolvedRoster,
+) -> Vec<SkillId> {
     let mut unmatched: HashSet<&str> = targets.iter().map(String::as_str).collect();
-    let mut excluded = BTreeSet::new();
+    let mut excluded = ids.clone();
     for skill in roster.skills() {
-        let mut matches = false;
+        let mut matches = skill
+            .bindings()
+            .iter()
+            .any(|binding| ids.contains(&binding.id));
         for binding in skill.bindings() {
             for key in [binding.id.as_str(), binding.invocation.as_str()] {
                 if targets.contains(key) {

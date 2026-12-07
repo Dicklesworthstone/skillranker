@@ -928,6 +928,19 @@ fn local_explicit_resolution() {
             )
         );
     }
+    // A typed exclusion has ID semantics even when its spelling is callable.
+    let request = ExplicitResolutionRequest {
+        context_excluded_skills: vec![SkillId::new("CaseSkill").unwrap()],
+        cli_required_skills: vec!["CaseSkill".into()],
+        ..Default::default()
+    };
+    let ExplicitResolutionResult::Resolved { skills, .. } =
+        resolve_explicit_requirements(&request, &roster).unwrap()
+    else {
+        panic!("unknown structured exclusion muted an unrelated callable name");
+    };
+    assert_eq!(skills[0].invocation.as_str(), "CaseSkill");
+
     // Excluding the uppercase name must not silently target its lowercase decoy.
     let request = ExplicitResolutionRequest {
         cli_required_skills: vec!["CaseSkill".into()],

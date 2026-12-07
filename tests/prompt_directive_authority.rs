@@ -154,13 +154,23 @@ impl Fixture {
     }
 
     fn run_with_events(&self, prompt: &str, events: &[Value], args: &[&str]) -> Output {
+        self.run_with_references(prompt, events, &[], args)
+    }
+
+    fn run_with_references(
+        &self,
+        prompt: &str,
+        events: &[Value],
+        references: &[&str],
+        args: &[&str],
+    ) -> Output {
         let context = json!({
             "schema_version": 1, "harness": "claude_code", "producer_id": "authority-test",
             "workspace_root": self.0.join("workspace"), "session_id": "session-1",
             "agent_id": null, "branch_id": null, "context_epoch": null,
             "current_request": {"event_id": "request-1", "text": prompt,
                 "attachments_omitted": false, "essential_attachment_missing": false},
-            "events": events, "explicit_skill_references": [], "supplied_loads": []
+            "events": events, "explicit_skill_references": references, "supplied_loads": []
         });
         std::fs::write(
             self.0.join("workspace/context.json"),
@@ -258,6 +268,54 @@ fn cli_resolves_one_binding_once_when_requested_by_name_and_opaque_id() {
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(value["error"]["kind"], "unresolved-explicit");
     }
+}
+
+#[test]
+fn imported_references_bind_only_by_id_and_every_failed_target_is_reported() {
+    let fixture = Fixture::new();
+    let args = ["--offline", "--no-persist"];
+    let by_name = success(fixture.run("/use-skill alpha", &args));
+    let id = by_name["skills"][0]["skill_id"].as_str().unwrap();
+    let by_id = success(fixture.run_with_references("Review the code.", &[], &[id], &args));
+    assert_eq!(by_id["skills"], by_name["skills"]);
+
+    // The missing ID spells a real invocation name. Even a same-spelling
+    // prompt directive cannot make that structured requirement resolve.
+    let out = fixture.run_with_references("/use-skill alpha", &[], &["alpha"], &args);
+    assert_eq!(out.status.code(), Some(5));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["unresolved"][0]["reference"], "alpha");
+    assert_eq!(doc["unresolved"][0]["reason"], "missing");
+
+    let out = fixture.run_with_references(
+        "Use skill beta; do not use skill beta; use skill absent.",
+        &[],
+        &["alpha"],
+        &args,
+    );
+    assert_eq!(out.status.code(), Some(5));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let failures: std::collections::BTreeMap<_, _> = doc["unresolved"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["reference"].as_str().unwrap(),
+                row["reason"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        failures,
+        [
+            ("alpha", "missing"),
+            ("beta", "conflicting-directive"),
+            ("absent", "missing")
+        ]
+        .into_iter()
+        .collect()
+    );
 }
 
 #[test]
