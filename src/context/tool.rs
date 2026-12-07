@@ -112,24 +112,25 @@ pub fn head_tail_truncate(text: &str, max_chars: usize) -> String {
     format!("{}{}{}", &text[..head_end], marker, &text[tail_start..])
 }
 
-/// Keep only allowlisted JSON argument values; every other value becomes
-/// `<omitted>`. Arguments that are not a JSON object are returned unchanged.
-/// Apply this to the original arguments, before redaction: redaction can
-/// rewrite quotes and escapes, and arguments that no longer parse as JSON
-/// would pass every field through.
+/// Keep scalar values and argument vectors from allowlisted fields. An opaque
+/// custom-tool input (for example, a complete patch) has no field identifying
+/// its disclosure category. Nested objects likewise contain undeclared fields.
+/// Apply this before redaction, which can rewrite JSON quotes and escapes.
 pub fn allowlist_tool_arguments(raw_args: &str) -> String {
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw_args) else {
-        return raw_args.to_owned();
+    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(raw_args) else {
+        return "<omitted>".into();
     };
-    let mut filtered = serde_json::Map::new();
-    for (k, v) in map {
-        if ALLOWLISTED_TOOL_ARGUMENT_KEYS.contains(&k.as_str()) {
-            filtered.insert(k, v);
-        } else {
-            filtered.insert(k, Value::String("<omitted>".to_string()));
+    for (key, value) in &mut map {
+        let scalar_or_vector = match value {
+            Value::Object(_) => false,
+            Value::Array(items) => items.iter().all(|item| !item.is_object() && !item.is_array()),
+            _ => true,
+        };
+        if !ALLOWLISTED_TOOL_ARGUMENT_KEYS.contains(&key.as_str()) || !scalar_or_vector {
+            *value = Value::String("<omitted>".into());
         }
     }
-    Value::Object(filtered).to_string()
+    Value::Object(map).to_string()
 }
 
 /// Summarize tool arguments by retaining only allowlisted JSON keys,

@@ -169,6 +169,38 @@ fn tool_arguments_are_allowlisted_before_redaction_can_break_their_json() {
 }
 
 #[test]
+fn provider_tool_summaries_withhold_opaque_and_structured_private_arguments() {
+    for arguments in [
+        "*** Begin Patch\n*** Add File: scratch\n+PRIVATE FILE BODY\n*** End Patch",
+        r#""PRIVATE FILE BODY""#,
+        r#"["PRIVATE FILE BODY"]"#,
+        r#"{"args":{"content":"PRIVATE FILE BODY"}}"#,
+        r#"{"command":["cat",{"text":"PRIVATE FILE BODY"}]}"#,
+        r#"{"path": "PRIVATE FILE BODY""#,
+    ] {
+        let mut context = make_test_context("Review the latest change", false);
+        let tool = context
+            .events
+            .iter_mut()
+            .find(|event| event.kind == EventKind::ToolInvocation)
+            .unwrap()
+            .tool
+            .as_mut()
+            .unwrap();
+        tool.name = PrivateText::new("apply_patch");
+        tool.arguments = Some(PrivateText::new(arguments));
+        let payload = render_context(&context, &RenderContextOptions::default()).unwrap();
+        let rendered = serde_json::to_string(&payload).unwrap();
+        assert!(!rendered.contains("PRIVATE FILE BODY"), "{rendered}");
+        assert!(rendered.contains("<omitted>"), "{rendered}");
+    }
+    assert_eq!(
+        skillranker::context::allowlist_tool_arguments(r#"{"command":["cargo","test"]}"#),
+        r#"{"command":["cargo","test"]}"#
+    );
+}
+
+#[test]
 fn disclosure_profiles() {
     let signals = make_test_signals();
     let loaded_refs = vec![RenderedLoadedReference {
