@@ -357,11 +357,15 @@ fn read_cases_streaming<R: BufRead>(mut reader: R) -> Result<Vec<ReplayCase>, Ev
 // wide answer cannot establish that rerank was unnecessary. Use the stricter
 // policy when comparing two policies over the same recorded evidence.
 fn required_stages(case: &ReplayCase, config: &BatchConfig) -> usize {
-    if case
-        .historical_decision
-        .get("decision")
-        .and_then(Value::as_str)
-        == Some("explicit")
+    // These replays reproduce an explicit resolution, a recorded terminal
+    // failure, or a proved local exclusion without evaluating a provider stage.
+    if matches!(
+        case.historical_decision["decision"].as_str(),
+        Some("explicit" | "unavailable")
+    ) || case
+        .frozen_inputs
+        .as_ref()
+        .is_some_and(|frozen| frozen.local_advisory_abstention(case))
     {
         return 0;
     }
@@ -505,6 +509,10 @@ pub fn execute_evaluation_batch<R: BufRead>(
                         if outcome.run_status == RunStatus::Complete
                             && outcome.recomputed_decision.is_some() =>
                     {
+                        if case.historical_decision["decision"] == "unavailable" {
+                            // Replaying terminal metadata supplies no provider answer.
+                            completeness.evidence_compatible = false;
+                        }
                         if let Some(comparison) = &mut replay_policy_comparison {
                             comparison.observe_pair(&case.case_id, outcome.document.as_value());
                         }

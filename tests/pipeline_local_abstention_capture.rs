@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use skillranker::config::ConfigSources;
 use skillranker::context::source::SourceOptions;
 use skillranker::effects::{EffectGate, Scope};
+use skillranker::evaluation::batch::{BatchConfig, execute_evaluation_batch};
 use skillranker::evaluation::calibration_replay::calibration_case_from_replay;
 use skillranker::evaluation::{CaseKey, EvaluationCaseRecord, EvaluationSplit, JudgedLabel};
 use skillranker::jev::OriginScopedCredential;
@@ -332,6 +333,23 @@ fn local_admission_preserves_complete_evidence_without_inventing_provider_answer
             let rerun = execute_replay(&replay, Some(&changed)).unwrap();
             assert_eq!(rerun.run_status, RunStatus::Complete);
             assert_eq!(rerun.recomputed_decision.as_deref(), Some("abstain"));
+            let batch = execute_evaluation_batch(
+                std::io::Cursor::new(serde_json::to_vec(&replay).unwrap()),
+                &BatchConfig {
+                    compare_policy: Some(changed),
+                    ..BatchConfig::default()
+                },
+                &EntryClock::capture().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(batch.run_status, RunStatus::Complete);
+            assert_eq!(batch.completeness.cases_completed, 1);
+            assert_eq!(batch.completeness.stages_required, 0);
+            assert_eq!(batch.completeness.stages_completed, 0);
+            let comparison = batch.replay_policy_comparison.unwrap();
+            assert_eq!(comparison.unchanged_recommendations, 1);
+            assert_eq!(comparison.unknown_cases, 0);
+            assert!(batch.loss_summary.mean_loss.is_none());
             let frozen = replay.frozen_inputs.as_ref().unwrap();
             assert_eq!(frozen.provider, "local");
             assert!(frozen.roster_complete);

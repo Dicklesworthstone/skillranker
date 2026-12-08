@@ -3133,6 +3133,24 @@ fn live_replay_archive_keeps_paid_failure_and_declares_unstarted_cases_missing()
     assert_eq!(replay.frozen_inputs.unwrap().stages.len(), 1);
 
     let policy = write_replay_policy(&root, "{}");
+    let unjudged = json_report(&run_sr(
+        &root,
+        &[
+            "eval",
+            "--dataset",
+            destination.to_str().unwrap(),
+            "--compare-policy",
+            policy.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!(unjudged["run_status"], "complete");
+    assert_eq!(unjudged["completeness"]["stages_required"], 0);
+    assert_eq!(unjudged["completeness"]["stages_completed"], 0);
+    assert_eq!(unjudged["completeness"]["evidence_compatible"], false);
+    assert_eq!(unjudged["cases"][0]["status"]["decision"], "unavailable");
+    assert_eq!(unjudged["replay_policy_comparison"]["unchanged_recommendations"], 1);
+    assert!(unjudged["loss_summary"]["mean_loss"].is_null());
     let compared = json_report(&run_sr(
         &root,
         &[
