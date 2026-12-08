@@ -422,6 +422,28 @@ size and all frame, family, inference-identity, temporal and missing-evidence
 checks. Preparation reports expose no validation or holdout loss and apply no
 policy.
 
+Calibration artifacts and reports optionally retain `inference_identity`, with
+`provider`, `requested_model`, and a `returned_models` map keyed by observed
+`wide` and `rerank` stages. Export obtains these values from validated frozen
+requests and responses. Unanswered stages remain absent; a local-only or
+pre-request failure cohort has no binding. Reports compute `inference_digest`
+from the exact binding in canonical stage order. Applying a report recomputes
+this digest from its identity instead of trusting the displayed digest.
+These identifiers may be aliases, and equality does not establish an immutable
+model revision or authenticate supplied evidence. Older calibration artifacts
+remain replayable without acquiring model provenance.
+
+A schema-2 monitor cohort accepts the same optional `inference_identity`,
+separately from its opaque `model_id` experiment label. Monitor-backed policy
+promotion requires complete, matching provider/requested/returned identities
+as well as matching scalar policies and learned priors. Missing or partial
+monitor bindings remain descriptive with `inference_status: "unmonitored"`
+and `promotion_blocked: true`, unless a retained alarm or invalidation supplies
+the more specific status. Existing unbound cohort digests and operation history
+are unchanged. Adding or changing the binding requires an explicit restart
+with fresh families and a fresh alpha allocation; it cannot rewrite an applied
+epoch. Previously recorded alarms and spent alpha remain retained.
+
 ## Stateless dry-run previews
 
 `sr rank --dry-run` emits a `kind: preview` artifact

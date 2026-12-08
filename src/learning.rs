@@ -689,11 +689,75 @@ pub struct PriorTrainingCaseBinding {
     pub family_id: String,
 }
 
+/// Observed inference identities retained from the frozen calibration cohort.
+/// Returned identifiers may still be mutable aliases; equality does not prove
+/// an immutable model revision or authenticate the supplied experiment.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CalibrationInferenceIdentity {
+    pub provider: String,
+    pub requested_model: String,
+    /// Only observed responses contribute an entry. Missing stages remain
+    /// absent rather than inheriting the requested alias or another stage.
+    pub returned_models: BTreeMap<String, String>,
+}
+
+impl CalibrationInferenceIdentity {
+    pub fn validate(&self) -> Result<(), LearningError> {
+        let valid_model = |model: &str| {
+            !model.trim().is_empty()
+                && model.len() <= crate::identity::MAX_ID_BYTES
+                && !model.chars().any(char::is_control)
+        };
+        if !matches!(self.provider.as_str(), "typesafe" | "cloudflare")
+            || !valid_model(&self.requested_model)
+            || self.returned_models.len() > 2
+            || self.returned_models.iter().any(|(stage, model)| {
+                !matches!(stage.as_str(), "wide" | "rerank") || !valid_model(model)
+            })
+        {
+            return Err(LearningError::MalformedInput(
+                "inference identity requires a supported provider, bounded requested model, and observed wide/rerank model identifiers".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Monitor-backed promotion needs model observations from both stages.
+    /// A partial capture remains useful evidence without completing this claim.
+    pub fn is_complete(&self) -> bool {
+        self.returned_models.contains_key("wide") && self.returned_models.contains_key("rerank")
+    }
+
+    /// Exact, length-framed identity with deterministic stage order. Aliases
+    /// are preserved verbatim; no requested identifier is treated as a reply.
+    pub fn digest(&self) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"sr.calibration.inference-identity.v1\0");
+        for field in [self.provider.as_str(), self.requested_model.as_str()]
+            .into_iter()
+            .chain(
+                self.returned_models
+                    .iter()
+                    .flat_map(|(stage, model)| [stage.as_str(), model.as_str()]),
+            )
+        {
+            hasher.update(&(field.len() as u64).to_le_bytes());
+            hasher.update(field.as_bytes());
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CalibrationArtifact {
     pub schema_version: u32,
     pub policy_version: String,
+    /// Older numeric artifacts remain replayable without model provenance,
+    /// but cannot establish compatibility with a bound prospective monitor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_identity: Option<CalibrationInferenceIdentity>,
     /// Schema v3 freezes the policy being replaced instead of implicitly
     /// comparing every subsequent calibration with the original defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -760,6 +824,10 @@ pub struct CalibrationReport {
     pub promotable: bool,
     pub revision_id: String,
     pub evaluation_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_identity: Option<CalibrationInferenceIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_digest: Option<String>,
     pub prior_as_of_unix_ms: u64,
     #[serde(default)]
     pub prior_training_evidence: PriorTrainingEvidence,
@@ -1256,6 +1324,9 @@ fn validate_calibration_inputs(
             "calibration requires a non-empty policy_version".into(),
         ));
     }
+    if let Some(identity) = &artifact.inference_identity {
+        identity.validate()?;
+    }
     if artifact.cases.len() > EVALUATION_CASE_RECORDS.max()
         || artifact.min_split_cases == 0
         || artifact.min_split_cases > EVALUATION_CASE_RECORDS.max()
@@ -1643,6 +1714,11 @@ fn calibrate_validated(
         promotable,
         revision_id,
         evaluation_digest,
+        inference_identity: artifact.inference_identity.clone(),
+        inference_digest: artifact
+            .inference_identity
+            .as_ref()
+            .map(CalibrationInferenceIdentity::digest),
         prior_as_of_unix_ms,
         prior_training_evidence,
         baseline_policy: baseline,
@@ -2186,6 +2262,15 @@ pub fn apply_calibrated_policy(
     validate_revision_id(&report.revision_id)?;
     report.baseline_policy.validate()?;
     report.selected_policy.validate()?;
+    if let Some(identity) = &report.inference_identity {
+        identity.validate()?;
+    }
+    // Recompute from the actual supplied binding, as with learned-prior
+    // digests below. A report's display digest cannot hide changed evidence.
+    report.inference_digest = report
+        .inference_identity
+        .as_ref()
+        .map(CalibrationInferenceIdentity::digest);
     if report.baseline_policy.w_prior > 0.0 && report.baseline_prior_snapshot.is_none() {
         return Err(LearningError::InsufficientCohort(
             "applying a learned baseline requires its frozen prior snapshot".into(),
@@ -2533,6 +2618,10 @@ pub struct MonitorCohort {
     pub policy_prior_digest: Option<String>,
     pub policy_version: String,
     pub model_id: String,
+    /// Explicit inference binding, separate from the experiment's opaque
+    /// model_id label. Missing historical bindings remain unestablished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_identity: Option<CalibrationInferenceIdentity>,
     pub population_id: String,
     pub schedule_id: String,
     pub adjudication_policy_id: String,
@@ -2566,6 +2655,9 @@ impl MonitorCohort {
         }
         self.baseline_policy.validate()?;
         self.policy.validate()?;
+        if let Some(identity) = &self.inference_identity {
+            identity.validate()?;
+        }
         for (policy, digest) in [
             (&self.baseline_policy, &self.baseline_prior_digest),
             (&self.policy, &self.policy_prior_digest),
@@ -2605,6 +2697,13 @@ impl MonitorCohort {
         ] {
             hasher.update(&(field.len() as u64).to_le_bytes());
             hasher.update(field.as_bytes());
+        }
+        if let Some(identity) = &self.inference_identity {
+            // Preserve the identity of existing unbound histories exactly.
+            // A newly declared binding adds a distinct, length-framed field.
+            let digest = identity.digest();
+            hasher.update(&(digest.len() as u64).to_le_bytes());
+            hasher.update(digest.as_bytes());
         }
         hasher.finalize().to_hex().to_string()
     }
@@ -2818,6 +2917,13 @@ impl MonitorLedgerState {
             "invalidated"
         } else if self.has_retained_alarm() {
             "alarmed"
+        } else if !self
+            .cohort
+            .as_ref()
+            .and_then(|cohort| cohort.inference_identity.as_ref())
+            .is_some_and(CalibrationInferenceIdentity::is_complete)
+        {
+            "unmonitored"
         } else if self.status == "active" {
             "active"
         } else {
@@ -2848,9 +2954,14 @@ impl MonitorLedgerState {
                 && cohort.policy == report.selected_policy
                 && cohort.baseline_prior_digest == report.baseline_prior_digest
                 && cohort.policy_prior_digest == report.selected_prior_digest
+                && report
+                    .inference_identity
+                    .as_ref()
+                    .is_some_and(CalibrationInferenceIdentity::is_complete)
+                && cohort.inference_identity == report.inference_identity
         }) {
             return Err(LearningError::NotPromotable(
-                "monitor cohort does not match the evaluated baseline, candidate policies, and learned-prior evidence; declare a fresh prospective cohort and alpha allocation".into(),
+                "monitor cohort does not match the evaluated baseline, candidate policies, learned-prior evidence, and observed inference identity; declare a fresh prospective cohort and alpha allocation".into(),
             ));
         }
         Ok(())

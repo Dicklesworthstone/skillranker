@@ -8,8 +8,8 @@ use super::{
 };
 use crate::learning::{
     CALIBRATION_INPUT_SCHEMA_VERSION, CURRENT_PRIOR_POLICY_VERSION, CalibrationArtifact,
-    CalibrationSplit, ManagedRankingPolicy, PriorJudgmentRecord, PriorSnapshot,
-    PriorTrainingCaseBinding, validate_calibration_artifact,
+    CalibrationInferenceIdentity, CalibrationSplit, ManagedRankingPolicy, PriorJudgmentRecord,
+    PriorSnapshot, PriorTrainingCaseBinding, validate_calibration_artifact,
 };
 use crate::limits::{EVALUATION_CASE_RECORDS, EVALUATION_DATASET_BYTES, EVALUATION_DATASET_DEPTH};
 use crate::replay::ReplayCase;
@@ -347,6 +347,15 @@ impl InferenceBaseline {
         }
         Ok(())
     }
+
+    fn into_identity(self) -> Option<CalibrationInferenceIdentity> {
+        self.request
+            .map(|(provider, requested_model)| CalibrationInferenceIdentity {
+                provider,
+                requested_model,
+                returned_models: self.returned_models,
+            })
+    }
 }
 
 /// Prepare the complete declared cohort without selecting a policy or scoring
@@ -551,6 +560,7 @@ pub fn prepare_calibration_export_with_options<C: BufRead, L: BufRead, R: BufRea
     let mut artifact = CalibrationArtifact {
         schema_version: CALIBRATION_INPUT_SCHEMA_VERSION,
         policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
+        inference_identity: inference.into_identity(),
         baseline_policy,
         baseline_prior_snapshot,
         min_split_cases,

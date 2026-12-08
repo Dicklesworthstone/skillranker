@@ -1529,6 +1529,15 @@ training, validation, and holdout splits with positive, no-match, and near-miss
 cases in each. Missing, duplicate, foreign, synthetic, or incompatible replay
 evidence is refused.
 
+Calibration exports retain `inference_identity`: the provider, requested model,
+and returned model identifiers actually observed for each stage. Calibration
+reports carry this binding and its canonical `inference_digest`. An unanswered
+stage contributes no returned identity; a cohort completed entirely before any
+provider request has no inference binding. Requested aliases and observed
+identifiers remain separate, and a mutable alias does not establish an immutable
+model revision. Older numeric artifacts still replay with model provenance
+unknown.
+
 The exported calibration artifact uses schema 4 and freezes the scalar baseline
 policy and configured shortlist size recorded by every replay. When ranking uses
 active learned priors, new `--save-case` captures also freeze the complete
@@ -2043,12 +2052,18 @@ the same retained history without writing state.
 The total false-alarm budget is allocated across monitors and restarts in advance.
 A restart does not replenish it. Schema-2 input binds each epoch to the endpoint,
 unit definition, rubric, frozen baseline, candidate policy, learned-prior evidence,
-model revision, population, schedule, and adjudication policy. Copy
+declared model label, observed inference identities, population, schedule, and
+adjudication policy. Copy
 `baseline_policy` and `selected_policy` from the calibration report into the
 cohort's `baseline_policy` and `policy`. For policies using learned priors, also
 copy `baseline_prior_digest` and `selected_prior_digest` into
 `baseline_prior_digest` and `policy_prior_digest`; omit absent digests. The report
 computes these identities from validated, canonical prior evidence.
+Copy the report's `inference_identity` into the cohort as well. Both stages must
+have observed returned identities for monitor-backed promotion, and the
+provider, requested model, and both returned identifiers must match. The
+cohort's `model_id` remains an experiment label; it cannot fill missing model
+evidence or substitute for this binding.
 
 For example, a new prospective monitor with an initial allocation of 0.03 and
 0.02 reserved for a later epoch starts with:
@@ -2076,6 +2091,14 @@ For example, a new prospective monitor with an initial allocation of 0.03 and
     },
     "policy_version": "ranking-v1",
     "model_id": "frozen-model-revision-1",
+    "inference_identity": {
+      "provider": "typesafe",
+      "requested_model": "jev-latest",
+      "returned_models": {
+        "wide": "observed-wide-model-1",
+        "rerank": "observed-rerank-model-1"
+      }
+    },
     "population_id": "prospective-task-population-1",
     "schedule_id": "frozen-family-schedule-1",
     "adjudication_policy_id": "deadline-and-adjudication-1"
@@ -2097,15 +2120,19 @@ Output retains the current epoch's arithmetic `status` and separately reports
 `inference_status`, `cohort_digest`, and `promotion_blocked`. An unresolved label
 correction gives `invalidated`; any retained alarm gives `alarmed` after a fresh
 restart. Legacy schema-1 histories remain readable and replayable, with
-`inference_status: "unmonitored"`, and cannot authorize a new promotion. To upgrade
-a retained legacy monitor, use schema 2, preserve its original unbound initial
-definition and all operations, and append a bound restart with fresh families
-and a fresh alpha allocation. Past observations never acquire new provenance.
+`inference_status: "unmonitored"`, and cannot authorize a new promotion.
+Schema-2 histories missing a complete `inference_identity` likewise remain
+descriptive and block promotion; their arithmetic status, retained alarms, and
+spent alpha remain visible. To upgrade a retained monitor, use schema 2,
+preserve its original initial definition and every operation, and append an
+explicitly bound restart with fresh families and a fresh alpha allocation.
+Adding model evidence to an already applied epoch is rejected. Past
+observations never acquire new provenance.
 
 An alarm blocks further policy promotion and recommends the frozen baseline or
 shadow mode. Historical alarms continue to block promotion after a restart.
 Promotion also requires the monitored baseline, candidate policy, and learned
-prior identities to match the calibration result being applied.
+prior and inference identities to match the calibration result being applied.
 Monitor updates and policy promotion share a lock, so promotion cannot pass a
 concurrent alarm. A durable registration receipt distinguishes a monitor that was
 never enabled from one whose retained state was lost; missing registered state,

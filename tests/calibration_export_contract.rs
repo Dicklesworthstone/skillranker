@@ -357,7 +357,16 @@ fn calibration_export_requires_compatible_inference_across_the_cohort() {
         *answer = answer.replace("jev-latest", "rerank-001");
         reseal(replay);
     }
-    prepare(&routed).unwrap();
+    let prepared = prepare(&routed).unwrap();
+    let identity = prepared.artifact.inference_identity.as_ref().unwrap();
+    assert_eq!(identity.provider, "typesafe");
+    assert_eq!(identity.requested_model, "jev-latest");
+    assert_eq!(identity.returned_models["wide"], "jev-latest");
+    assert_eq!(identity.returned_models["rerank"], "rerank-001");
+    assert!(identity.is_complete());
+    let report = run_calibration_from_bytes(&prepared.encoded_artifact().unwrap()).unwrap();
+    assert_eq!(report.inference_identity.as_ref(), Some(identity));
+    assert_eq!(report.inference_digest, Some(identity.digest()));
     let replay = &mut routed.replays[4];
     let answer = replay.frozen_inputs.as_mut().unwrap().stages[1]
         .response_json
@@ -372,6 +381,96 @@ fn calibration_export_requires_compatible_inference_across_the_cohort() {
             .to_string()
             .contains("mixes returned models")
     );
+}
+
+#[test]
+fn calibration_inference_identity_preserves_missing_stage_observations() {
+    for scenario in [
+        "local",
+        "pre-request-failure",
+        "unanswered-wide",
+        "wide-only-failure",
+    ] {
+        let mut cohort = prejudged_low_gate_cohort();
+        for replay in &mut cohort.replays {
+            if scenario == "local" {
+                local_admission_abstention(replay);
+                continue;
+            }
+            let mut wide_request = replay.frozen_inputs.as_ref().unwrap().stages[0].clone();
+            let (mut observed, _, _) = fixture(3, &[0, 1, 2]);
+            unavailable(&mut observed, replay, scenario == "wide-only-failure");
+            if scenario == "unanswered-wide" {
+                wide_request.response_json = None;
+                replay
+                    .frozen_inputs
+                    .as_mut()
+                    .unwrap()
+                    .stages
+                    .push(wide_request);
+                reseal(replay);
+            }
+        }
+        let prepared = prepare_thresholds_only(&cohort).unwrap();
+        let bytes = prepared.encoded_artifact().unwrap();
+        let report = run_calibration_from_bytes(&bytes).unwrap();
+        assert!(!report.promotable);
+        assert_eq!(
+            report.inference_identity,
+            prepared.artifact.inference_identity
+        );
+        if matches!(scenario, "local" | "pre-request-failure") {
+            assert!(report.inference_identity.is_none(), "{scenario}");
+            assert!(report.inference_digest.is_none());
+        } else {
+            let identity = report.inference_identity.unwrap();
+            assert_eq!(identity.provider, "typesafe");
+            assert_eq!(identity.requested_model, "jev-latest");
+            assert!(!identity.is_complete());
+            assert!(!identity.returned_models.contains_key("rerank"));
+            if scenario == "unanswered-wide" {
+                assert!(identity.returned_models.is_empty());
+            } else {
+                assert_eq!(identity.returned_models["wide"], "jev-latest");
+            }
+            assert_eq!(report.inference_digest, Some(identity.digest()));
+        }
+        assert_eq!(report.baseline_holdout.total_cases, 3);
+        assert_eq!(
+            report.baseline_holdout.operational_failures,
+            if scenario == "local" { 0 } else { 3 }
+        );
+    }
+}
+
+#[test]
+fn legacy_calibration_remains_replayable_without_inventing_model_provenance() {
+    let prepared = prepare(&cohort()).unwrap();
+    let bytes = prepared.encoded_artifact().unwrap();
+    let complete = run_calibration_from_bytes(&bytes).unwrap();
+    let mut artifact: Value = serde_json::from_slice(&bytes).unwrap();
+    artifact
+        .as_object_mut()
+        .unwrap()
+        .remove("inference_identity");
+    let legacy = run_calibration_from_bytes(&serde_json::to_vec(&artifact).unwrap()).unwrap();
+    assert!(legacy.inference_identity.is_none());
+    assert!(legacy.inference_digest.is_none());
+    assert_eq!(legacy.baseline_validation, complete.baseline_validation);
+    assert_eq!(legacy.selected_validation, complete.selected_validation);
+    assert_eq!(legacy.selected_holdout, complete.selected_holdout);
+    assert_eq!(legacy.selected_policy, complete.selected_policy);
+
+    for identity in [
+        json!({"provider":"local", "requested_model":"jev-latest", "returned_models":{}}),
+        json!({"provider":"typesafe", "requested_model":"", "returned_models":{}}),
+        json!({"provider":"typesafe", "requested_model":"jev-latest", "returned_models":{"wide":"bad\nmodel"}}),
+        json!({"provider":"typesafe", "requested_model":"jev-latest", "returned_models":{"invented-stage":"jev-latest"}}),
+        json!({"provider":"typesafe", "requested_model":"x".repeat(513), "returned_models":{}}),
+    ] {
+        artifact["inference_identity"] = identity;
+        assert!(run_calibration_from_bytes(&serde_json::to_vec(&artifact).unwrap()).is_err());
+    }
 }
 
 #[test]
@@ -719,6 +818,75 @@ fn thresholds_only_cli_exports_prejudged_live_cases_without_rewriting_labels() {
     let output = run(command);
     assert_ne!(output.status.code(), Some(0));
     assert!(!root.join("workspace/too-small.json").exists());
+
+    // The exact exported binding survives the public monitor/apply workflow.
+    // The model_id is an experiment label, deliberately unlike the observed
+    // model aliases; it cannot be mistaken for provider evidence.
+    let config_dir = root.join("config/sr");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&config_dir)
+        .unwrap();
+    private_write(&config_dir.join("config.toml"), b"[ranking]\ntop = 1\n");
+    let state = root.join("state");
+    let monitor = json!({
+        "schema_version":2, "alpha_total":0.05, "first_epoch_alpha":0.03,
+        "prespecified_order":["fresh-controlled-family"],
+        "cohort":{
+            "endpoint":skillranker::learning::MONITOR_ENDPOINT,
+            "unit_definition":skillranker::learning::MONITOR_UNIT_DEFINITION,
+            "rubric_id":"independent-rubric", "baseline_id":"frozen-control",
+            "baseline_policy":report.baseline_policy, "policy":report.selected_policy,
+            "policy_version":"ranking-v1", "model_id":"experiment-label-only",
+            "inference_identity":report.inference_identity,
+            "population_id":"prospective-population", "schedule_id":"fresh-order",
+            "adjudication_policy_id":"frozen-deadlines"
+        },
+        "units":[], "restarts":[]
+    });
+    private_write(
+        &root.join("workspace/monitor.json"),
+        &serde_json::to_vec(&monitor).unwrap(),
+    );
+    let mut monitor_command = self::command(&root);
+    monitor_command
+        .args([
+            "calibrate",
+            "--monitor",
+            "monitor.json",
+            "--apply",
+            "--json",
+            "--dir",
+        ])
+        .arg(&state);
+    let output = run(monitor_command);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let monitored: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(monitored["inference_status"], "active");
+
+    let mut apply_command = self::command(&root);
+    apply_command
+        .args([
+            "calibrate",
+            "--evaluation",
+            "thresholds.json",
+            "--apply",
+            "--json",
+            "--dir",
+        ])
+        .arg(&state);
+    let output = run(apply_command);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let applied: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(applied["applied"], true);
+    assert_eq!(
+        applied["inference_identity"],
+        monitor["cohort"]["inference_identity"]
+    );
+    assert_eq!(
+        applied["inference_digest"],
+        serde_json::to_value(report.inference_digest).unwrap()
+    );
 }
 
 #[test]

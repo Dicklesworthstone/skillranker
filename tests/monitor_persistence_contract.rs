@@ -7,10 +7,10 @@ mod support;
 
 use serde_json::{Value, json};
 use skillranker::learning::{
-    CalibrationReport, FinalizedMonitorUnit, LearningError, MONITOR_ENDPOINT,
-    MONITOR_UNIT_DEFINITION, ManagedRankingPolicy, MonitorBatchInput, MonitorCohort,
-    MonitorLedgerState, MonitorRestartStep, apply_calibrated_policy, load_monitor_state,
-    run_calibration_from_bytes, run_monitor_from_bytes, save_monitor_state,
+    CalibrationInferenceIdentity, CalibrationReport, FinalizedMonitorUnit, LearningError,
+    MONITOR_ENDPOINT, MONITOR_UNIT_DEFINITION, ManagedRankingPolicy, MonitorBatchInput,
+    MonitorCohort, MonitorLedgerState, MonitorRestartStep, apply_calibrated_policy,
+    load_monitor_state, run_calibration_from_bytes, run_monitor_from_bytes, save_monitor_state,
 };
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
@@ -29,6 +29,17 @@ fn unit(id: &str, revision: u64, harm: bool, unresolved: bool) -> FinalizedMonit
     }
 }
 
+fn inference_identity() -> CalibrationInferenceIdentity {
+    CalibrationInferenceIdentity {
+        provider: "typesafe".into(),
+        requested_model: "jev-latest".into(),
+        returned_models: std::collections::BTreeMap::from([
+            ("wide".into(), "jev-wide-fixture-1".into()),
+            ("rerank".into(), "jev-rerank-fixture-1".into()),
+        ]),
+    }
+}
+
 fn cohort() -> MonitorCohort {
     MonitorCohort {
         endpoint: MONITOR_ENDPOINT.into(),
@@ -44,6 +55,7 @@ fn cohort() -> MonitorCohort {
         policy_prior_digest: None,
         policy_version: "ranking-v1".into(),
         model_id: "fixture-model-revision-1".into(),
+        inference_identity: Some(inference_identity()),
         population_id: "prospective-task-population-1".into(),
         schedule_id: "frozen-family-schedule-1".into(),
         adjudication_policy_id: "frozen-deadline-and-adjudication-1".into(),
@@ -164,6 +176,7 @@ fn promotable_report() -> CalibrationReport {
     };
     let artifact = json!({
         "schema_version":2, "policy_version":"v1", "min_split_cases":3,
+        "inference_identity": inference_identity(),
         "candidate_policies":[candidate], "cases":cases,
     });
     let report = run_calibration_from_bytes(&serde_json::to_vec(&artifact).unwrap()).unwrap();
@@ -621,6 +634,154 @@ fn promotion_requires_both_the_monitored_baseline_and_candidate() {
         assert_eq!(fs::read(home.path()).unwrap(), retained);
         assert_eq!(fs::read_to_string(&home.config).unwrap(), ORIGINAL_CONFIG);
     }
+}
+
+#[test]
+fn promotion_binds_provider_requested_and_observed_stage_models() {
+    for scenario in [
+        "matching",
+        "provider",
+        "requested",
+        "wide",
+        "rerank",
+        "missing-report",
+        "partial-report",
+        "display-digest-only",
+    ] {
+        let home = Home::new(&format!("monitor-inference-{scenario}"));
+        let input = batch(&["future-family"]);
+        run_monitor_from_bytes(&encoded(&input), true, &home.state).unwrap();
+        let retained = fs::read(home.path()).unwrap();
+        let mut report = promotable_report();
+        let expected_digest = report.inference_digest.clone();
+        match scenario {
+            "matching" => {}
+            "provider" => {
+                report.inference_identity.as_mut().unwrap().provider = "cloudflare".into();
+            }
+            "requested" => {
+                report.inference_identity.as_mut().unwrap().requested_model = "jev-next".into();
+            }
+            "wide" | "rerank" => {
+                report
+                    .inference_identity
+                    .as_mut()
+                    .unwrap()
+                    .returned_models
+                    .insert(scenario.into(), "different-observed-model".into());
+            }
+            "missing-report" => report.inference_identity = None,
+            "partial-report" => {
+                report
+                    .inference_identity
+                    .as_mut()
+                    .unwrap()
+                    .returned_models
+                    .remove("rerank");
+            }
+            "display-digest-only" => report.inference_digest = Some("0".repeat(64)),
+            _ => unreachable!(),
+        }
+        // Changing actual inference while leaving the formerly matching
+        // report digest untouched cannot authorize a different model.
+        let result = apply_calibrated_policy(report, &home.config, &home.state);
+        if matches!(scenario, "matching" | "display-digest-only") {
+            let applied = result.unwrap();
+            assert!(applied.applied);
+            assert_eq!(applied.inference_digest, expected_digest);
+        } else {
+            assert!(
+                matches!(result, Err(LearningError::NotPromotable(_))),
+                "{scenario}"
+            );
+            assert_eq!(fs::read_to_string(&home.config).unwrap(), ORIGINAL_CONFIG);
+            assert!(!home.state.join("policy-revisions").exists());
+        }
+        assert_eq!(fs::read(home.path()).unwrap(), retained);
+    }
+}
+
+#[test]
+fn missing_or_partial_monitor_model_evidence_is_descriptive_and_cannot_promote() {
+    for partial in [false, true] {
+        let home = Home::new("monitor-inference-unknown");
+        let mut input = batch(&["declared-family"]);
+        let declared = input.cohort.as_mut().unwrap();
+        if partial {
+            declared
+                .inference_identity
+                .as_mut()
+                .unwrap()
+                .returned_models
+                .remove("rerank");
+        } else {
+            declared.inference_identity = None;
+        }
+        // The opaque model_id never substitutes for missing stage evidence.
+        declared.model_id = "jev-rerank-fixture-1".into();
+        input.units.push(unit("declared-family", 1, false, false));
+        let applied = run_monitor_from_bytes(&encoded(&input), true, &home.state).unwrap();
+        assert_eq!(applied["status"], "active");
+        assert_eq!(applied["inference_status"], "unmonitored");
+        assert_eq!(applied["promotion_blocked"], true);
+        let retained = fs::read(home.path()).unwrap();
+        assert!(matches!(
+            apply_calibrated_policy(promotable_report(), &home.config, &home.state),
+            Err(LearningError::NotPromotable(_))
+        ));
+        run_monitor_from_bytes(&encoded(&input), true, &home.state).unwrap();
+        assert_eq!(fs::read(home.path()).unwrap(), retained);
+        assert_eq!(fs::read_to_string(&home.config).unwrap(), ORIGINAL_CONFIG);
+    }
+}
+
+#[test]
+fn inference_binding_requires_fresh_epoch_and_preserves_unbound_history() {
+    let home = Home::new("monitor-inference-upgrade");
+    let mut input = batch(&["old-family", "reserved-family"]);
+    input.cohort.as_mut().unwrap().inference_identity = None;
+    input.units.push(unit("old-family", 1, false, false));
+    let initial = run_monitor_from_bytes(&encoded(&input), true, &home.state).unwrap();
+    assert_eq!(initial["inference_status"], "unmonitored");
+    let old_state = load_monitor_state(&home.path()).unwrap();
+    let retained = fs::read(home.path()).unwrap();
+
+    let mut retrofit = input.clone();
+    retrofit.cohort.as_mut().unwrap().inference_identity = Some(inference_identity());
+    assert!(run_monitor_from_bytes(&encoded(&retrofit), true, &home.state).is_err());
+    assert_eq!(fs::read(home.path()).unwrap(), retained);
+
+    input.restarts.push(MonitorRestartStep {
+        new_alpha: 0.02,
+        prespecified_order: vec!["new-family".into()],
+        cohort: Some(cohort()),
+        units: vec![unit("new-family", 1, false, false)],
+    });
+    let upgraded = run_monitor_from_bytes(&encoded(&input), true, &home.state).unwrap();
+    assert_eq!(upgraded["inference_status"], "active");
+    assert_eq!(upgraded["alpha_spent"], 0.05);
+    let state = load_monitor_state(&home.path()).unwrap();
+    assert!(state.history.starts_with(&old_state.history));
+    assert_eq!(state.historical_epochs[0].cohort, old_state.cohort);
+    assert!(state.retired_unit_ids.contains("reserved-family"));
+    assert!(
+        apply_calibrated_policy(promotable_report(), &home.config, &home.state)
+            .unwrap()
+            .applied
+    );
+
+    let retained = fs::read(home.path()).unwrap();
+    input.restarts[0]
+        .cohort
+        .as_mut()
+        .unwrap()
+        .inference_identity
+        .as_mut()
+        .unwrap()
+        .returned_models
+        .insert("rerank".into(), "next-model".into());
+    assert!(run_monitor_from_bytes(&encoded(&input), true, &home.state).is_err());
+    assert_eq!(fs::read(home.path()).unwrap(), retained);
 }
 
 #[test]

@@ -72,6 +72,10 @@ fn report() -> CalibrationReport {
     };
     let value = json!({
         "schema_version":2, "policy_version":CURRENT_PRIOR_POLICY_VERSION,
+        "inference_identity": {
+            "provider":"typesafe", "requested_model":"jev-latest",
+            "returned_models":{"wide":"jev-wide-fixture", "rerank":"jev-rerank-fixture"}
+        },
         "min_split_cases":3, "training_judgments":judgments,
         "training_case_bindings":bindings,
         "candidate_policies":[selected], "cases":cases
@@ -203,6 +207,7 @@ fn a_bound_monitor_requires_the_actual_learned_prior_not_only_equal_policy_scala
             policy_prior_digest: evaluated.selected_prior_digest.clone(),
             policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
             model_id: "frozen-fixture-model".into(),
+            inference_identity: evaluated.inference_identity.clone(),
             population_id: "prospective-task-population".into(),
             schedule_id: "frozen-family-order".into(),
             adjudication_policy_id: "frozen-deadlines-and-rubric".into(),

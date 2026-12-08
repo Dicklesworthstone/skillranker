@@ -11,9 +11,9 @@ mod support;
 use serde_json::{Value, json};
 use skillranker::learning::{
     CURRENT_PRIOR_POLICY_VERSION, CalibrationArtifact, CalibrationCandidateInput,
-    CalibrationCaseInput, CalibrationSplit, FinalizedMonitorUnit, MONITOR_ENDPOINT,
-    MONITOR_UNIT_DEFINITION, ManagedRankingPolicy, MonitorBatchInput, MonitorCohort,
-    MonitorRestartStep, PriorJudgmentRecord, PriorTrainingCaseBinding,
+    CalibrationCaseInput, CalibrationInferenceIdentity, CalibrationSplit, FinalizedMonitorUnit,
+    MONITOR_ENDPOINT, MONITOR_UNIT_DEFINITION, ManagedRankingPolicy, MonitorBatchInput,
+    MonitorCohort, MonitorRestartStep, PriorJudgmentRecord, PriorTrainingCaseBinding,
 };
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
@@ -204,6 +204,7 @@ fn build_eval_artifact() -> CalibrationArtifact {
     CalibrationArtifact {
         schema_version: 2,
         policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
+        inference_identity: None,
         baseline_policy: None,
         baseline_prior_snapshot: None,
         min_split_cases: 3,
@@ -347,6 +348,14 @@ fn all_p8_contracts_verified() {
             policy_prior_digest: None,
             policy_version: "ranking-v1".into(),
             model_id: "fixture-model-revision-1".into(),
+            inference_identity: Some(CalibrationInferenceIdentity {
+                provider: "typesafe".into(),
+                requested_model: "jev-latest".into(),
+                returned_models: std::collections::BTreeMap::from([
+                    ("wide".into(), "p8-wide-fixture-model".into()),
+                    ("rerank".into(), "p8-rerank-fixture-model".into()),
+                ]),
+            }),
             population_id: "p8-prospective-population".into(),
             schedule_id: "p8-frozen-order".into(),
             adjudication_policy_id: "p8-frozen-deadlines".into(),
