@@ -4,6 +4,9 @@
 //! `execute_labeled_frame_evaluation`; `execute_live_frame_evaluation` ranks
 //! labeled requests fresh under batch-wide request and runtime caps.
 
+mod replay_changes;
+pub use replay_changes::ReplayPolicyComparison;
+
 use crate::evaluation::design_weighted::{
     DesignWeightedLossReport, SampledCaseLoss, compute_design_weighted_loss_from_manifest,
 };
@@ -261,6 +264,9 @@ pub struct EvaluationBatchReport {
     pub evidence_origin: String,
     pub completeness: CompletenessReport,
     pub loss_summary: BatchLossSummary,
+    /// Observable recommendations from two replay policies on an unjudged batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_policy_comparison: Option<ReplayPolicyComparison>,
     pub accounting: BatchAccounting,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<EvaluationMetrics>,
@@ -447,6 +453,9 @@ pub fn execute_evaluation_batch<R: BufRead>(
         evidence_compatible: true,
     };
     let mut loss_summary = BatchLossSummary::default();
+    let mut replay_policy_comparison = config.compare_policy.as_ref().map(|policy| {
+        ReplayPolicyComparison::new(cases.len(), config.policy.as_ref(), policy)
+    });
     let mut reports = Vec::with_capacity(cases.len());
     let mut error = None;
     for case in cases {
@@ -496,6 +505,9 @@ pub fn execute_evaluation_batch<R: BufRead>(
                         if outcome.run_status == RunStatus::Complete
                             && outcome.recomputed_decision.is_some() =>
                     {
+                        if let Some(comparison) = &mut replay_policy_comparison {
+                            comparison.observe_pair(&case.case_id, outcome.document.as_value());
+                        }
                         completeness.cases_completed += 1;
                         CaseExecutionStatus::Completed {
                             decision: outcome.recomputed_decision.unwrap(),
@@ -546,6 +558,7 @@ pub fn execute_evaluation_batch<R: BufRead>(
         evidence_origin: if synthetic { "synthetic" } else { "recorded" }.into(),
         completeness,
         loss_summary,
+        replay_policy_comparison,
         accounting: BatchAccounting::default(),
         metrics: None,
         reconciliation: None,
@@ -889,6 +902,7 @@ fn score_frame(
             evidence_compatible: reconciliation.reconciled,
         },
         loss_summary,
+        replay_policy_comparison: None,
         accounting: run.accounting,
         metrics: Some(metrics),
         reconciliation: Some(reconciliation),

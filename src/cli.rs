@@ -5937,6 +5937,28 @@ fn render_eval_report(
         Ok(format!("{}\n", String::from_utf8_lossy(&wire)))
     } else {
         let mut table = doc.render_table();
+        if let Some(comparison) = &report.replay_policy_comparison {
+            table.push_str(&format!(
+                "\nPolicy comparison: {} changed, {} unchanged, {} unknown across {} requested cases\n",
+                comparison.changed_recommendations,
+                comparison.unchanged_recommendations,
+                comparison.unknown_cases,
+                comparison.cases_requested,
+            ));
+            for change in &comparison.change_details {
+                table.push_str(&format!(
+                    "{:?}: {} {:?} -> {} {:?}\n",
+                    change.case_id,
+                    change.baseline.decision,
+                    change.baseline.skill_ids,
+                    change.comparison.decision,
+                    change.comparison.skill_ids,
+                ));
+            }
+            if comparison.change_details_omitted > 0 {
+                table.push_str(&format!("Change details omitted: {}\n", comparison.change_details_omitted));
+            }
+        }
         if let Some(archive) = &report.replay_archive {
             table.push_str(&format!(
                 "\nReplay archive: {} / {} declared primary cases; {} missing; {} bytes\nArchive status: {}; publication: {}\nArtifact digest: {}\n",

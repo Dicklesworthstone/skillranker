@@ -1578,6 +1578,17 @@ case and 1 for a positive case; changing scoring thresholds or weights cannot
 admit a skill excluded by the frozen local policy. Missing provider evidence
 without that proof remains unknown, and an operational failure retains loss 2.
 
+For an unlabelled archive, `sr eval --dataset scratch/replays.jsonl
+--compare-policy scratch/policy.json --json` reports which recommendations
+change relative to the replayed baseline. Use `--policy FILE` to override that
+baseline too. The comparison counts decision changes, top-skill changes, and
+changes to the ordered skill list. A score-only change preserves the
+recommendation when its decision and ordered IDs stay the same. Unknown pairs
+remain in the requested count. JSON and table output include the two decisions
+and ordered IDs for up to 64 changed cases, with a 4 KiB limit per detailed
+case. The summary counts every case. Without judgments these are behavior
+changes and carry no usefulness loss.
+
 To measure a proposed local policy against the decisions actually served, use
 the original live frame, its independent judgments, and its retained replay archive:
 

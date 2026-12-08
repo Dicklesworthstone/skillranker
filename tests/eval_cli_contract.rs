@@ -3020,6 +3020,27 @@ fn live_replay_archive_retains_only_original_primary_requests_and_replays_offlin
     // Reuse the same independently judged live frame after the provider has
     // stopped. A stricter gate loses the formerly useful recommendation.
     let policy = write_replay_policy(&root, r#"{"gate_threshold":1.0}"#);
+    let archive_args = [
+        "eval", "--dataset", destination.to_str().unwrap(), "--compare-policy", policy.to_str().unwrap(),
+    ];
+    let mut args = archive_args.to_vec();
+    args.push("--json");
+    let unjudged = json_report(&run_sr(&root, &args));
+    let changes = &unjudged["replay_policy_comparison"];
+    assert_eq!(changes["paired_cases"], 1);
+    assert_eq!(changes["unknown_cases"], 0);
+    assert_eq!(changes["changed_recommendations"], 1);
+    assert_eq!(changes["changed_decisions"], 1);
+    assert_eq!(changes["changed_top_skills"], 1);
+    assert_eq!(changes["change_details"][0]["baseline"]["decision"], "ranked");
+    assert_eq!(changes["change_details"][0]["comparison"]["decision"], "abstain");
+    assert_eq!(changes["change_details"][0]["comparison"]["skill_ids"], serde_json::json!([]));
+    assert_eq!(unjudged["accounting"]["http_attempts"], 0);
+    assert!(replay_report.get("replay_policy_comparison").is_none());
+    let mut args = archive_args.to_vec();
+    args.push("--table");
+    let table = run_sr(&root, &args);
+    assert!(String::from_utf8_lossy(&table.stdout).contains("Policy comparison: 1 changed, 0 unchanged, 0 unknown"));
     let compare = |dataset: &str, archive: &std::path::Path, format: &str| {
         run_sr(
             &root,
@@ -3302,6 +3323,14 @@ fn complete_stages_collects_and_archives_low_gate_rerank_only_when_requested() {
         assert_eq!(offline["accounting"]["http_attempts"], 0);
 
         let policy = write_replay_policy(&root, r#"{"gate_threshold":0.0}"#);
+        let unjudged = json_report(&run_sr(&root, &[
+            "eval", "--dataset", destination.to_str().unwrap(), "--compare-policy", policy.to_str().unwrap(), "--json",
+        ]));
+        let changes = &unjudged["replay_policy_comparison"];
+        assert_eq!(changes["cases_requested"], 1);
+        assert_eq!(changes["paired_cases"], usize::from(complete));
+        assert_eq!(changes["unknown_cases"], usize::from(!complete));
+        assert_eq!(changes["changed_recommendations"], usize::from(complete));
         let compared = json_report(&run_sr(
             &root,
             &[
