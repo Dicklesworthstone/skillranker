@@ -14,6 +14,8 @@ use std::io::{self, Read};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub mod output;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeError {
     RuntimeUnavailable,

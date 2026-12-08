@@ -10,7 +10,7 @@ use crate::runtime::EntryClock;
 use clap::{Arg, ArgAction, Command};
 use serde_json::{Value, json};
 use std::ffi::OsString;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 
 mod eval_rosters;
@@ -1295,39 +1295,48 @@ pub fn run(clock: EntryClock) -> u8 {
     let wants_json = args.iter().any(|arg| arg == "--json") || !io::stdout().is_terminal();
     // Only the completed ranking can authorize delivery recording. Rendered
     // JSON (including a dry-run's nested decision) carries no such authority.
-    let mut emission = None;
-    match execute(&clock, args, &mut emission) {
+    let mut publication = CommandPublication::default();
+    match execute(&clock, args, &mut publication) {
         Ok(output) => {
             if is_hook_claude && !is_help {
                 0
             } else {
-                let bytes_len = output.len();
-                let mut stdout = io::stdout().lock();
-                match stdout
-                    .write_all(output.as_bytes())
-                    .and_then(|()| stdout.flush())
-                {
-                    Ok(()) => {
+                let output_clock = publication.clock_for_output(false);
+                match crate::runtime::output::write_stdout_before_expiry(
+                    &output_clock,
+                    output.as_bytes(),
+                ) {
+                    Ok(bytes_len) => {
                         if bytes_len > 0
-                            && let Some(emission) = emission
+                            && let Some(emission) = publication.emission
                         {
                             let _ = try_record_cli_emission(&emission, bytes_len);
                         }
                         0
+                    }
+                    Err(error)
+                        if error.kind == crate::runtime::output::OutputWriteKind::Deadline =>
+                    {
+                        6
                     }
                     Err(_) => 1,
                 }
             }
         }
         Err((code, kind, message)) => {
+            let output_clock = publication.clock_for_output(true);
             if is_hook_claude {
-                let _ = writeln!(io::stderr().lock(), "sr: {message}");
+                write_diagnostic(&output_clock, &message);
                 return 0;
             } else if wants_json {
                 if message.trim_start().starts_with('{')
                     && crate::output::OutputDocument::from_json(message.as_bytes()).is_ok()
                 {
-                    let _ = writeln!(io::stdout().lock(), "{message}");
+                    let wire = format!("{message}\n");
+                    let _ = crate::runtime::output::write_stdout_before_expiry(
+                        &output_clock,
+                        wire.as_bytes(),
+                    );
                 } else {
                     let error_kind = crate::output::ErrorKind::ALL
                         .iter()
@@ -1352,18 +1361,57 @@ pub fn run(clock: EntryClock) -> u8 {
                         "Use sr --help; inspect trusted-user and project configuration.",
                         false,
                     );
-                    let wire = doc
+                    let mut wire = doc
                         .to_json()
                         .unwrap_or_else(|_| serde_json::to_vec(doc.as_value()).unwrap());
-                    let _ = io::stdout().lock().write_all(&wire);
-                    let _ = writeln!(io::stdout().lock());
+                    wire.push(b'\n');
+                    let _ =
+                        crate::runtime::output::write_stdout_before_expiry(&output_clock, &wire);
                 }
             } else {
-                let _ = writeln!(io::stderr().lock(), "sr: {message}");
+                write_diagnostic(&output_clock, &message);
             }
             code
         }
     }
+}
+
+/// Rank carries the same configured deadline through rendering and stdout,
+/// independently of whether optional ledger recording was authorized. Other
+/// commands (including long-running evaluation/TUI) publish their completed
+/// report in a bounded output-only window. A failure receipt may use that same
+/// window after an exhausted invocation, preserving incurred usage without
+/// allowing late successful advice. A partial write never starts another one.
+#[derive(Default)]
+struct CommandPublication {
+    rank_clock: Option<EntryClock>,
+    emission: Option<EmissionRecording>,
+}
+
+impl CommandPublication {
+    fn clock_for_output(&self, failure: bool) -> EntryClock {
+        if let Some(clock) = self.rank_clock
+            && (!failure || clock.remaining_until_expiry().as_millis() > 0)
+        {
+            return clock;
+        }
+        EntryClock::capture_with(
+            DurationMillis::new(
+                "output_window",
+                DEFAULT_OUTPUT_CLEANUP_RESERVE_MS,
+                DEFAULT_OUTPUT_CLEANUP_RESERVE_MS,
+            )
+            .expect("fixed output window"),
+            DurationMillis::new("output_reserve", 1, DEFAULT_OUTPUT_CLEANUP_RESERVE_MS)
+                .expect("fixed output reserve"),
+        )
+        .expect("fixed output deadline")
+    }
+}
+
+fn write_diagnostic(clock: &EntryClock, message: &str) {
+    let wire = format!("sr: {message}\n");
+    let _ = crate::runtime::output::write_stderr_before_expiry(clock, wire.as_bytes());
 }
 
 /// Turns a storage refusal into something a person can act on.
@@ -1634,7 +1682,7 @@ pub(crate) fn rank_work_completed(
 fn execute(
     clock: &EntryClock,
     mut args: Vec<OsString>,
-    emission: &mut Option<EmissionRecording>,
+    publication: &mut CommandPublication,
 ) -> Result<String, Failure> {
     timely(clock)?;
     // Bare `sr` is `sr rank`: rank flags may follow the program name directly.
@@ -1718,7 +1766,7 @@ fn execute(
         if rank_matches.get_flag("help") {
             return Ok(HELP.into());
         }
-        return rank_command(clock, Some(rank_matches), emission);
+        return rank_command(clock, Some(rank_matches), publication);
     }
     if let Some(("capabilities", capabilities)) = matches.subcommand() {
         if capabilities.get_flag("help") {
@@ -1824,7 +1872,7 @@ fn execute(
         return uninstall_hook_command(clock, uninstall_matches);
     }
     // Bare `sr` ranks once, as documented.
-    rank_command(clock, None, emission)
+    rank_command(clock, None, publication)
 }
 
 fn gaps_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<String, Failure> {
@@ -6366,7 +6414,7 @@ fn rank_config_sources(rank_matches: Option<&clap::ArgMatches>) -> Result<Config
 fn rank_command(
     clock: &EntryClock,
     rank_matches: Option<&clap::ArgMatches>,
-    emission: &mut Option<EmissionRecording>,
+    publication: &mut CommandPublication,
 ) -> Result<String, Failure> {
     timely(clock)?;
     let json_output = rank_matches
@@ -6532,6 +6580,7 @@ fn rank_command(
         .map_err(crate::runtime::RuntimeError::from)
         .and_then(|total| clock.with_total(total))
         .map_err(|_| invalid("Invalid ranking deadline"))?;
+    publication.rank_clock = Some(*clock);
     timely(clock)?;
     let invocation = crate::runtime::ProcessInvocation::from_clock(*clock)
         .map_err(|_| (6u8, "timeout", "Local runtime unavailable".into()))?;
@@ -6594,7 +6643,7 @@ fn rank_command(
         }
     }
 
-    *emission = EmissionRecording::prepared(
+    publication.emission = EmissionRecording::prepared(
         *clock,
         gate,
         crate::storage::LedgerLocation::Platform,
@@ -6786,19 +6835,26 @@ fn hook_claude_command(clock: &EntryClock, m: &clap::ArgMatches) -> Result<Strin
                         - crate::installer::HOOK_STARTUP_RESERVE_SECS,
                 ) * 1_000,
             );
-    let timeout_ms = if timeout_ms > installed_budget_ms {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "sr: configured timeout ({timeout_ms}ms) exceeds installed hook budget ({installed_budget_ms}ms); clamped to installed budget"
+    let clamped_timeout_ms = timeout_ms.min(installed_budget_ms);
+    let clock = &DurationMillis::new(
+        "timeout_ms",
+        clamped_timeout_ms,
+        crate::config::MAX_TIMEOUT_MS,
+    )
+    .map_err(crate::runtime::RuntimeError::from)
+    .and_then(|total| clock.with_total(total))
+    .map_err(|_| invalid("Invalid ranking deadline"))?;
+    if timeout_ms > installed_budget_ms {
+        // Diagnostics share the installed budget too. Writing this under the
+        // original default clock could overrun a shorter managed hook before
+        // stdin or ranking was even admitted.
+        write_diagnostic(
+            clock,
+            &format!(
+                "configured timeout ({timeout_ms}ms) exceeds installed hook budget ({installed_budget_ms}ms); clamped to installed budget"
+            ),
         );
-        installed_budget_ms
-    } else {
-        timeout_ms
-    };
-    let clock = &DurationMillis::new("timeout_ms", timeout_ms, crate::config::MAX_TIMEOUT_MS)
-        .map_err(crate::runtime::RuntimeError::from)
-        .and_then(|total| clock.with_total(total))
-        .map_err(|_| invalid("Invalid ranking deadline"))?;
+    }
     count_hook_entry(m);
     timely(clock)?;
     let invocation = crate::runtime::ProcessInvocation::from_clock(*clock)
@@ -6831,9 +6887,9 @@ fn hook_claude_command(clock: &EntryClock, m: &clap::ArgMatches) -> Result<Strin
     let refreshed_config = match config_files.load(clock, reval_sources) {
         Ok(c) => c,
         Err(_) => {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "sr: configuration became invalid before hook publication"
+            write_diagnostic(
+                clock,
+                "configuration became invalid before hook publication",
             );
             return Ok(String::new());
         }
@@ -6856,15 +6912,12 @@ fn hook_claude_command(clock: &EntryClock, m: &clap::ArgMatches) -> Result<Strin
     let abstention_enabled = false;
     match output_doc.render_claude_hook(abstention_enabled) {
         Ok(Some(envelope)) => match envelope.to_json() {
-            Ok(wire) => {
-                let mut stdout = io::stdout().lock();
-                match stdout
-                    .write_all(wire.as_bytes())
-                    .and_then(|()| stdout.write_all(b"\n"))
-                    .and_then(|()| stdout.flush())
-                {
-                    Ok(()) => {
-                        let total_written = wire.len() + 1;
+            Ok(mut wire) => {
+                // Render the newline with the envelope before the first byte.
+                // A partial write is never followed by replacement JSON.
+                wire.push('\n');
+                match crate::runtime::output::write_stdout_before_expiry(clock, wire.as_bytes()) {
+                    Ok(total_written) => {
                         let location = if let Some(dir) = m.get_one::<String>("dir") {
                             crate::storage::LedgerLocation::Directory(PathBuf::from(dir))
                         } else {
@@ -6881,16 +6934,14 @@ fn hook_claude_command(clock: &EntryClock, m: &clap::ArgMatches) -> Result<Strin
                         }
                     }
                     Err(e) => {
-                        // Short write, broken pipe: delivery remains unknown!
-                        let _ = writeln!(io::stderr().lock(), "sr: stdout write failed: {e}");
+                        // Short write, deadline or broken pipe: no emission.
+                        // Diagnostics consume only this same output window.
+                        write_diagnostic(clock, &format!("stdout write failed: {e}"));
                     }
                 }
             }
             Err(e) => {
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "sr: hook envelope serialization failed: {e}"
-                );
+                write_diagnostic(clock, &format!("hook envelope serialization failed: {e}"));
             }
         },
         Ok(None) => {
@@ -6898,7 +6949,7 @@ fn hook_claude_command(clock: &EntryClock, m: &clap::ArgMatches) -> Result<Strin
         }
         Err(e) => {
             // Output limit or unsafe text: quiet fallback with diagnostic to stderr
-            let _ = writeln!(io::stderr().lock(), "sr: {e}");
+            write_diagnostic(clock, &e.to_string());
         }
     }
 
@@ -7863,12 +7914,11 @@ fn workspace_snapshot(
 ) -> crate::roster::snapshot::Snapshot {
     let canonical =
         |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let home = home.filter(|_| harness == crate::adapter::CLAUDE_CODE_ID).map(canonical);
-    let namespace = crate::roster::snapshot::Namespace::new(
-        harness,
-        &canonical(workspace),
-        home.as_deref(),
-    );
+    let home = home
+        .filter(|_| harness == crate::adapter::CLAUDE_CODE_ID)
+        .map(canonical);
+    let namespace =
+        crate::roster::snapshot::Namespace::new(harness, &canonical(workspace), home.as_deref());
     crate::roster::snapshot::capture(roster, namespace)
 }
 

@@ -2480,7 +2480,9 @@ blocking decision fields and maps errors found before publication to empty
 stdout, a sanitized stderr diagnostic, and exit zero. Shadow mode suppresses both suggestions and
 abstention text while retaining permitted local observations.
 
-The complete bounded envelope is rendered before publication. If stdout fails
+The complete bounded envelope, including its final newline, is rendered before
+publication. Output to a stalled pipe stops at the invocation deadline, and
+diagnostics also have a bounded write window. If stdout fails
 partway through, already-written bytes cannot be retracted: delivery remains
 unknown, and `sr` does not append replacement JSON or retry the whole message.
 Only a complete successful write can count as an emission.

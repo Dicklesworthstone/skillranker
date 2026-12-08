@@ -38,7 +38,8 @@ recording work window can retain an in-flight row with an unconfirmed warning.
 The CLI carries delivery-recording permission and event identity separately from
 rendered JSON or table text. Only a completed decision with a confirmed ranking
 event ledger write and an enabled ledger policy may transition its event to
-emitted after successful output and flush. `--no-ledger`, `--no-persist` and
+emitted after the complete output reaches its descriptor within the deadline.
+`--no-ledger`, `--no-persist` and
 `--dry-run` also withhold this post-output ledger access, including when a matching historical
 event already exists. A preview's nested decision is never delivery authority.
 JSON and table decisions use the same recording path. Advisory hooks apply the
@@ -46,6 +47,25 @@ same permission check. Recorded shadow decisions remain prepared and emit no
 advisory output. Optional delivery recording uses the configured invocation
 deadline and bounded runtime drain. A failed or late post-output write cannot retract already written output
 or establish confirmed delivery; stdout and a database commit remain non-atomic.
+
+Unix output uses nonblocking writes and polls only for the remaining total
+invocation time, including the output reserve. Rank carries its configured
+deadline to stdout even with persistence disabled; hook envelopes include their
+newline before the first write. A stalled pipe, broken pipe, partial write or
+late completion cannot record an emission. No replacement document is appended
+after a failed write. Ordinary CLI output timeout exits `6`, other output I/O
+failure exits `1`, and hook output failure retains exit `0`. Hook diagnostics
+also have bounded descriptor writes.
+Completed non-ranking reports and failure receipts after an exhausted invocation
+have a single 200 ms output-only window, which never authorizes late advice.
+
+The Unix writer restores the descriptor's original blocking mode on success and
+failure while preserving other status flags. `O_NONBLOCK` is temporarily visible
+to processes sharing that open file description; concurrently changing its
+blocking mode is unsupported. Regular-file output assumes a responsive local
+filesystem, as the input/storage leaves do: nonblocking flags cannot interrupt
+kernel filesystem I/O, and stdout success does not claim disk durability. A
+platform without the bounded descriptor writer refuses publication.
 
 | Decision | Skills | Model estimates | Ordinary CLI exit |
 | --- | --- | --- | --- |
