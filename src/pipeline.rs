@@ -1196,18 +1196,8 @@ async fn execute_pipeline_supplied(
         }
         result => result,
     };
-    // Revalidate the same bounded native bytes after provider work, lease
-    // completion and any required export. This shared boundary also covers
-    // cache hits, wide-only abstention and explicit zero-provider decisions.
-    let result = result.and_then(|doc| {
-        validate_decision_source(invocation, cx, progress.source_fence.as_ref(), &doc)?;
-        Ok(doc)
-    });
-    // Lease completion, privacy checks and required export can still fail after
-    // rank_once returns. Settle those failures before committing prepared success.
-    finalize_failed_recording(invocation, &mut progress, result.as_ref().err());
     let result = result.and_then(|mut doc| {
-        if progress.pending_ledger.is_some() {
+        if let Some(recording) = progress.pending_ledger.as_mut() {
             // Validate the only possible metadata change before any success
             // write. A contract failure must still finalize the pending failure.
             let recorded_doc = if doc.as_value().get("persistence").is_some() {
@@ -1228,7 +1218,7 @@ async fn execute_pipeline_supplied(
             } else {
                 doc.clone()
             };
-            if matches!(
+            let source = if matches!(
                 doc.kind(),
                 OutputKind::Decision(
                     crate::output::Decision::Ranked
@@ -1242,25 +1232,33 @@ async fn execute_pipeline_supplied(
                         format!("Runtime suppressed late result: {error}"),
                     )
                 })?;
-            }
-            let Some(mut recording) = progress.pending_ledger.take() else {
-                return Ok(doc);
+                progress.source_fence.clone()
+            } else {
+                None
             };
             recording.event.elapsed_ms = clock.now().as_millis();
             let evidence = progress.evaluated.ranking_evidence();
-            progress.evaluated.ledger_recorded = crate::storage::record_ranking_with_evidence(
+            let recorded = crate::storage::ledger::record_ranking_with_source(
                 invocation,
                 *clock,
                 cx,
                 crate::storage::LedgerAccess::ExistingOnly,
-                recording.location,
+                recording.location.clone(),
                 &recording.event,
                 &recording.candidates,
                 Some(&recording.snapshot),
                 &recording.attempts,
                 Some(&evidence),
-            )
-            .unwrap_or(false);
+                source,
+            );
+            if matches!(recorded, Err(crate::storage::StoreError::TranscriptChanged)) {
+                progress.evaluated.ledger_recorded = false;
+                return Err(failure(
+                    ErrorKind::Superseded,
+                    "The selected source changed before the ranking could be recorded",
+                ));
+            }
+            progress.evaluated.ledger_recorded = recorded.unwrap_or(false);
             if progress.evaluated.ledger_recorded {
                 doc = recorded_doc;
             } else {
@@ -1272,6 +1270,17 @@ async fn execute_pipeline_supplied(
             }
             doc.record_elapsed(clock.now().as_millis());
         }
+        // The optional SQLite writer can wait even when it ultimately declines
+        // the write. Check after all finalization I/O, including cache hits and
+        // local decisions that had no ledger. An unavailable envelope carries
+        // no authority to acknowledge an earlier prepared recommendation.
+        if let Err(error) =
+            validate_decision_source(invocation, cx, progress.source_fence.as_ref(), &doc)
+        {
+            progress.evaluated.ledger_recorded = false;
+            return Err(error);
+        }
+        progress.pending_ledger = None;
         Ok(doc)
     });
     finalize_failed_recording(invocation, &mut progress, result.as_ref().err());

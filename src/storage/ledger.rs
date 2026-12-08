@@ -4805,6 +4805,24 @@ impl LedgerStore {
         evidence: Option<&RankingEvidence>,
         expected_stamp: LedgerStamp,
     ) -> Result<(), StoreError> {
+        self.record_ranking_event_with_source(
+            clock, cx, event, candidates, snapshot, attempts, evidence, expected_stamp, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_ranking_event_with_source(
+        &mut self,
+        clock: EntryClock,
+        cx: &Cx,
+        event: &NewRankingEvent,
+        candidates: &[NewRankingCandidate],
+        snapshot: Option<&NewRosterSnapshot>,
+        attempts: &[NewProviderAttempt],
+        evidence: Option<&RankingEvidence>,
+        expected_stamp: LedgerStamp,
+        source: Option<&crate::context::freshness::SourceFence>,
+    ) -> Result<(), StoreError> {
         if self.read_only {
             return Err(StoreError::Permissions);
         }
@@ -5015,6 +5033,7 @@ impl LedgerStore {
         check_work(clock, cx)?;
         self.directory.verify_database_file(&self.file, clock, cx)?;
         check_work(clock, cx)?;
+        verify_publication_source(source, clock, cx)?;
         tx.commit()?;
         Ok(())
     }
@@ -5489,22 +5508,8 @@ impl LedgerStore {
         // The transcript can change while acquiring the SQLite writer lock.
         // Validate the captured physical history inside the transaction so a
         // refused generation leaves both observations and cursor untouched.
-        if let ObservationAttribution::NativeTimed {
-            source: Some(fence),
-            ..
-        } = &attribution
-        {
-            fence
-                .validate_on_worker(&clock)
-                .map_err(|error| match error {
-                    crate::context::freshness::FreshnessError::Changed => {
-                        StoreError::TranscriptChanged
-                    }
-                    crate::context::freshness::FreshnessError::Deadline => {
-                        StoreError::Runtime(crate::runtime::RuntimeError::LateResultSuppressed)
-                    }
-                })?;
-            check_work(clock, cx)?;
+        if let ObservationAttribution::NativeTimed { source, .. } = &attribution {
+            verify_publication_source(source.as_ref(), clock, cx)?;
         }
         tx.commit()?;
 
@@ -6815,6 +6820,25 @@ pub fn record_ranking_with_evidence(
     attempts: &[NewProviderAttempt],
     evidence: Option<&RankingEvidence>,
 ) -> Result<bool, StoreError> {
+    record_ranking_with_source(
+        invocation, clock, cx, access, location, event, candidates, snapshot, attempts, evidence, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_ranking_with_source(
+    invocation: &ProcessInvocation,
+    clock: EntryClock,
+    cx: &Cx,
+    access: LedgerAccess,
+    location: LedgerLocation,
+    event: &NewRankingEvent,
+    candidates: &[NewRankingCandidate],
+    snapshot: Option<&NewRosterSnapshot>,
+    attempts: &[NewProviderAttempt],
+    evidence: Option<&RankingEvidence>,
+    source: Option<crate::context::freshness::SourceFence>,
+) -> Result<bool, StoreError> {
     if access == LedgerAccess::Disabled {
         return Ok(false);
     }
@@ -6838,7 +6862,7 @@ pub fn record_ranking_with_evidence(
                 }
             };
             let stamp = store.stamp();
-            store.record_ranking_event_with_evidence(
+            store.record_ranking_event_with_source(
                 clock,
                 &child,
                 &event,
@@ -6847,6 +6871,7 @@ pub fn record_ranking_with_evidence(
                 &attempts,
                 evidence.as_ref(),
                 stamp,
+                source.as_ref(),
             )?;
             Ok(true)
         },
@@ -7013,7 +7038,25 @@ pub fn record_acknowledgment(
     res.value
 }
 
-enum ObservationAttribution {    Infer,
+fn verify_publication_source(
+    source: Option<&crate::context::freshness::SourceFence>,
+    clock: EntryClock,
+    cx: &Cx,
+) -> Result<(), StoreError> {
+    if let Some(fence) = source {
+        fence.validate_on_worker(&clock).map_err(|error| match error {
+            crate::context::freshness::FreshnessError::Changed => StoreError::TranscriptChanged,
+            crate::context::freshness::FreshnessError::Deadline => {
+                StoreError::Runtime(crate::runtime::RuntimeError::LateResultSuppressed)
+            }
+        })?;
+        check_work(clock, cx)?;
+    }
+    Ok(())
+}
+
+enum ObservationAttribution {
+    Infer,
     Unknown,
     NativeTimed {
         windows: BTreeMap<String, NativeInvocationWindow>,

@@ -166,7 +166,8 @@ impl fmt::Debug for CacheStamp {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StoreError {    Missing,
+pub enum StoreError {
+    Missing,
     Uninitialized,
     UnsafePath,
     Permissions,
@@ -214,7 +215,7 @@ impl fmt::Display for StoreError {
             }
             Self::StoreReplaced => "cache directory, file or incarnation changed",
             Self::StaleGeneration => "cache generation or response read view changed",
-            Self::TranscriptChanged => "the observed native transcript changed before commit",
+            Self::TranscriptChanged => "the selected source changed before commit",
             Self::LeaseSuperseded => "response publisher no longer owns its lease",
             Self::LeaseUnavailable => "response publication could not lock its lease",
             Self::GenerationExhausted => "cache generation cannot be advanced",

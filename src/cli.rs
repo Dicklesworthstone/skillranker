@@ -8350,6 +8350,8 @@ mod invocation_cleanup_tests {
         )
         .unwrap();
         assert!(prepare(gate, &preview, true).is_none());
+        let superseded = OutputDocument::failure(crate::output::ErrorKind::Superseded, false);
+        assert!(prepare(gate, &superseded, true).is_none());
     }
 
     #[test]
