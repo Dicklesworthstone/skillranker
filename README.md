@@ -357,6 +357,7 @@ schemas, and optional features available in the installed build.
 | `sr replay FILE` | Recompute a historical case offline | `sr replay scratch/case.json --compare-policy scratch/candidate.toml` |
 | `sr hook claude` | Handle the Claude prompt-hook protocol | `sr hook claude --shadow` |
 | `sr roster --json` | Inspect visibility, overrides, records, and exclusions | `sr roster --json` |
+| `sr roster --roster FILE` | Inspect exact IDs and invocation restrictions in the supplied inventory, including manual-only skills | `sr roster --roster codex-roster.json --json` |
 | `sr roster --export-manifest FILE --harness NAME` | Prepare a file-backed inventory for the context's exact harness from configured roots | `sr roster --export-manifest codex-roster.json --harness codex` |
 | `sr roster --snapshot FILE` | Export a bounded private snapshot for later comparison | `sr roster --snapshot scratch/roster-snapshot.json` |
 | `sr roster --diff FILE` | Compare fresh discovery with a saved roster snapshot | `sr roster --diff scratch/roster-snapshot.json` |

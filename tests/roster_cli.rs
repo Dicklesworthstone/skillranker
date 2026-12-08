@@ -415,3 +415,68 @@ fn native_manifest_selects_exact_configured_files_without_overwriting() {
     assert_eq!(missing.status.code(), Some(5));
     assert!(!fixture.root.join("workspace/missing.json").exists());
 }
+
+#[test]
+fn harness_inspection_pins_the_supplied_inventory_in_pages_and_snapshots() {
+    let f = Fixture::new();
+    f.project("claude-only", "");
+    custom_skill(&f, "workspace/shared", "alpha");
+    custom_skill(&f, "workspace/shared", "beta");
+    project_roots(&f, "[roster]\nroots = ['shared']\n");
+    let saved = f.root.join("baseline.json");
+    let selected = f.root.join("selected.json");
+    let manifest = selected.to_str().unwrap();
+    let snapshot = saved.to_str().unwrap();
+    f.json(&[
+        "roster",
+        "--export-manifest",
+        manifest,
+        "--harness",
+        "codex",
+        "--include-skill",
+        "alpha",
+    ]);
+    let page = f.json(&["roster", "--roster", manifest]);
+    assert_eq!(names(&page), vec!["alpha".to_string()]);
+    assert_eq!(page["harness"], "codex");
+    assert_eq!(page["inventory_source"], "authorized-files");
+    let scoped = f.json(&["roster", "--harness", "codex", "--limit", "1"]);
+    assert_eq!(scoped["total"], 2);
+    let cursor = scoped["next_cursor"].as_str().unwrap();
+    let second = f.json(&["roster", "--harness", "codex", "--cursor", cursor]);
+    assert_eq!(second["records"].as_array().unwrap().len(), 1);
+    assert_ne!(
+        second["records"][0]["skill_id"],
+        scoped["records"][0]["skill_id"]
+    );
+    let foreign = f.run(
+        &["roster", "--harness", "pi_agent_rust", "--cursor", cursor],
+        &[],
+    );
+    assert_eq!(foreign.status.code(), Some(5));
+    assert_eq!(
+        f.run(
+            &["roster", "--harness", "pi_agent_rust", "--roster", manifest],
+            &[]
+        )
+        .status
+        .code(),
+        Some(5)
+    );
+
+    f.json(&["roster", "--roster", manifest, "--snapshot", snapshot]);
+    let stored: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    assert_eq!(stored["namespace"]["harness"], "codex");
+    assert!(stored["namespace"]["home"].is_null());
+    assert_eq!(stored["records"].as_array().unwrap().len(), 1);
+    f.json(&["roster", "--roster", manifest, "--diff", snapshot]);
+    assert_eq!(
+        f.run(
+            &["roster", "--harness", "pi_agent_rust", "--diff", snapshot],
+            &[]
+        )
+        .status
+        .code(),
+        Some(5)
+    );
+}

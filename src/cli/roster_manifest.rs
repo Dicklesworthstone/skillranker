@@ -166,13 +166,14 @@ pub(super) fn export(
 /// Read only the harness selector from the explicit manifest. The ranking
 /// source then reopens and validates the full manifest against independently
 /// configured roots for that harness. A changed harness fails that import.
-pub(super) fn for_descriptions(
+pub(super) fn for_inspection(
     clock: &EntryClock,
     workspace: &Path,
     home: Option<&Path>,
     roots: &[SkillRoot],
     manifest: Option<&Path>,
-) -> Result<crate::roster::resolution::ResolvedRoster, Failure> {
+    requested_harness: Option<&str>,
+) -> Result<(HarnessId, crate::roster::resolution::ResolvedRoster), Failure> {
     #[derive(serde::Deserialize)]
     struct Header {
         harness: String,
@@ -184,16 +185,18 @@ pub(super) fn for_descriptions(
         | RuntimeError::LateResultSuppressed => (
             6,
             "timeout",
-            "Description roster inspection exceeded its deadline".into(),
+            "Roster inspection exceeded its deadline".into(),
         ),
-        _ => unusable("The description roster worker is unavailable"),
+        _ => unusable("The roster inspection worker is unavailable"),
     };
     let invocation = ProcessInvocation::from_clock(*clock).map_err(runtime_failure)?;
     let outcome = invocation
         .request_cx()
         .map_err(runtime_failure)
         .and_then(|cx| {
-            let name = if let Some(path) = manifest {
+            let name = if let Some(name) = requested_harness {
+                name.to_owned()
+            } else if let Some(path) = manifest {
                 let path = workspace.join(path);
                 run_blocking_leaf(
                     &invocation,
@@ -202,10 +205,10 @@ pub(super) fn for_descriptions(
                     false,
                     move || {
                         let bytes = read_roster_file(&path)
-                            .map_err(|_| unusable("The description roster could not be read"))?;
+                            .map_err(|_| unusable("The roster manifest could not be read"))?;
                         serde_json::from_slice::<Header>(&bytes)
                             .map(|header| header.harness)
-                            .map_err(|_| unusable("The description roster header is malformed"))
+                            .map_err(|_| unusable("The roster manifest header is malformed"))
                     },
                 )
                 .map_err(runtime_failure)?
@@ -227,6 +230,7 @@ pub(super) fn for_descriptions(
             invocation
                 .runtime()
                 .block_on(source.load_concurrent(&cx, clock))
+                .map(|roster| (harness, roster))
         });
     finish_invocation(invocation, outcome)
 }

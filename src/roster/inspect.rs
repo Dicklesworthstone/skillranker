@@ -57,10 +57,26 @@ pub struct Record {
 #[derive(Clone, Debug)]
 pub struct Listing {
     evidence: RosterEvidence,
+    cursor_digest: Option<String>,
     records: Vec<Record>,
 }
 
 impl Listing {
+    /// Configured sources can bind identical IDs for different harnesses.
+    /// Fence a continuation by both the selected harness and the inventory.
+    pub(crate) fn bind_cursor_to_harness(&mut self, harness: &crate::identity::HarnessId) {
+        let mut hash = blake3::Hasher::new_derive_key("skillranker.roster-page.harness.v1");
+        hash.update(self.evidence.snapshot.as_str().as_bytes());
+        hash.update(harness.as_str().as_bytes());
+        self.cursor_digest = Some(hash.finalize().to_hex().to_string());
+    }
+
+    fn cursor_digest(&self) -> &str {
+        self.cursor_digest
+            .as_deref()
+            .unwrap_or_else(|| self.evidence.snapshot.as_str())
+    }
+
     pub fn records(&self) -> &[Record] {
         &self.records
     }
@@ -97,6 +113,7 @@ pub fn listing(roster: &ResolvedRoster) -> Listing {
     }
     records.sort_by(|a, b| a.id.cmp(&b.id));
     Listing {
+        cursor_digest: None,
         evidence: summarize(roster, None, &RetrievalView::NotEvaluated),
         records,
     }
@@ -112,10 +129,7 @@ pub struct Page<'a> {
 }
 
 fn cursor(listing: &Listing, offset: usize) -> String {
-    format!(
-        "{CURSOR_PREFIX}.{}.{offset}",
-        listing.evidence.snapshot.as_str()
-    )
+    format!("{CURSOR_PREFIX}.{}.{offset}", listing.cursor_digest())
 }
 
 fn parse_cursor(listing: &Listing, token: &str) -> Result<usize, PageError> {
@@ -134,7 +148,7 @@ fn parse_cursor(listing: &Listing, token: &str) -> Result<usize, PageError> {
         return Err(PageError::InvalidCursor);
     }
     let offset: usize = offset.parse().map_err(|_| PageError::InvalidCursor)?;
-    if snapshot != listing.evidence.snapshot.as_str() {
+    if snapshot != listing.cursor_digest() {
         return Err(PageError::RosterChanged);
     }
     if offset == 0 || offset >= listing.records.len() {

@@ -1,14 +1,28 @@
 # Roster inspection (P2)
 
-`sr roster [--json] [--limit N] [--cursor TOKEN]` lists the skills the selected
-harness could load from the current workspace. It needs no API key, network
-or state. It discovers only the documented Claude project and personal roots
-([discovery](roster-discovery.md)), resolves them
-([resolution](roster-resolution.md)), and reports each binding with its
-[evidence](roster-evidence.md) status.
+`sr roster` lists the current workspace's Claude inventory and configured
+extensions. Use `--harness NAME` to inspect another harness's configured roots.
+Use `--roster FILE` to inspect the exact file-backed selection passed to ranking.
+The manifest header supplies the harness when omitted. Supplying both arguments
+requires an exact match. Each selected skill must resolve under the harness's
+authorized roots. Inspection runs locally and needs no provider credential.
+
+For example, after exporting a subset to `codex-roster.json`:
+
+```sh
+sr roster --roster codex-roster.json --json
+sr roster --roster codex-roster.json --snapshot before.json
+sr roster --roster codex-roster.json --diff before.json
+```
+
+Listings report their harness and inventory source. Counts and eligibility
+for configured or imported skills describe resolution against local files.
+Only the running harness can establish its live tool visibility. Snapshot
+diffs require the same workspace and harness. Page cursors for a selected
+harness are bound to its inventory and cannot continue in another harness.
 
 The foundation capabilities record Claude's adapter support and visibility
-semantics as unverified. Inspection therefore claims no precedence:
+semantics as unverified. Default Claude discovery therefore claims no precedence:
 - a skill is `unverified`;
 - same-name skills are `ambiguous`, with no winner.
 

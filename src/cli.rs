@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 mod eval_rosters;
 mod roster_manifest;
 
-const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--exclude-skill NAME_OR_ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--json] [--limit N] [--cursor TOKEN]\n       sr roster --snapshot FILE | --diff FILE\n       sr roster --export-manifest FILE --harness NAME [--include-skill NAME ...]\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S] | --sample-manifest FILE] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--complete-stages] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--calibration-thresholds-only] [--min-split-cases N] [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr tui --live (--context FILE | --transcript FILE --harness NAME) [--offline | --allow-network] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
+const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--exclude-skill NAME_OR_ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--harness NAME] [--roster FILE] [--json] [--limit N] [--cursor TOKEN]\n       sr roster [--harness NAME] [--roster FILE] (--snapshot FILE | --diff FILE)\n       sr roster --export-manifest FILE --harness NAME [--include-skill NAME ...]\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S] | --sample-manifest FILE] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--complete-stages] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--calibration-thresholds-only] [--min-split-cases N] [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr tui --live (--context FILE | --transcript FILE --harness NAME) [--offline | --allow-network] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
 
 const EVAL_HELP: &str = "sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S] | --sample-manifest FILE] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--complete-stages] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--calibration-thresholds-only] [--min-split-cases N] [--json | --table]\n\nEvaluate recorded or synthetic replay batches against local or comparison policies with bounded runtime and explicit accounting.\nWith --labels, score a labeled case frame against independent judgments, optionally over a stratified sample frozen before labels are joined.\nWith --sample-manifest FILE, reuse the ordered sample from an earlier JSON report or its sample_manifest object after checking the frame and seed. A rerun makes no new draw.\nWith --description-overlay FILE, compare digest-bound description edits against untouched files on the same judged cases, using fresh requests and the shared budget. Requires --online --allow-network --max-requests; no source files or production defaults are changed.\nWith --ranking-experiment multiview|passages, pair the default policy with bounded multi-view overflow retrieval or heading-selected rerank body excerpts. Requires --online --allow-network --max-requests. Failed attempts remain in the fixed judged cohort; incomplete pairs have no full-cohort loss delta. This evaluates one intervention without promoting it.\nWith --complete-stages, measure rerank even below the production gate within the same request and runtime caps. Production low-need decisions still abstain; incomplete measurements are reported separately. Requires --labels --online --max-requests and trusted network authorization.\nWith --save-replay-evidence FILE, retain canonical primary live cases as private frozen replay JSONL at a new path. This opt-in export contains redacted request and skill prose; the report identifies missing evidence and the archive digest. Variants are excluded.\nWith --replay-evidence and --calibration-output, join independently judged labels to frozen replay evidence and publish a private schema-4 calibration artifact. The destination must not exist. Preparation uses no provider, applies no policy, and does not evaluate holdout quality; preview the artifact with sr calibrate --evaluation FILE.\nWith --calibration-thresholds-only, prepare only gate and fit threshold tuning from a pre-adjudicated benchmark. Captured weights and existing priors stay fixed; no labels become new prior training. The default export still requires every training judgment to follow its captured case.\n";
 
@@ -383,13 +383,13 @@ fn command() -> Command {
                         .long("export-manifest")
                         .value_name("FILE")
                         .requires("harness")
-                        .conflicts_with_all(["snapshot", "diff", "limit", "cursor"]),
+                        .conflicts_with_all(["snapshot", "diff", "limit", "cursor", "roster"]),
                 )
                 .arg(
-                    Arg::new("harness")
-                        .long("harness")
-                        .value_name("NAME")
-                        .requires("export-manifest"),
+                    Arg::new("harness").long("harness").value_name("NAME"),
+                )
+                .arg(
+                    Arg::new("roster").long("roster").value_name("FILE"),
                 )
                 .arg(
                     Arg::new("include-skill")
@@ -6023,12 +6023,13 @@ fn doctor_command(clock: &EntryClock, doctor: &clap::ArgMatches) -> Result<Strin
             .filter(|path| !path.is_empty())
             .map(PathBuf::from);
         let manifest = doctor.get_one::<String>("roster").map(Path::new);
-        let roster = roster_manifest::for_descriptions(
+        let (_, roster) = roster_manifest::for_inspection(
             clock,
             &workspace,
             home.as_deref(),
             resolved.effective().roster_roots(),
             manifest,
+            None,
         )?;
         let entries: Vec<crate::experiments::SkillDescriptionEntry> = roster
             .advisory()
@@ -7429,7 +7430,7 @@ fn config_report(config: &ResolvedConfig) -> Value {
         "policy_fingerprint":config.effective().policy_fingerprint().as_str(),"settings":settings})
 }
 
-/// `sr roster`: inspect, snapshot or compare the Claude roots of the current
+/// `sr roster`: inspect, snapshot or compare the selected inventory in the current
 /// workspace. Output is JSON; tables belong to the renderer.
 fn roster_listing(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<String, Failure> {
     use crate::roster::inspect::{MAX_PAGE, PageError, listing, page};
@@ -7482,22 +7483,42 @@ fn roster_listing(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<Stri
             &target,
         );
     }
-    let roster = resolve_workspace_roster(
-        clock,
-        &workspace,
-        home.as_deref(),
-        config.effective().roster_roots(),
-        crate::roster::Visibility::Unverified,
-    )?;
+    let requested = matches.get_one::<String>("harness").map(String::as_str);
+    let manifest = matches.get_one::<String>("roster").map(Path::new);
+    let (harness, roster) = if manifest.is_none()
+        && requested.is_none_or(|harness| harness == crate::adapter::CLAUDE_CODE_ID)
+    {
+        // Default inspection reports ambiguous Claude bindings without
+        // assuming precedence. Preserve that view for explicitly named Claude.
+        (
+            crate::identity::HarnessId::new(crate::adapter::CLAUDE_CODE_ID).expect("fixed harness"),
+            resolve_workspace_roster(
+                clock,
+                &workspace,
+                home.as_deref(),
+                config.effective().roster_roots(),
+                crate::roster::Visibility::Unverified,
+            )?,
+        )
+    } else {
+        roster_manifest::for_inspection(
+            clock,
+            &workspace,
+            home.as_deref(),
+            config.effective().roster_roots(),
+            manifest,
+            requested,
+        )?
+    };
     if let Some(target) = matches.get_one::<String>("snapshot") {
-        let fresh = workspace_snapshot(&roster, &workspace, home.as_deref());
+        let fresh = workspace_snapshot(&roster, harness.as_str(), &workspace, home.as_deref());
         timely(clock)?;
         return export_snapshot(&fresh, &workspace.join(target));
     }
     if let Some(saved) = matches.get_one::<String>("diff") {
         let saved = crate::roster::snapshot::read_snapshot_file(&workspace.join(saved))
             .map_err(snapshot_failure)?;
-        let fresh = workspace_snapshot(&roster, &workspace, home.as_deref());
+        let fresh = workspace_snapshot(&roster, harness.as_str(), &workspace, home.as_deref());
         let diff = crate::roster::snapshot::diff(&saved, &fresh).map_err(snapshot_failure)?;
         timely(clock)?;
         let value = serde_json::to_value(&diff).map_err(|_| {
@@ -7509,7 +7530,10 @@ fn roster_listing(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<Stri
         })?;
         return Ok(format!("{value}\n"));
     }
-    let listing = listing(&roster);
+    let mut listing = listing(&roster);
+    if manifest.is_some() || harness.as_str() != crate::adapter::CLAUDE_CODE_ID {
+        listing.bind_cursor_to_harness(&harness);
+    }
     let page = page(&listing, cursor, limit).map_err(|error| match error {
         PageError::InvalidLimit => usage("--limit must be a whole number from 1 to 128"),
         PageError::InvalidCursor => usage("Unrecognized --cursor; restart without it"),
@@ -7520,7 +7544,16 @@ fn roster_listing(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<Stri
         ),
     })?;
     timely(clock)?;
-    Ok(format!("{}\n", page.to_json()))
+    let mut value = page.to_json();
+    value["harness"] = json!(harness.as_str());
+    value["inventory_source"] = json!(if manifest.is_some() {
+        "authorized-files"
+    } else if harness.as_str() == crate::adapter::CLAUDE_CODE_ID {
+        "claude-discovery"
+    } else {
+        "configured-roots"
+    });
+    Ok(format!("{value}\n"))
 }
 
 /// Keep ancestor metadata probes and root opens on the invocation's owned
@@ -7720,14 +7753,15 @@ fn validate_eval_roster_variant(
 /// A snapshot in this workspace's namespace; paths enter only as digests.
 fn workspace_snapshot(
     roster: &crate::roster::resolution::ResolvedRoster,
+    harness: &str,
     workspace: &Path,
     home: Option<&Path>,
 ) -> crate::roster::snapshot::Snapshot {
     let canonical =
         |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let home = home.map(canonical);
+    let home = home.filter(|_| harness == crate::adapter::CLAUDE_CODE_ID).map(canonical);
     let namespace = crate::roster::snapshot::Namespace::new(
-        crate::adapter::CLAUDE_CODE_ID,
+        harness,
         &canonical(workspace),
         home.as_deref(),
     );
