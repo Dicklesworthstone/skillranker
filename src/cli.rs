@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 mod eval_rosters;
 mod roster_manifest;
 
-const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--exclude-skill NAME_OR_ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--harness NAME] [--roster FILE] [--json] [--limit N] [--cursor TOKEN]\n       sr roster [--harness NAME] [--roster FILE] (--snapshot FILE | --diff FILE)\n       sr roster --export-manifest FILE --harness NAME [--include-skill NAME ...]\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S] | --sample-manifest FILE] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--complete-stages] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --compare-policy FILE [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--calibration-thresholds-only] [--min-split-cases N] [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr tui --live (--context FILE | --transcript FILE --harness NAME) [--offline | --allow-network] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
+const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME [--history-base FILE ...] | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--exclude-skill NAME_OR_ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--harness NAME] [--roster FILE] [--json] [--limit N] [--cursor TOKEN]\n       sr roster [--harness NAME] [--roster FILE] (--snapshot FILE | --diff FILE)\n       sr roster --export-manifest FILE --harness NAME [--include-skill NAME ...]\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S] | --sample-manifest FILE] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--complete-stages] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --compare-policy FILE [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--calibration-thresholds-only] [--min-split-cases N] [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME [--history-base FILE ...] | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr tui --live (--context FILE | --transcript FILE --harness NAME [--history-base FILE ...]) [--offline | --allow-network] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
 
 const EVAL_HELP: &str = "sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S] | --sample-manifest FILE] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--complete-stages] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --compare-policy FILE [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--calibration-thresholds-only] [--min-split-cases N] [--json | --table]\n\nEvaluate recorded or synthetic replay batches against local or comparison policies with bounded runtime and explicit accounting.\nWith --labels, score a labeled case frame against independent judgments, optionally over a stratified sample frozen before labels are joined.\nWith --sample-manifest FILE, reuse the ordered sample from an earlier JSON report or its sample_manifest object after checking the frame and seed. A rerun makes no new draw.\nWith --description-overlay FILE, compare digest-bound description edits against untouched files on the same judged cases, using fresh requests and the shared budget. Requires --online --allow-network --max-requests; no source files or production defaults are changed.\nWith --ranking-experiment multiview|passages, pair the default policy with bounded multi-view overflow retrieval or heading-selected rerank body excerpts. Requires --online --allow-network --max-requests. Failed attempts remain in the fixed judged cohort; incomplete pairs have no full-cohort loss delta. This evaluates one intervention without promoting it.\nWith --complete-stages, measure rerank even below the production gate within the same request and runtime caps. Production low-need decisions still abstain; incomplete measurements are reported separately. Requires --labels --online --max-requests and trusted network authorization.\nWith --save-replay-evidence FILE, retain canonical primary live cases as private frozen replay JSONL at a new path. This opt-in export contains redacted request and skill prose; the report identifies missing evidence and the archive digest. Variants are excluded.\nWith --replay-evidence and --calibration-output, join independently judged labels to frozen replay evidence and publish a private schema-4 calibration artifact. The destination must not exist. Preparation uses no provider, applies no policy, and does not evaluate holdout quality; preview the artifact with sr calibrate --evaluation FILE.\nWith --calibration-thresholds-only, prepare only gate and fit threshold tuning from a pre-adjudicated benchmark. Captured weights and existing priors stay fixed; no labels become new prior training. The default export still requires every training judgment to follow its captured case.\nWith --labels, --replay-evidence and --compare-policy, score a local policy against the observed baseline on the original live frame, offline. Uncaptured or unmeasurable pairs retain whole-cohort loss bounds.\n";
 
@@ -26,13 +26,39 @@ const STATS_HELP: &str = "sr stats [--since DURATION] [--by-skill] [--dir DIR] [
 
 const GAPS_HELP: &str = "sr gaps [--dir DIR] [--input FILE] [--json | --table]\n\nReport suspected coverage or retrieval gaps from retained evidence. High-need/low-fit signals require measured estimates and complete context; unknown context and prospective proposals are reported separately.\n";
 
-const TUI_HELP: &str = "sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr tui --live (--context FILE | --transcript FILE --harness NAME) [--roster FILE] [--require-skill ID] [--exclude-skill NAME_OR_ID] [--offline | --allow-network] [--no-cache] [--no-ledger] [--no-persist] [--timeout-ms MS] [--rows N] [--json]\n\nInspect retained historical rankings, or explicitly rank one session file with --live. Live mode uses the ordinary provider and trusted network-consent gates, pins the selected session and branch, and requires optional --features tui support with its own controlling terminal. Live r/watch refreshes have fresh bounded deadlines and starts at least five seconds apart. Number keys revalidate the exact current local target without another provider call; no skill is executed. Historical selection remains non-actionable. Keys: 1-5 select, r refresh, w watch, e evidence, q/Escape quit. --keys is historical-only. Terminal output and machine-readable stdout remain separate.\n";
+const TUI_HELP: &str = "sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr tui --live (--context FILE | --transcript FILE --harness NAME [--history-base FILE ...]) [--roster FILE] [--require-skill ID] [--exclude-skill NAME_OR_ID] [--offline | --allow-network] [--no-cache] [--no-ledger] [--no-persist] [--timeout-ms MS] [--rows N] [--json]\n\nInspect retained historical rankings, or explicitly rank one session file with --live. Live mode uses the ordinary provider and trusted network-consent gates, pins the selected session and branch, and requires optional --features tui support with its own controlling terminal. Live r/watch refreshes have fresh bounded deadlines and starts at least five seconds apart. Number keys revalidate the exact current local target without another provider call; no skill is executed. Historical selection remains non-actionable. Keys: 1-5 select, r refresh, w watch, e evidence, q/Escape quit. --keys is historical-only. Terminal output and machine-readable stdout remain separate.\n";
 
 const BUDGET_HELP: &str = "sr budget [--max-attempts N --window 1h [--apply]] [--json]\n\nInspect the optional shared HTTP-attempt allowance and its accounting health, or preview and, with --apply, configure it: 1 to 10,000 admissions per fixed one-hour UTC window for each endpoint origin, across this user's local sr processes. No network request is made.\n";
 const SNOOZE_HELP: &str = "sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n\nPreview, then with --apply write, a temporary advisory snooze in the recorded event's workspace, session and agent branch. DURATION is 1m to 24h (e.g. 30m, 2h). Explicit skill requests still resolve; a snooze is not a usefulness label.\n";
 const FEEDBACK_HELP: &str = "sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n\nRecord explicit feedback or paired corrective labels for a historical ranking event.\n";
 
-const OBSERVE_HELP: &str = "sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n\nIngest session tool events, record loaded skill observations, attribute to recent emissions, and advance observation watermark.\n";
+const OBSERVE_HELP: &str = "sr observe [--context FILE | --transcript FILE --harness NAME [--history-base FILE ...] | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n\nIngest session tool events, record loaded skill observations, attribute to recent emissions, and advance observation watermark.\n";
+
+fn history_base_arg() -> Arg {
+    Arg::new("history-base")
+        .long("history-base")
+        .value_name("FILE")
+        .help("Authorize a Codex predecessor rollout; repeat from nearest to oldest")
+        .requires_all(["transcript", "harness"])
+        .action(ArgAction::Append)
+}
+
+fn history_bases(matches: &clap::ArgMatches) -> Result<Vec<crate::roster::LocalPath>, Failure> {
+    let paths: Vec<_> = matches
+        .get_many::<String>("history-base")
+        .into_iter()
+        .flatten()
+        .map(|path| crate::roster::LocalPath::new(PathBuf::from(path)))
+        .collect();
+    let codex = matches
+        .get_one::<String>("harness")
+        .is_some_and(|id| id == crate::context::codex::HARNESS_ID)
+        && matches.get_one::<String>("transcript").is_some();
+    crate::context::source::validate_history_bases(&paths, codex).map_err(|_| {
+        invalid("--history-base requires an explicit Codex transcript and a bounded list of predecessor files")
+    })?;
+    Ok(paths)
+}
 
 fn tui_parser() -> Command {
     let mut command = Command::new("tui")
@@ -87,6 +113,7 @@ fn tui_parser() -> Command {
                 .conflicts_with("transcript")
                 .action(ArgAction::Set),
         )
+        .arg(history_base_arg())
         .arg(
             Arg::new("transcript")
                 .long("transcript")
@@ -223,6 +250,7 @@ fn command() -> Command {
                 .action(ArgAction::Set)
                 .conflicts_with_all(["transcript", "session"]),
         )
+        .arg(history_base_arg())
         .arg(
             Arg::new("transcript")
                 .long("transcript")
@@ -962,6 +990,7 @@ fn command() -> Command {
                         .action(ArgAction::Set)
                         .conflicts_with_all(["transcript", "session"]),
                 )
+                .arg(history_base_arg())
                 .arg(
                     Arg::new("transcript")
                         .long("transcript")
@@ -2228,6 +2257,7 @@ fn live_tui_args(matches: &clap::ArgMatches) -> Result<crate::pipeline::RankArgs
             // may retarget this long-lived viewer.
             context,
             transcript,
+            history_bases: history_bases(matches)?,
             harness,
             ..Default::default()
         },
@@ -3172,6 +3202,8 @@ fn observe_owned(
         && harness_opt.is_some_and(|harness| harness == crate::context::pi::HARNESS_ID);
     let codex_native = transcript_file.is_some()
         && harness_opt.is_some_and(|harness| harness == crate::context::codex::HARNESS_ID);
+    let history_bases = history_bases(matches)?;
+    let mut observation_source = None;
     let roster_file = matches.get_one::<String>("roster");
     if (pi_native || codex_native)
         && (roster_file.is_none() || config.effective().roster_roots().is_empty())
@@ -3285,12 +3317,13 @@ fn observe_owned(
             let bytes_scanned = snapshot.cursor.byte_offset;
             (snapshot.context, bytes_scanned)
         } else if codex_native {
-            let snapshot = crate::context::codex::snapshot_codex(
+            let snapshot = crate::context::codex::snapshot_codex_with_bases(
                 invocation,
                 cx,
                 &transcript_path,
                 &workspace,
                 crate::context::jsonl::CursorKind::Observation,
+                &crate::context::source::history_base_paths(&history_bases, &workspace),
             )
             .map_err(|error| {
                 let kind = error.kind();
@@ -3314,6 +3347,18 @@ fn observe_owned(
             }
             // Rollback and later durable completions can change effective
             // evidence. Replay the bounded snapshot under native event keys.
+            let tip = snapshot.source_version.ok_or_else(|| {
+                (
+                    3u8,
+                    "insufficient-context",
+                    "Codex observation requires a verified source generation".into(),
+                )
+            })?;
+            observation_source = Some(
+                crate::context::freshness::SourceFence::new(transcript_path, tip, None)
+                    .with_prefixes(snapshot.base_versions),
+            );
+            native_cursor_event_id = snapshot.cursor.last_event_id;
             let bytes_scanned = snapshot.cursor.byte_offset;
             (snapshot.context, bytes_scanned)
         } else {
@@ -3890,6 +3935,7 @@ fn observe_owned(
             &new_cursor,
             expected_cursor_gen,
             native_observation_windows,
+            observation_source,
         )
     } else {
         crate::storage::ledger::record_imported_observations_with_cursor(
@@ -3903,6 +3949,18 @@ fn observe_owned(
         )
     };
     recorded.map_err(|err| match err {
+        crate::storage::StoreError::TranscriptChanged => (
+            crate::output::ErrorKind::Superseded.exit_code() as u8,
+            "superseded",
+            "The Codex rollout changed before its observations could be recorded".into(),
+        ),
+        crate::storage::StoreError::Runtime(crate::runtime::RuntimeError::LateResultSuppressed) => {
+            (
+                6u8,
+                "timeout",
+                "Observation publication exceeded its deadline".into(),
+            )
+        }
         crate::storage::StoreError::RecordConflict => (
             crate::output::ErrorKind::RevisionConflict.exit_code() as u8,
             crate::output::ErrorKind::RevisionConflict.as_str(),
@@ -6481,6 +6539,10 @@ fn rank_command(
         claude_hook: false,
         context,
         transcript,
+        history_bases: rank_matches
+            .map(history_bases)
+            .transpose()?
+            .unwrap_or_default(),
         harness,
         cass_session,
         latest: rank_matches.is_some_and(|m| m.get_flag("latest")),
@@ -6788,6 +6850,7 @@ fn hook_claude_command(clock: &EntryClock, m: &clap::ArgMatches) -> Result<Strin
         claude_hook: true,
         context: None,
         transcript: None,
+        history_bases: Vec::new(),
         harness: None,
         cass_session: None,
         latest: false,

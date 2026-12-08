@@ -192,7 +192,7 @@ impl Fixture {
         Connection::open(self.root.join("data/sr/ledger.sqlite3")).unwrap()
     }
 
-    fn counts(&self) -> (u64, u64, u64) {
+    fn counts(&self) -> (i64, i64, i64) {
         self.connection().query_row(
             "SELECT (SELECT count(*) FROM ranking_events), (SELECT count(*) FROM observations), (SELECT count(*) FROM session_cursors)",
             [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -1133,6 +1133,91 @@ fn paginated_native_mcp_snapshot_upgrades_one_observation_and_survives_replay() 
         !preview["provider_request"].is_null(),
         "canonical UI output cannot prove the full reference reached model context"
     );
+}
+
+#[test]
+fn reverted_paginated_cli_ranks_retained_work_and_isolates_discarded_loads() {
+    const THREAD: &str = "0195fb18-52b3-7000-8000-000000000001";
+    const REPLACEMENT: &str = "0195fb18-52b3-7000-8000-000000000002";
+    const ABANDONED: &str = "DISCARDED_REQUEST_CANARY";
+
+    let fixture = Fixture::new();
+    let base = format!("rollout-2026-01-01T00-00-00-{THREAD}.jsonl");
+    let leaf = format!("rollout-2026-01-01T00-01-00-{THREAD}_{REPLACEMENT}.jsonl");
+    let encode = |rows: &[Value], start: u64| {
+        let mut text = String::new();
+        for (index, row) in rows.iter().enumerate() {
+            let mut row = row.clone();
+            row["ordinal"] = json!(start + index as u64);
+            if row["type"] == "session_meta" {
+                row["payload"]["id"] = json!(THREAD);
+                row["payload"]["session_id"] = json!(THREAD);
+            }
+            if row["payload"].get("thread_id").is_some() {
+                row["payload"]["thread_id"] = json!(THREAD);
+            }
+            text.push_str(&row.to_string());
+            text.push('\n');
+        }
+        text
+    };
+    let retained = paginated_base(&fixture);
+    let prefix = encode(&retained, 0);
+    let end = retained.len() as u64;
+    let load = paginated_skill("turn-1", "completed", Some(&fixture.skill_text));
+    let suffix = encode(&[
+        load.clone(),
+        record("event_msg", json!({"type":"task_started","turn_id":"turn-2","root_turn_id":"turn-2"})),
+        paginated_user("turn-2", "abandoned-user", ABANDONED),
+    ], end);
+    fs::write(fixture.workspace.join(&base), format!("{prefix}{suffix}")).unwrap();
+    let mut header = retained[0].clone();
+    header["payload"]["history_base"] = json!({
+        "thread_id": THREAD,
+        "end_byte_offset": prefix.len(),
+        "end_ordinal_exclusive": end,
+    });
+    let leaf_path = fixture.workspace.join(&leaf);
+    fs::write(&leaf_path, encode(&[header.clone()], end)).unwrap();
+    let args = |command, path: &str| {
+        [command, "--transcript", path, "--harness", "codex", "--roster", "codex-roster.json", "--json"]
+            .map(str::to_owned)
+    };
+    let base_observe = args("observe", &base);
+    fixture.ok(&base_observe.each_ref().map(String::as_str));
+    let abandoned_observations = fixture.observations();
+    assert_eq!(abandoned_observations.len(), 1);
+    assert_eq!(abandoned_observations[0].2, "loaded");
+
+    let rank = args("rank", &leaf);
+    let mut preview_args = rank.each_ref().map(String::as_str).to_vec();
+    preview_args.extend(["--history-base", &base, "--dry-run", "--no-persist"]);
+    let preview = fixture.ok(&preview_args);
+    let request = provider_request(&preview);
+    assert_eq!(request["state"]["latest_user_request"], PROMPT);
+    assert!(!request.to_string().contains(ABANDONED));
+
+    let observe = args("observe", &leaf);
+    let mut observe_args = observe.each_ref().map(String::as_str).to_vec();
+    let before_refusal = fixture.counts();
+    assert!(!fixture.run(&observe_args).status.success());
+    observe_args.extend(["--history-base", &base, "--history-base", &base]);
+    assert!(!fixture.run(&observe_args).status.success());
+    assert_eq!(fixture.counts(), before_refusal);
+    observe_args.truncate(observe_args.len() - 2);
+    fixture.ok(&observe_args);
+    assert_eq!(fixture.observations(), abandoned_observations);
+
+    // A fresh invocation on the replacement branch must get its own receipt,
+    // even if the tool and item ID match a receipt from the abandoned suffix.
+    fs::write(&leaf_path, encode(&[header, load], end)).unwrap();
+    fixture.ok(&observe_args);
+    let both = fixture.observations();
+    assert_eq!(both.len(), 2);
+    assert_ne!(both[0].3, both[1].3);
+    assert!(both.iter().all(|row| row.2 == "loaded"));
+    fixture.ok(&observe_args);
+    assert_eq!(fixture.observations(), both);
 }
 
 #[test]

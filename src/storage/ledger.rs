@@ -34,6 +34,8 @@ use std::time::Duration;
 
 pub mod description_diagnostics;
 pub mod inspection;
+#[cfg(test)]
+mod observation_fence_tests;
 
 pub const LEDGER_FILE: &str = "ledger.sqlite3";
 pub const LEDGER_APPLICATION_ID: i64 = 0x53524C47; // SRLG: SkillRanker Ledger
@@ -5484,6 +5486,26 @@ impl LedgerStore {
 
         self.directory.verify_database_file(&self.file, clock, cx)?;
         check_work(clock, cx)?;
+        // The transcript can change while acquiring the SQLite writer lock.
+        // Validate the captured physical history inside the transaction so a
+        // refused generation leaves both observations and cursor untouched.
+        if let ObservationAttribution::NativeTimed {
+            source: Some(fence),
+            ..
+        } = &attribution
+        {
+            fence
+                .validate_on_worker(&clock)
+                .map_err(|error| match error {
+                    crate::context::freshness::FreshnessError::Changed => {
+                        StoreError::TranscriptChanged
+                    }
+                    crate::context::freshness::FreshnessError::Deadline => {
+                        StoreError::Runtime(crate::runtime::RuntimeError::LateResultSuppressed)
+                    }
+                })?;
+            check_work(clock, cx)?;
+        }
         tx.commit()?;
 
         self.stamp.data_generation = new_data_gen;
@@ -6991,15 +7013,17 @@ pub fn record_acknowledgment(
     res.value
 }
 
-enum ObservationAttribution {
-    Infer,
+enum ObservationAttribution {    Infer,
     Unknown,
-    NativeTimed(BTreeMap<String, NativeInvocationWindow>),
+    NativeTimed {
+        windows: BTreeMap<String, NativeInvocationWindow>,
+        source: Option<crate::context::freshness::SourceFence>,
+    },
 }
 
 impl ObservationAttribution {
     fn is_native(&self) -> bool {
-        matches!(self, Self::NativeTimed(_))
+        matches!(self, Self::NativeTimed { .. })
     }
 
     fn attribution_bounds(&self, observation: &NewObservation) -> Option<(u64, u64)> {
@@ -7009,7 +7033,7 @@ impl ObservationAttribution {
                 Some((time.saturating_sub(1_800_000), time))
             }
             Self::Unknown => None,
-            Self::NativeTimed(windows) => {
+            Self::NativeTimed { windows, .. } => {
                 let window = windows.get(&observation.observation_id)?;
                 let min_time = window.after_unix_ms.checked_add(1)?.max(
                     window
@@ -7038,6 +7062,7 @@ pub(crate) fn record_native_observations_with_cursor(
     cursor: &SessionCursor,
     expected_cursor_gen: Option<u64>,
     native_observation_windows: BTreeMap<String, NativeInvocationWindow>,
+    source: Option<crate::context::freshness::SourceFence>,
 ) -> Result<bool, StoreError> {
     record_observations_with_cursor_attribution(
         invocation,
@@ -7047,7 +7072,7 @@ pub(crate) fn record_native_observations_with_cursor(
         observations,
         cursor,
         expected_cursor_gen,
-        ObservationAttribution::NativeTimed(native_observation_windows),
+        ObservationAttribution::NativeTimed { windows: native_observation_windows, source },
     )
 }
 

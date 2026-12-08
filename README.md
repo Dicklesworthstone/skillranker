@@ -1008,7 +1008,10 @@ authorized by configured `roster.roots`. The
 [Codex input guide](docs/adapter-codex-legacy.md) covers roster preparation and
 the pinned source contract.
 
-The reader supports complete, self-contained legacy and paginated root rollouts.
+The reader supports complete legacy and paginated root rollouts. For a paginated
+same-thread revert, add `--history-base FILE` for each predecessor, starting with
+the immediate predecessor. Ranking and observation use the exact retained prefix
+of each file. A request or skill load in a discarded suffix stays on its old branch.
 Canonical user events or paginated `UserMessage` items supply the actual request;
 model-facing user/developer injections do not acquire user authority. Native
 turn/item ownership keeps late completions with their original turn. Exact
@@ -1042,7 +1045,7 @@ skills eligible and leaves timed adoption unknown for completed-only records.
 `--no-tools` removes their tool-context output from provider disclosure.
 
 Ranking and observation refuse unfinished or windowed histories, unpaired legacy
-results, external/inherited histories, paginated rollback/revert, and unsupported
+results, missing revert predecessors, forks, paginated in-file rollback, and unsupported
 lifecycle forms before durable use. This manual input does not discover sessions,
 infer Codex's skill inventory, install hooks, or qualify native conformance.
 

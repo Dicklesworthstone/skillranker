@@ -43,6 +43,8 @@ pub struct SourceOptions {
     pub claude_hook: bool,
     pub context: Option<LocalPath>,
     pub transcript: Option<LocalPath>,
+    /// Explicit physical ancestors for a paginated Codex rollout, nearest first.
+    pub history_bases: Vec<LocalPath>,
     pub harness: Option<HarnessId>,
     pub cass_session: Option<LocalPath>,
     pub latest: bool,
@@ -278,6 +280,32 @@ fn validate_path(path: &LocalPath) -> Result<(), SourceError> {
     }
 }
 
+pub(crate) fn validate_history_bases(
+    paths: &[LocalPath],
+    explicit_codex: bool,
+) -> Result<(), SourceError> {
+    if !paths.is_empty() && !explicit_codex {
+        return Err(SourceError::ConflictingFlags);
+    }
+    if paths.len() > super::codex::MAX_HISTORY_BASES {
+        return Err(SourceError::InvalidPath);
+    }
+    for path in paths {
+        validate_path(path)?;
+        if path.as_path() == Path::new("-") {
+            return Err(SourceError::InvalidPath);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn history_base_paths(paths: &[LocalPath], workspace: &Path) -> Vec<std::path::PathBuf> {
+    paths
+        .iter()
+        .map(|path| workspace.join(path.as_path()))
+        .collect()
+}
+
 impl SourceOptions {
     /// Discovery is lazy and receives the child-effect restriction before it can
     /// run. Explicit source errors never invoke it. `interactive` means a usable
@@ -289,6 +317,14 @@ impl SourceOptions {
         interactive: bool,
         discover: impl FnOnce(&WorkspaceId, SourcePolicy) -> Result<SessionInventory, SourceError>,
     ) -> Result<SelectionOutcome, SourceError> {
+        validate_history_bases(
+            &self.history_bases,
+            self.transcript.is_some()
+                && self
+                    .harness
+                    .as_ref()
+                    .is_some_and(|id| id.as_str() == super::codex::HARNESS_ID),
+        )?;
         let mode = select_source(SourceRequest {
             claude_hook: self.claude_hook,
             context_file: self.context.is_some(),

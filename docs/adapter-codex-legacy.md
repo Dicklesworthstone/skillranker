@@ -1,7 +1,8 @@
 # Codex rollout JSONL transcript input
 
-`--harness codex --transcript ROLLOUT.jsonl` selects an explicit, self-contained
-Codex legacy or paginated root rollout. Ranking and observation require an
+`--harness codex --transcript ROLLOUT.jsonl` selects a Codex legacy or paginated
+rollout. A paginated same-thread revert also requires its predecessor files.
+Ranking and observation require an
 explicit file-backed roster and the independently selected workspace. This is
 the manual input contract `rollout-jsonl-4` on Unix platforms.
 
@@ -138,8 +139,33 @@ claim that a native tool executed twice.
 
 Rollback across compaction checkpoints, causal `user_input_order` mutations,
 and unmatched raw user boundaries require history the reader cannot reconstruct
-unambiguously. Those cases are refused. Paginated rollback markers and externally based revert
-histories require a different history reconstruction and remain refused.
+unambiguously. The reader refuses those cases and paginated in-file rollback markers.
+
+### Paginated same-thread reverts
+
+After a revert, pass the replacement rollout as `--transcript`. Repeat
+`--history-base` for its immediate predecessor, then the predecessor of that
+file, until the chain reaches a self-contained root. Use the original Codex
+rollout filenames. With the paths in shell variables, run:
+
+```bash
+sr rank --harness codex --roster codex-roster.json --transcript "$replacement" \
+  --history-base "$previous" --history-base "$root" --dry-run --no-persist --json
+sr observe --harness codex --roster codex-roster.json --transcript "$replacement" \
+  --history-base "$previous" --history-base "$root" --json
+```
+
+The reader checks each file's workspace and stable thread ID. Each replacement
+header must name the preceding physical rollout and specify an exclusive byte
+offset and record ordinal that agree on a complete JSONL boundary. Only the
+retained prefixes and the replacement contribute requests, tool evidence, and
+branch identity. An old ranking or load from the discarded suffix cannot suppress
+a recommendation on the replacement branch.
+
+Up to 32 predecessor files share the command's existing byte and record limits.
+Missing, extra, repeated, or out-of-order predecessors fail admission. The
+operator supplies every path explicitly. An append to a discarded suffix leaves
+the retained prefix valid. A change to retained bytes invalidates the snapshot.
 
 ### Compaction
 
@@ -264,9 +290,9 @@ unpaired legacy results cannot authorize native ranking,
 observation writes, cache reuse, or stored loaded-state suppression. No path
 named by a rollout is opened to recover missing history.
 
-The reader refuses external `history_base`, inherited or forked root history,
+The reader refuses unresolved `history_base` references, cross-thread or forked history,
 subagent/realtime histories, unsupported source variants, retained-context
-mutations, paginated rollback/revert histories, terminal events with undeclared
+mutations, paginated in-file rollback markers, terminal events with undeclared
 or missing native turn ownership, and unmodeled response/event forms. Use an independently prepared normalized
 context when those formats need their own history reconstruction. Native hooks,
 automatic discovery, RPC streams, skill inventory inference, and broad Codex

@@ -2161,25 +2161,30 @@ async fn rank_once(
             } else {
                 args.workspace.join(path.as_path())
             };
-            let snapshot = crate::context::codex::snapshot_codex(
+            let snapshot = crate::context::codex::snapshot_codex_with_bases(
                 invocation,
                 cx,
                 &transcript_path,
                 &args.workspace,
                 CursorKind::Ranking,
+                &crate::context::source::history_base_paths(&args.source_options.history_bases, &args.workspace),
             )
             .map_err(|error| failure(error.kind(), error.to_string()))?;
-            // An incomplete or externally based Codex rollout cannot establish the
-            // branch scope needed by cache, ledger, and loaded-state reuse.
+            // Only a complete, authorized lineage establishes the scope of
+            // cached decisions, ledger observations and explicit selections.
             if !snapshot.attribution_complete {
                 return Err(failure(
                     ErrorKind::InsufficientContext,
                     "Codex ranking requires a complete transcript with verified active history",
                 ));
             }
-            progress.source_fence = snapshot.source_version.clone().map(|version| {
-                crate::context::freshness::SourceFence::new(transcript_path, version, None)
-            });
+            let tip = snapshot.source_version.ok_or_else(|| {
+                failure(ErrorKind::InsufficientContext, "Codex ranking requires a verified source generation")
+            })?;
+            progress.source_fence = Some(
+                crate::context::freshness::SourceFence::new(transcript_path, tip, None)
+                    .with_prefixes(snapshot.base_versions)
+            );
             transcript_gaps = snapshot.missing_tool_counterpart;
             native_selected_leaf = snapshot.cursor.last_event_id;
             native_skill_selections = snapshot
