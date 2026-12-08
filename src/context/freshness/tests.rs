@@ -197,6 +197,68 @@ fn captured_complete_records_survive_an_unfinished_append_but_not_its_completion
 }
 
 #[test]
+fn inherited_history_checks_every_consumed_prefix_and_the_live_tip() {
+    use crate::context::jsonl::FileIdentity;
+
+    let root = directory();
+    let leaf = root.join("current.jsonl");
+    let bases = [root.join("previous.jsonl"), root.join("origin.jsonl")];
+    let retained = b"retained bytes\n";
+    let discarded = b"another branch\n";
+    let tip = b"new turn\n";
+    let identity = |path: &Path| FileIdentity::from_metadata(&fs::metadata(path).unwrap());
+
+    fs::write(&leaf, tip).unwrap();
+    let prefixes = bases
+        .iter()
+        .map(|path| {
+            fs::write(path, [retained.as_slice(), discarded].concat()).unwrap();
+            let version = SourceVersion::captured_prefix(identity(path), &[(0, retained)]);
+            (path.clone(), version)
+        })
+        .collect();
+    let fence = SourceFence::new(
+        leaf.clone(),
+        SourceVersion::captured(identity(&leaf), &[(0, tip)]),
+        None,
+    )
+    .with_prefixes(prefixes);
+    let clock = clock();
+    assert_eq!(fence.validate_on_worker(&clock), Ok(()));
+
+    for path in &bases {
+        // Later records in an older physical file are outside the fork.
+        append(path, b"later record\n");
+        assert_eq!(fence.validate_on_worker(&clock), Ok(()));
+        fs::write(path, retained).unwrap();
+        assert_eq!(fence.validate_on_worker(&clock), Ok(()));
+
+        fs::write(path, b"modified bytes\n").unwrap();
+        assert_eq!(
+            fence.validate_on_worker(&clock),
+            Err(FreshnessError::Changed)
+        );
+        fs::write(path, retained).unwrap();
+    }
+    append(&leaf, b"next turn");
+    assert_eq!(fence.validate_on_worker(&clock), Ok(()));
+    append(&leaf, b"\n");
+    assert_eq!(
+        fence.validate_on_worker(&clock),
+        Err(FreshnessError::Changed)
+    );
+    fs::write(&leaf, tip).unwrap();
+
+    let replacement = root.join("replacement.jsonl");
+    fs::write(&replacement, retained).unwrap();
+    fs::rename(replacement, &bases[1]).unwrap();
+    assert_eq!(
+        fence.validate_on_worker(&clock),
+        Err(FreshnessError::Changed)
+    );
+}
+
+#[test]
 fn rewrite_compaction_and_same_bytes_replacement_invalidate_the_captured_generation() {
     for mutation in ["rewrite", "compact", "replace"] {
         let root = directory();

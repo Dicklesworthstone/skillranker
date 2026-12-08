@@ -2240,3 +2240,173 @@ fn paginated_conflicting_times_and_unpaired_client_results_cannot_establish_succ
     assert_eq!(last_tool(&snapshot).status, ToolStatus::Unknown);
     assert_eq!(last_tool(&snapshot).name.as_str(), "unrelated.Read");
 }
+
+const REVERT_THREAD: &str = "01234567-89ab-4cde-8abc-000000000001";
+const FIRST_REVERT: &str = "01234567-89ab-4cde-8abc-000000000002";
+const SECOND_REVERT: &str = "01234567-89ab-4cde-8abc-000000000003";
+
+fn revert_path(root: &Path, physical: &str) -> std::path::PathBuf {
+    let suffix = if physical == REVERT_THREAD {
+        String::new()
+    } else {
+        format!("_{physical}")
+    };
+    root.join(format!(
+        "rollout-2026-11-30T12-00-00-{REVERT_THREAD}{suffix}.jsonl"
+    ))
+}
+
+fn segment_bytes(root: &Path, parent: Option<(&str, u64, usize)>, body: &[Value]) -> Vec<u8> {
+    let mut meta = header(root);
+    meta["payload"]["history_mode"] = json!("paginated");
+    meta["payload"]["id"] = json!(REVERT_THREAD);
+    meta["payload"]["session_id"] = json!(REVERT_THREAD);
+    let mut ordinal = 0;
+    if let Some((physical, end, count)) = parent {
+        ordinal = end;
+        meta["payload"]["history_base"] = json!({
+            "thread_id": physical, "end_ordinal_exclusive": end, "end_byte_offset": count
+        });
+    }
+    let mut records = vec![meta];
+    records.extend_from_slice(body);
+    for row in &mut records {
+        row["ordinal"] = json!(ordinal);
+        ordinal += 1;
+        if row["payload"]["type"] == "item_completed" {
+            row["payload"]["thread_id"] = json!(REVERT_THREAD);
+        }
+    }
+    bytes(&records)
+}
+
+#[test]
+fn same_thread_reverts_compose_only_the_authorized_prefix_of_each_rollout() {
+    use skillranker::context::codex::snapshot_codex_with_bases;
+    use std::io::Write;
+    let root = support::private_store_dir("codex-revert-chain");
+    let original = revert_path(&root, REVERT_THREAD);
+    let first = revert_path(&root, FIRST_REVERT);
+    let leaf = revert_path(&root, SECOND_REVERT);
+    let prefix = segment_bytes(
+        &root,
+        None,
+        &[
+            paginated_start("root-turn"),
+            paginated_user("root-turn", "root-input", "Retain the original task."),
+        ],
+    );
+    let middle = segment_bytes(
+        &root,
+        Some((REVERT_THREAD, 3, prefix.len())),
+        &[
+            paginated_start("kept-turn"),
+            paginated_user("kept-turn", "kept-input", "Resume this retained request."),
+        ],
+    );
+    let tip = segment_bytes(&root, Some((FIRST_REVERT, 6, middle.len())), &[]);
+    fs::write(&leaf, &tip).unwrap();
+    // Both files have later bytes, including an unsupported record and an
+    // oversized unfinished line. Neither byte belongs to the live history.
+    let invalid_suffix = vec![b'x'; CursorKind::Ranking.byte_cap() as usize + 1];
+    fs::write(&original, [&prefix[..], &invalid_suffix].concat()).unwrap();
+    fs::write(&first, [&middle[..], b"unsupported\n"].concat()).unwrap();
+    let inv = invocation();
+    let cx = inv.request_cx().unwrap();
+    let bases = [first.clone(), original.clone()];
+    let read = |kind| snapshot_codex_with_bases(&inv, &cx, &leaf, &root, kind, &bases).unwrap();
+    let before = read(CursorKind::Observation);
+    assert!(before.attribution_complete);
+    assert_eq!(before.cursor.byte_offset, tip.len() as u64);
+    assert_eq!(
+        before.context.current_request.text.as_str(),
+        "Resume this retained request."
+    );
+    assert!(
+        before
+            .context
+            .events
+            .iter()
+            .any(|e| e.text.as_str() == "Retain the original task.")
+    );
+
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&first)
+        .unwrap()
+        .write_all(b"more retired data\n")
+        .unwrap();
+    assert_eq!(read(CursorKind::Observation), before);
+    let tip = segment_bytes(
+        &root,
+        Some((FIRST_REVERT, 6, middle.len())),
+        &[
+            paginated_start("live-turn"),
+            paginated_user("live-turn", "live-input", "New request."),
+        ],
+    );
+    fs::write(&leaf, &tip).unwrap();
+    let after = read(CursorKind::Ranking);
+    assert_eq!(after.context.current_request.text.as_str(), "New request.");
+    assert_eq!(after.context.branch_id, before.context.branch_id);
+    assert_eq!(after.cursor.byte_offset, tip.len() as u64);
+
+    // A retained predecessor edit binds another branch, even at the same cutoff.
+    let replaced = String::from_utf8(prefix)
+        .unwrap()
+        .replace("original task", "modified task");
+    fs::write(&original, replaced).unwrap();
+    assert_ne!(
+        read(CursorKind::Ranking).context.branch_id,
+        after.context.branch_id
+    );
+}
+
+#[test]
+fn revert_rejects_missing_wrong_and_inconsistent_physical_predecessors() {
+    use skillranker::context::codex::snapshot_codex_with_bases;
+    let root = support::private_store_dir("codex-revert-boundaries");
+    let original = revert_path(&root, REVERT_THREAD);
+    let leaf = revert_path(&root, FIRST_REVERT);
+    let body = [
+        paginated_start("a"),
+        paginated_user("a", "u", "Kept request."),
+    ];
+    let prefix = segment_bytes(&root, None, &body);
+    fs::write(&original, &prefix).unwrap();
+    let inv = invocation();
+    let cx = inv.request_cx().unwrap();
+    let read = |bases: &[std::path::PathBuf]| {
+        snapshot_codex_with_bases(&inv, &cx, &leaf, &root, CursorKind::Ranking, bases)
+    };
+    for (end, count) in [
+        (3, prefix.len() - 1),
+        (2, prefix.len()),
+        (4, prefix.len()),
+        (3, prefix.len() + 1),
+    ] {
+        fs::write(
+            &leaf,
+            segment_bytes(&root, Some((REVERT_THREAD, end, count)), &[]),
+        )
+        .unwrap();
+        assert!(read(std::slice::from_ref(&original)).is_err());
+    }
+    let tip = segment_bytes(&root, Some((REVERT_THREAD, 3, prefix.len())), &[]);
+    fs::write(&leaf, &tip).unwrap();
+    assert!(read(&[]).is_err());
+    assert!(read(std::slice::from_ref(&leaf)).is_err());
+    assert!(read(&[original.clone(), original.clone()]).is_err());
+    let wrong = revert_path(&root, SECOND_REVERT);
+    fs::write(&wrong, &prefix).unwrap();
+    assert!(read(&[wrong]).is_err());
+    let original_text = String::from_utf8(prefix).unwrap();
+    for corrupt in [
+        original_text.replacen("\"ordinal\":1", "\"ordinal\":0", 1),
+        original_text.replace(REVERT_THREAD, SECOND_REVERT),
+    ] {
+        assert_ne!(corrupt, original_text);
+        fs::write(&original, corrupt).unwrap();
+        assert!(read(std::slice::from_ref(&original)).is_err());
+    }
+}

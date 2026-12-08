@@ -3,7 +3,7 @@
 //! This independently implemented reader follows the persisted JSONL
 //! contract at openai/codex f7184ab8493eee998df5920d8f27d4c204e04536.
 //! It is not a native hook or an inventory/visibility adapter. Externally
-//! based, inherited, and realtime histories are refused. No path
+//! based paginated reverts require independently supplied predecessor files. No path
 //! mentioned by the transcript is opened.
 //!
 //! Canonical legacy user_message events or paginated UserMessage items carry
@@ -31,7 +31,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
+
+mod lineage;
+pub use lineage::{MAX_HISTORY_BASES, snapshot_codex_with_bases};
 
 pub const HARNESS_ID: &str = "codex";
 pub const CONTRACT_VERSION: &str = "rollout-jsonl-4";
@@ -62,11 +65,13 @@ pub struct CodexSkillSelection {
     pub path: LocalPath,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct CodexSnapshot {
     pub context: NormalizedContext,
     /// Publication witness from the same bounded header and tail read.
     pub source_version: Option<super::freshness::SourceVersion>,
+    /// Independently authorized predecessor paths and their immutable prefix witnesses.
+    pub(crate) base_versions: Vec<(PathBuf, super::freshness::SourceVersion)>,
     /// Selected targets belonging to retained canonical user events. Callers
     /// must select the current request or its proven task anchor before local
     /// roster resolution; older selections are not global requirements.
@@ -76,6 +81,22 @@ pub struct CodexSnapshot {
     pub truncated_history: bool,
     pub missing_tool_counterpart: bool,
     pub attribution_complete: bool,
+}
+
+impl std::fmt::Debug for CodexSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodexSnapshot")
+            .field("context", &self.context)
+            .field("source_version", &self.source_version)
+            .field("history_base_count", &self.base_versions.len())
+            .field("skill_selections", &self.skill_selections)
+            .field("cursor", &self.cursor)
+            .field("incomplete_tail", &self.incomplete_tail)
+            .field("truncated_history", &self.truncated_history)
+            .field("missing_tool_counterpart", &self.missing_tool_counterpart)
+            .field("attribution_complete", &self.attribution_complete)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,7 +140,7 @@ impl std::fmt::Display for CodexError {
             Self::InvalidJson => "invalid Codex transcript JSON",
             Self::DuplicateKey => "duplicate Codex transcript field",
             Self::InvalidField => "invalid Codex transcript field",
-            Self::UnsupportedHistory => "Codex input requires a supported self-contained root rollout; use normalized input for inherited, realtime, externally based, or unsupported history mutations",
+            Self::UnsupportedHistory => "Codex history is unsupported or needs each paginated revert predecessor supplied with --history-base",
             Self::UnsupportedRecord => "unsupported Codex transcript record; use normalized input",
             Self::LimitExceeded => "Codex transcript exceeds an input bound",
             Self::WorkspaceMismatch => "Codex transcript belongs to a different workspace",
@@ -170,37 +191,8 @@ fn read_snapshot(
     workspace: &Path,
     kind: CursorKind,
 ) -> Result<CodexSnapshot, CodexError> {
-    if path
-        .components()
-        .any(|component| component == Component::ParentDir)
-    {
-        return Err(CodexError::UnsafePath);
-    }
-    let before = fs::symlink_metadata(path).map_err(|_| CodexError::Io)?;
-    if !before.is_file() || before.file_type().is_symlink() {
-        return Err(CodexError::UnsafePath);
-    }
-    let fd = open(
-        path,
-        OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
-        Mode::empty(),
-    )
-    .map_err(|_| CodexError::UnsafePath)?;
-    let stat = fstat(&fd).map_err(|_| CodexError::Io)?;
-    if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG
-        || before.dev() != stat.st_dev as u64
-        || before.ino() != stat.st_ino as u64
-        || stat.st_size < 0
-    {
-        return Err(CodexError::UnsafePath);
-    }
-    let identity = FileIdentity::new(stat.st_dev as u64, stat.st_ino as u64);
-    let snapshot_len = stat.st_size as u64;
-    let mut file = File::from(fd);
-    let opened = file.metadata().map_err(|_| CodexError::Io)?;
-    if opened.len() != snapshot_len {
-        return Err(CodexError::Io);
-    }
+    let (mut file, identity, opened) = open_rollout(path)?;
+    let snapshot_len = opened.len();
     let header = read_header(&mut file, snapshot_len)?;
     let header_len = header.len() as u64;
     let budget = kind.byte_cap().saturating_sub(header_len);
@@ -237,6 +229,41 @@ fn read_snapshot(
         &[(0, &header), (start, &bytes)],
     ));
     Ok(snapshot)
+}
+
+fn open_rollout(path: &Path) -> Result<(File, FileIdentity, fs::Metadata), CodexError> {
+    if path
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return Err(CodexError::UnsafePath);
+    }
+    let before = fs::symlink_metadata(path).map_err(|_| CodexError::Io)?;
+    if !before.is_file() || before.file_type().is_symlink() {
+        return Err(CodexError::UnsafePath);
+    }
+    let fd = open(
+        path,
+        OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|_| CodexError::UnsafePath)?;
+    let stat = fstat(&fd).map_err(|_| CodexError::Io)?;
+    if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG
+        || before.dev() != stat.st_dev as u64
+        || before.ino() != stat.st_ino as u64
+        || stat.st_size < 0
+    {
+        return Err(CodexError::UnsafePath);
+    }
+    let identity = FileIdentity::new(stat.st_dev as u64, stat.st_ino as u64);
+    let snapshot_len = stat.st_size as u64;
+    let file = File::from(fd);
+    let opened = file.metadata().map_err(|_| CodexError::Io)?;
+    if opened.len() != snapshot_len {
+        return Err(CodexError::Io);
+    }
+    Ok((file, identity, opened))
 }
 
 fn read_header(file: &mut File, snapshot_len: u64) -> Result<Vec<u8>, CodexError> {
@@ -369,19 +396,14 @@ fn record_id(session: &str, offset: u64, bytes: &[u8]) -> Result<EventId, CodexE
         .map_err(|_| CodexError::InvalidIdentity)
 }
 
-fn parse_window(
-    header_bytes: &[u8],
-    bytes: &[u8],
+fn root_metadata<'a>(
+    header: &'a Value,
     workspace: &Path,
-    kind: CursorKind,
-    start: u64,
-    mut truncated: bool,
-) -> Result<CodexSnapshot, CodexError> {
-    let header = decode_record(header_bytes.strip_suffix(b"\n").unwrap_or(header_bytes))?;
-    if text(&header, "type")? != "session_meta" {
+) -> Result<(SessionId, &'a str, &'a str), CodexError> {
+    if text(header, "type")? != "session_meta" {
         return Err(CodexError::UnsupportedHistory);
     }
-    timestamp(&header)?;
+    timestamp(header)?;
     let meta = header
         .get("payload")
         .filter(|value| value.is_object())
@@ -397,7 +419,6 @@ fn parse_window(
     let history_mode = optional_text(meta, "history_mode")?.unwrap_or("legacy");
     if !matches!(history_mode, "legacy" | "paginated")
         || [
-            "history_base",
             "forked_from_id",
             "parent_thread_id",
             "subagent_history_start_ordinal",
@@ -413,6 +434,22 @@ fn parse_window(
             .is_some_and(|source| !matches!(source, "cli" | "vscode" | "exec" | "mcp"))
         || optional_text(meta, "thread_source")?.is_some_and(|source| source != "user")
     {
+        return Err(CodexError::UnsupportedHistory);
+    }
+    Ok((session, cwd, history_mode))
+}
+
+fn parse_window(
+    header_bytes: &[u8],
+    bytes: &[u8],
+    workspace: &Path,
+    kind: CursorKind,
+    start: u64,
+    mut truncated: bool,
+) -> Result<CodexSnapshot, CodexError> {
+    let header = decode_record(header_bytes.strip_suffix(b"\n").unwrap_or(header_bytes))?;
+    let (session, cwd, history_mode) = root_metadata(&header, workspace)?;
+    if present(&header["payload"], "history_base") {
         return Err(CodexError::UnsupportedHistory);
     }
     let end = complete_prefix_len(bytes);
@@ -790,6 +827,7 @@ fn parse_window(
         context,
         skill_selections: Vec::new(),
         source_version: None,
+        base_versions: Vec::new(),
         cursor: JsonlCursor {
             kind,
             identity: FileIdentity::new(0, 0),
@@ -1431,6 +1469,29 @@ fn parse_paginated(
         });
     }
 
+    project_paginated(
+        header,
+        records,
+        kind,
+        session,
+        cwd,
+        byte_offset,
+        truncated,
+        incomplete_tail,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_paginated(
+    branch_seed: &[u8],
+    records: Vec<Record>,
+    kind: CursorKind,
+    session: &SessionId,
+    cwd: &str,
+    byte_offset: u64,
+    truncated: bool,
+    incomplete_tail: bool,
+) -> Result<CodexSnapshot, CodexError> {
     // Paginated storage keys items by (thread, turn, item), preserving their
     // first ordinal when a later completed snapshot updates the same item.
     // Turn ownership comes from explicit lifecycle records, never file recency.
@@ -1568,7 +1629,7 @@ fn parse_paginated(
     let complete = !truncated && !incomplete_tail;
     let mut branch_hash = blake3::Hasher::new();
     branch_hash.update(b"sr.codex.paginated-branch.v1\0");
-    branch_hash.update(blake3::hash(header).as_bytes());
+    branch_hash.update(blake3::hash(branch_seed).as_bytes());
     let branch = complete.then(|| {
         BranchId::new(format!("codex-branch-{}", branch_hash.finalize().to_hex()))
             .expect("fixed derived branch")
@@ -1791,6 +1852,7 @@ fn parse_paginated(
         context,
         skill_selections,
         source_version: None,
+        base_versions: Vec::new(),
         cursor: JsonlCursor {
             kind,
             identity: FileIdentity::new(0, 0),
