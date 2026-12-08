@@ -14,6 +14,7 @@ pub mod calibration_replay;
 pub mod design_weighted;
 pub mod numerics;
 pub mod replay_archive;
+pub mod replay_comparison;
 pub mod review;
 pub mod sampling;
 pub mod stratified;

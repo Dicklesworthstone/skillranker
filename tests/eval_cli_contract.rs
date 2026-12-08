@@ -357,6 +357,24 @@ fn write_jsonl(root: &std::path::Path, name: &str, rows: &[Value]) -> String {
     path.to_string_lossy().into_owned()
 }
 
+fn write_replay_policy(root: &std::path::Path, body: &str) -> PathBuf {
+    use std::io::Write;
+    let path = root.join("comparison-policy.json");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(&path)
+        .unwrap()
+        .write_all(body.as_bytes())
+        .unwrap();
+    path
+}
+
 fn uniform_frame(root: &std::path::Path, families: usize) -> (String, String) {
     let names: Vec<String> = (0..families).map(|i| format!("fam-{i:02}")).collect();
     let cases: Vec<Value> = names
@@ -2998,6 +3016,53 @@ fn live_replay_archive_retains_only_original_primary_requests_and_replays_offlin
     assert_eq!(replay_report["accounting"]["http_attempts"], 0);
     assert_eq!(replay_report["cases"][0]["case_id"], "archive-primary");
     assert!(replay_report.get("replay_archive").is_none());
+
+    // Reuse the same independently judged live frame after the provider has
+    // stopped. A stricter gate loses the formerly useful recommendation.
+    let policy = write_replay_policy(&root, r#"{"gate_threshold":1.0}"#);
+    let compare = |dataset: &str, archive: &std::path::Path, format: &str| {
+        run_sr(
+            &root,
+            &[
+                "eval",
+                "--dataset",
+                dataset,
+                "--labels",
+                &labels,
+                "--replay-evidence",
+                archive.to_str().unwrap(),
+                "--compare-policy",
+                policy.to_str().unwrap(),
+                format,
+            ],
+        )
+    };
+    let compared = json_report(&compare(&cases, &destination, "--json"));
+    assert_eq!(compared["report_type"], "judged-replay-comparison");
+    assert_eq!(compared["run_status"], "complete");
+    assert_eq!(compared["loss_comparison"]["paired"], 1);
+    assert_eq!(compared["loss_comparison"]["worsened"], 1);
+    assert_eq!(compared["loss_comparison"]["mean_loss_delta"], 1.0);
+    assert_eq!(
+        compared["by_split"]["holdout"]["mean_loss_delta_bounds"],
+        serde_json::json!([1.0, 1.0])
+    );
+    assert_eq!(compared["accounting"]["http_attempts"], 0);
+    let table = compare(&cases, &destination, "--table");
+    assert!(table.status.success());
+    assert!(String::from_utf8_lossy(&table.stdout).contains("Paired advisory cases: 1 / 1"));
+    let mut changed: Value =
+        serde_json::from_str(fs::read_to_string(&cases).unwrap().trim()).unwrap();
+    changed["context"]["current_request"]["text"] = Value::from("different request");
+    let changed_path = write_jsonl(&root, "changed-frame.jsonl", &[changed]);
+    assert!(
+        !compare(&changed_path, &destination, "--json")
+            .status
+            .success()
+    );
+    let doubled = root.join("duplicate-captures.jsonl");
+    fs::write(&doubled, bytes.repeat(2)).unwrap();
+    assert!(!compare(&cases, &doubled, "--json").status.success());
 }
 
 #[test]
@@ -3045,6 +3110,37 @@ fn live_replay_archive_keeps_paid_failure_and_declares_unstarted_cases_missing()
     assert_eq!(replay.historical_decision["usage"]["http_attempts"], 1);
     assert!(replay.recorded_responses.wide.is_none());
     assert_eq!(replay.frozen_inputs.unwrap().stages.len(), 1);
+
+    let policy = write_replay_policy(&root, "{}");
+    let compared = json_report(&run_sr(
+        &root,
+        &[
+            "eval",
+            "--dataset",
+            &cases,
+            "--labels",
+            &labels,
+            "--replay-evidence",
+            destination.to_str().unwrap(),
+            "--compare-policy",
+            policy.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    let summary = &compared["loss_comparison"];
+    assert_eq!(compared["run_status"], "partial");
+    assert_eq!(summary["judged_advisory"], 2);
+    assert_eq!(summary["historical_failures"], 1);
+    assert_eq!(summary["paired"], 1);
+    assert_eq!(summary["unknown_pairs"], 1);
+    assert_eq!(summary["historical_loss_paired"], 2);
+    assert_eq!(summary["comparison_loss_paired"], 2);
+    assert!(summary["mean_loss_delta"].is_null());
+    assert_eq!(
+        summary["mean_loss_delta_bounds"],
+        serde_json::json!([-1.0, 1.0])
+    );
+    assert_eq!(compared["cases"][1]["result"]["status"], "missing-capture");
 }
 
 #[test]
@@ -3204,6 +3300,36 @@ fn complete_stages_collects_and_archives_low_gate_rerank_only_when_requested() {
         ));
         assert_eq!(offline["run_status"], "complete", "{offline}");
         assert_eq!(offline["accounting"]["http_attempts"], 0);
+
+        let policy = write_replay_policy(&root, r#"{"gate_threshold":0.0}"#);
+        let compared = json_report(&run_sr(
+            &root,
+            &[
+                "eval",
+                "--dataset",
+                &cases,
+                "--labels",
+                &labels,
+                "--replay-evidence",
+                destination.to_str().unwrap(),
+                "--compare-policy",
+                policy.to_str().unwrap(),
+                "--json",
+            ],
+        ));
+        let loss = &compared["loss_comparison"];
+        assert_eq!(compared["cases"][0]["result"]["historical_loss"], 1);
+        if complete {
+            assert_eq!(loss["mean_loss_delta"], -1.0);
+            assert_eq!(loss["improved"], 1);
+        } else {
+            assert!(loss["mean_loss_delta"].is_null());
+            assert_eq!(loss["unknown_pairs"], 1);
+            assert_eq!(
+                loss["mean_loss_delta_bounds"],
+                serde_json::json!([-1.0, 1.0])
+            );
+        }
     }
 }
 

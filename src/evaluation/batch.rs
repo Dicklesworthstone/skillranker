@@ -1438,8 +1438,8 @@ fn execute_live_frame_variants<L: BufRead>(
 pub(crate) struct PreparedLiveFrame<'a> {
     by_key: BTreeMap<&'a CaseKey, &'a LiveEvaluationCase>,
     labels: Vec<crate::evaluation::JudgedLabel>,
-    judgments: BTreeMap<String, crate::evaluation::JudgedLabel>,
-    selected: Vec<EvaluationCaseRecord>,
+    pub(super) judgments: BTreeMap<String, crate::evaluation::JudgedLabel>,
+    pub(super) selected: Vec<EvaluationCaseRecord>,
     manifest: Option<FrozenSampleManifest>,
     source: Option<SampleManifestSource>,
 }

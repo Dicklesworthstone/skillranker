@@ -75,7 +75,7 @@ fn bounded_id(value: &str) -> bool {
 }
 
 /// Bound allocation before reading, with a clock check around every record.
-fn read_record<R: BufRead>(
+pub(super) fn read_record<R: BufRead>(
     reader: &mut R,
     line: &mut String,
     total: &mut usize,

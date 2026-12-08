@@ -1569,6 +1569,25 @@ case and 1 for a positive case; changing scoring thresholds or weights cannot
 admit a skill excluded by the frozen local policy. Missing provider evidence
 without that proof remains unknown, and an operational failure retains loss 2.
 
+To measure a proposed local policy against the decisions actually served, use
+the original live frame, its independent judgments, and its retained replay archive:
+
+```bash
+sr eval --dataset scratch/labeled-cases.jsonl --labels scratch/labels.jsonl \
+  --replay-evidence scratch/replays.jsonl --compare-policy scratch/policy.json --json
+```
+
+This comparison runs offline. Each capture must match its sealed original frame
+row. The report scores both decisions with the same 0–2 advisory loss. A negative
+`mean_loss_delta` means the proposed policy lowered loss. Every judged primary
+advisory case stays in the denominator, including missing captures and cases
+whose proposed policy needs an unmeasured stage. In those cases the report gives
+whole-cohort loss-delta bounds and leaves the mean unknown. Recorded operational
+failures retain loss 2 on both arms, so this comparison measures local decisions
+conditional on the observed provider attempts. Explicit directives and unjudged
+rows have separate counts. The JSON includes split totals and the first 256 case
+results. This descriptive comparison does not tune or promote a policy.
+
 For a benchmark adjudicated before fresh evaluation captures, prepare an
 explicit threshold-only calibration:
 

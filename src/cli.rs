@@ -16,9 +16,9 @@ use std::path::{Path, PathBuf};
 mod eval_rosters;
 mod roster_manifest;
 
-const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--exclude-skill NAME_OR_ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--harness NAME] [--roster FILE] [--json] [--limit N] [--cursor TOKEN]\n       sr roster [--harness NAME] [--roster FILE] (--snapshot FILE | --diff FILE)\n       sr roster --export-manifest FILE --harness NAME [--include-skill NAME ...]\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S] | --sample-manifest FILE] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--complete-stages] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--calibration-thresholds-only] [--min-split-cases N] [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr tui --live (--context FILE | --transcript FILE --harness NAME) [--offline | --allow-network] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
+const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--exclude-skill NAME_OR_ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--harness NAME] [--roster FILE] [--json] [--limit N] [--cursor TOKEN]\n       sr roster [--harness NAME] [--roster FILE] (--snapshot FILE | --diff FILE)\n       sr roster --export-manifest FILE --harness NAME [--include-skill NAME ...]\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S] | --sample-manifest FILE] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--complete-stages] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --compare-policy FILE [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--calibration-thresholds-only] [--min-split-cases N] [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr tui --live (--context FILE | --transcript FILE --harness NAME) [--offline | --allow-network] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
 
-const EVAL_HELP: &str = "sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S] | --sample-manifest FILE] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--complete-stages] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--calibration-thresholds-only] [--min-split-cases N] [--json | --table]\n\nEvaluate recorded or synthetic replay batches against local or comparison policies with bounded runtime and explicit accounting.\nWith --labels, score a labeled case frame against independent judgments, optionally over a stratified sample frozen before labels are joined.\nWith --sample-manifest FILE, reuse the ordered sample from an earlier JSON report or its sample_manifest object after checking the frame and seed. A rerun makes no new draw.\nWith --description-overlay FILE, compare digest-bound description edits against untouched files on the same judged cases, using fresh requests and the shared budget. Requires --online --allow-network --max-requests; no source files or production defaults are changed.\nWith --ranking-experiment multiview|passages, pair the default policy with bounded multi-view overflow retrieval or heading-selected rerank body excerpts. Requires --online --allow-network --max-requests. Failed attempts remain in the fixed judged cohort; incomplete pairs have no full-cohort loss delta. This evaluates one intervention without promoting it.\nWith --complete-stages, measure rerank even below the production gate within the same request and runtime caps. Production low-need decisions still abstain; incomplete measurements are reported separately. Requires --labels --online --max-requests and trusted network authorization.\nWith --save-replay-evidence FILE, retain canonical primary live cases as private frozen replay JSONL at a new path. This opt-in export contains redacted request and skill prose; the report identifies missing evidence and the archive digest. Variants are excluded.\nWith --replay-evidence and --calibration-output, join independently judged labels to frozen replay evidence and publish a private schema-4 calibration artifact. The destination must not exist. Preparation uses no provider, applies no policy, and does not evaluate holdout quality; preview the artifact with sr calibrate --evaluation FILE.\nWith --calibration-thresholds-only, prepare only gate and fit threshold tuning from a pre-adjudicated benchmark. Captured weights and existing priors stay fixed; no labels become new prior training. The default export still requires every training judgment to follow its captured case.\n";
+const EVAL_HELP: &str = "sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S] | --sample-manifest FILE] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--complete-stages] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --compare-policy FILE [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--calibration-thresholds-only] [--min-split-cases N] [--json | --table]\n\nEvaluate recorded or synthetic replay batches against local or comparison policies with bounded runtime and explicit accounting.\nWith --labels, score a labeled case frame against independent judgments, optionally over a stratified sample frozen before labels are joined.\nWith --sample-manifest FILE, reuse the ordered sample from an earlier JSON report or its sample_manifest object after checking the frame and seed. A rerun makes no new draw.\nWith --description-overlay FILE, compare digest-bound description edits against untouched files on the same judged cases, using fresh requests and the shared budget. Requires --online --allow-network --max-requests; no source files or production defaults are changed.\nWith --ranking-experiment multiview|passages, pair the default policy with bounded multi-view overflow retrieval or heading-selected rerank body excerpts. Requires --online --allow-network --max-requests. Failed attempts remain in the fixed judged cohort; incomplete pairs have no full-cohort loss delta. This evaluates one intervention without promoting it.\nWith --complete-stages, measure rerank even below the production gate within the same request and runtime caps. Production low-need decisions still abstain; incomplete measurements are reported separately. Requires --labels --online --max-requests and trusted network authorization.\nWith --save-replay-evidence FILE, retain canonical primary live cases as private frozen replay JSONL at a new path. This opt-in export contains redacted request and skill prose; the report identifies missing evidence and the archive digest. Variants are excluded.\nWith --replay-evidence and --calibration-output, join independently judged labels to frozen replay evidence and publish a private schema-4 calibration artifact. The destination must not exist. Preparation uses no provider, applies no policy, and does not evaluate holdout quality; preview the artifact with sr calibrate --evaluation FILE.\nWith --calibration-thresholds-only, prepare only gate and fit threshold tuning from a pre-adjudicated benchmark. Captured weights and existing priors stay fixed; no labels become new prior training. The default export still requires every training judgment to follow its captured case.\nWith --labels, --replay-evidence and --compare-policy, score a local policy against the observed baseline on the original live frame, offline. Uncaptured or unmeasurable pairs retain whole-cohort loss bounds.\n";
 
 const CALIBRATE_HELP: &str = "sr calibrate --evaluation FILE [--apply] [--dir DIR] [--json | --table]\n       sr calibrate --rollback POLICY_REVISION [--apply] [--dir DIR] [--json | --table]\n       sr calibrate --monitor FILE [--apply] [--dir DIR] [--json | --table]\n\nPreview and, with --apply, promote or roll back managed ranking-policy fields using separated training/validation/holdout evidence, or update the sequential composite-risk monitor.\nPrepare an evaluation artifact with sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE.\n";
 
@@ -491,7 +491,7 @@ fn command() -> Command {
                         .long("labels")
                         .value_name("FILE")
                         .help("Independent judged labels; the dataset is then a labeled case frame")
-                        .conflicts_with_all(["policy", "compare-policy", "timeout-ms"])
+                        .conflicts_with_all(["policy", "timeout-ms"])
                         .action(ArgAction::Set),
                 )
                 .arg(
@@ -507,8 +507,9 @@ fn command() -> Command {
                     Arg::new("replay-evidence")
                         .long("replay-evidence")
                         .value_name("FILE")
-                        .help("Frozen replay JSONL bound to the labeled frame for calibration")
-                        .requires_all(["labels", "calibration-output"])
+                        .help("Sealed replay JSONL for calibration preparation or judged policy comparison")
+                        .requires("labels")
+                        .conflicts_with_all(["online", "allow-network", "max-requests", "max-runtime-ms", "sample-size", "sample-manifest", "robustness", "ranking-experiment", "description-overlay", "roster", "decoy-roster", "lookalike-roster", "hostile-roster"])
                         .action(ArgAction::Set),
                 )
                 .arg(
@@ -5029,6 +5030,32 @@ fn eval_frame_command(
             destination,
         );
     }
+    match (
+        eval_matches.get_one::<String>("replay-evidence"),
+        eval_matches.get_one::<String>("compare-policy"),
+    ) {
+        (Some(evidence), Some(policy)) => {
+            return eval_judged_replay_command(
+                clock,
+                eval_matches,
+                dataset_str,
+                labels_str,
+                evidence,
+                policy,
+            );
+        }
+        (Some(_), None) => {
+            return Err(invalid(
+                "--replay-evidence requires --compare-policy or --calibration-output",
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(invalid(
+                "Comparing a labeled frame requires --replay-evidence",
+            ));
+        }
+        (None, None) => {}
+    }
     let parse_count = |name: &str| -> Result<Option<u64>, Failure> {
         eval_matches
             .get_one::<String>(name)
@@ -5109,6 +5136,61 @@ fn eval_frame_command(
     })?;
     timely(clock)?;
     render_eval_report(report, eval_matches)
+}
+
+fn eval_judged_replay_command(
+    clock: &EntryClock,
+    matches: &clap::ArgMatches,
+    dataset: &str,
+    labels: &str,
+    evidence: &str,
+    policy: &str,
+) -> Result<String, Failure> {
+    let policy =
+        crate::replay::ReplayPolicy::load_from_file(Path::new(policy)).map_err(|error| {
+            let kind = error.kind();
+            (kind.exit_code() as u8, kind.as_str(), error.to_string())
+        })?;
+    let document = crate::evaluation::replay_comparison::compare_judged_replays(
+        std::io::BufReader::new(open_eval_input(dataset, "dataset")?),
+        std::io::BufReader::new(open_eval_input(labels, "labels")?),
+        std::io::BufReader::new(open_eval_input(evidence, "replay evidence")?),
+        &policy,
+        clock,
+    )
+    .map_err(|error| {
+        let kind = error.kind();
+        (kind.exit_code() as u8, kind.as_str(), error.to_string())
+    })?;
+    let json =
+        matches.get_flag("json") || (!matches.get_flag("table") && !io::stdout().is_terminal());
+    let output = if json {
+        let bytes = document
+            .to_json()
+            .map_err(|e| (2, "output-error", e.to_string()))?;
+        format!("{}\n", String::from_utf8_lossy(&bytes))
+    } else {
+        let summary = &document.as_value()["loss_comparison"];
+        let delta = summary["mean_loss_delta"]
+            .as_f64()
+            .map_or_else(|| "unknown".to_owned(), |value| format!("{value:+.4}"));
+        let mut table = format!(
+            "Offline judged policy comparison\nPaired advisory cases: {} / {} (unknown {})\nImproved: {}  Worsened: {}  Unchanged: {}\nCandidate minus historical mean loss: {delta}\nWhole-cohort bounds: {}\n",
+            summary["paired"],
+            summary["judged_advisory"],
+            summary["unknown_pairs"],
+            summary["improved"],
+            summary["worsened"],
+            summary["unchanged"],
+            summary["mean_loss_delta_bounds"]
+        );
+        if matches.get_flag("explain") {
+            table.push_str("Lower loss favors the candidate. Missing outcomes span losses 0 to 2; recorded operational failures keep loss 2 on both arms. Explicit directives and unjudged rows have no advisory loss.\n");
+        }
+        table
+    };
+    timely(clock)?;
+    Ok(output)
 }
 
 /// Prepare frozen evidence for a later calibration preview. Publication is the
