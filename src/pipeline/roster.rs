@@ -170,6 +170,66 @@ impl Source<'_> {
         }
     }
 
+    /// Re-open the selected Claude settings at the provider's pre-send
+    /// boundary. The initial map can be empty: a newly created override can
+    /// revoke disclosure of a skill already present in the prepared request.
+    pub(super) fn validate_provider_settings(
+        &self,
+        captured: &ResolvedRoster,
+        invocation: &crate::runtime::ProcessInvocation,
+        cx: &Cx,
+        clock: &EntryClock,
+    ) -> Result<(), PipelineFailure> {
+        if self.harness.as_str() != crate::adapter::CLAUDE_CODE_ID {
+            return Ok(());
+        }
+        let workspace = self.workspace.to_owned();
+        let home = self.home.map(Path::to_owned);
+        let work_cx = cx.clone();
+        let work_clock = *clock;
+        let current = crate::blocking::run_blocking_leaf_with_clock(
+            invocation,
+            work_clock,
+            cx,
+            crate::blocking::BlockingLeafKind::Filesystem,
+            false,
+            move || {
+                crate::roster::discovery::current_claude_settings(
+                    &workspace,
+                    home.as_deref(),
+                    || {
+                        if work_cx.is_cancel_requested() {
+                            return Err(DiscoveryError::Cancelled);
+                        }
+                        work_clock.admit_new_work().map_err(|_| DiscoveryError::Deadline)
+                    },
+                )
+            },
+        )
+        .map_err(|error| match error {
+            crate::runtime::RuntimeError::Cancelled
+            | crate::runtime::RuntimeError::Deadline(_)
+            | crate::runtime::RuntimeError::LateResultSuppressed => {
+                validation_error(RevalidationError::Deadline)
+            }
+            _ => failure(ErrorKind::IncompleteRoster, "Could not recheck Claude skill settings"),
+        })?
+        .value
+        .map_err(|error| match error {
+            DiscoveryError::Deadline | DiscoveryError::Cancelled => {
+                validation_error(RevalidationError::Deadline)
+            }
+            _ => failure(ErrorKind::IncompleteRoster, "Could not recheck Claude skill settings"),
+        })?;
+        if &current != captured.claude_settings() {
+            return Err(failure(
+                ErrorKind::RosterChanged,
+                "Claude skill settings changed before the provider attempt",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) async fn validate_concurrent(
         &self,
         captured: &Dependencies,
@@ -351,6 +411,36 @@ mod tests {
                     &self.invocation.request_cx().unwrap(),
                     &self.clock,
                 ))
+        }
+    }
+
+    #[test]
+    fn changed_claude_settings_stop_manifest_and_discovered_sends_but_skip_other_harnesses() {
+        for manifest in [false, true] {
+            let fixture = Fixture::new();
+            fixture.manifest(&["alpha"]);
+            let cx = fixture.invocation.request_cx().unwrap();
+            let source = fixture.source(manifest);
+            let roster = source.load(&cx, &fixture.clock).unwrap();
+            let check = || {
+                source.validate_provider_settings(&roster, &fixture.invocation, &cx, &fixture.clock)
+            };
+            assert!(roster.claude_settings().is_empty());
+            assert_eq!(check(), Ok(()));
+            let path = fixture.root.join(".claude/settings.local.json");
+            fs::write(&path, br#"{"skillOverrides":{"alpha":"off"}}"#).unwrap();
+            assert_eq!(check().unwrap_err().1, "roster-changed");
+            fs::write(&path, b"{").unwrap();
+            assert_eq!(check().unwrap_err().1, "incomplete-roster");
+
+            // Even an unreadable Claude policy has no authority over this
+            // separately selected harness and must not block its provider.
+            let harness = HarnessId::new("normalized").unwrap();
+            let other = Source { harness: &harness, ..fixture.source(manifest) };
+            assert_eq!(
+                other.validate_provider_settings(&roster, &fixture.invocation, &cx, &fixture.clock),
+                Ok(())
+            );
         }
     }
 

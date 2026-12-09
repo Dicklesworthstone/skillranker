@@ -1113,6 +1113,13 @@ instructing the agent to bypass that restriction by reading its file. Its JSON
 entry includes `invocation_kind: "manual-only"`, `manual_only: true`, and a null
 load path. Table and hook output identify it as requiring user invocation.
 
+SkillRanker applies Claude's local `skillOverrides` to discovered skills and
+explicit roster files. `name-only` keeps the callable name and withholds skill
+prose from ranking. `user-invocable-only` requires manual invocation, and
+`off` disables the skill. Across the supported user and project settings files,
+the strongest restriction wins. The pipeline rechecks those settings before
+each provider attempt. See [supported settings scopes](docs/roster-discovery.md#claude-skill-overrides).
+
 | Resource | Default bound |
 |---|---:|
 | Hook stdin | 1 MiB |

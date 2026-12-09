@@ -19,12 +19,15 @@ use nix::dir::{Dir, Type};
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, openat};
 use nix::sys::stat::{Mode, SFlag, fstatat};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+
+mod claude_settings;
+pub(crate) use claude_settings::ClaudeSkillSetting;
 
 /// Directory levels visited below a root before descent stops.
 pub const MAX_ROOT_DEPTH: usize = 8;
@@ -61,6 +64,7 @@ pub enum SourceKind {
 pub enum DiscoveryError {
     InvalidSkillFileName,
     InvalidRootPath,
+    InvalidSkillSettings,
     Deadline,
     Cancelled,
     Identity(IdentityError),
@@ -71,6 +75,7 @@ impl fmt::Display for DiscoveryError {
         match self {
             Self::InvalidSkillFileName => f.write_str("skill file name is not a single component"),
             Self::InvalidRootPath => f.write_str("root path is not usable"),
+            Self::InvalidSkillSettings => f.write_str("cannot establish Claude skill settings"),
             Self::Deadline => f.write_str("root planning deadline exceeded"),
             Self::Cancelled => f.write_str("root planning cancelled"),
             Self::Identity(error) => write!(f, "invalid identity: {error}"),
@@ -179,12 +184,24 @@ impl PlannedRoot {
 
 /// The declared plan for one harness. Building a plan for one harness never
 /// adds another harness's roots.
-#[derive(Debug)]
 pub struct DiscoveryPlan {
     harness: HarnessId,
     roots: Vec<PlannedRoot>,
     missing: Vec<SourceId>,
     unenumerated: Vec<SourceId>,
+    claude_settings: BTreeMap<String, ClaudeSkillSetting>,
+}
+
+impl fmt::Debug for DiscoveryPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscoveryPlan")
+            .field("harness", &self.harness)
+            .field("roots", &self.roots)
+            .field("missing", &self.missing)
+            .field("unenumerated", &self.unenumerated)
+            .field("claude_setting_count", &self.claude_settings.len())
+            .finish()
+    }
 }
 
 impl DiscoveryPlan {
@@ -194,7 +211,12 @@ impl DiscoveryPlan {
             roots: Vec::new(),
             missing: Vec::new(),
             unenumerated: Vec::new(),
+            claude_settings: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn claude_settings(&self) -> &BTreeMap<String, ClaudeSkillSetting> {
+        &self.claude_settings
     }
 
     pub fn push_root(&mut self, root: PlannedRoot) {
@@ -809,6 +831,34 @@ fn claude_project_directories(
     Ok(None)
 }
 
+fn settings_for_projects(
+    workspace: &Path,
+    user_home: Option<&Path>,
+    projects: &[PathBuf],
+    checkpoint: &mut impl FnMut() -> Result<(), DiscoveryError>,
+) -> Result<BTreeMap<String, ClaudeSkillSetting>, DiscoveryError> {
+    // Only a proved ancestor may contribute repository-local settings.
+    // Unresolved scope leaves no additional directory to grant.
+    let repository = projects.last().filter(|_| projects.len() > 1);
+    claude_settings::read(
+        workspace,
+        user_home,
+        repository.map(PathBuf::as_path),
+        checkpoint,
+    )
+}
+
+/// Re-read the current restrictions before provider admission, with the same
+/// repository/worktree boundary and settings scopes as the initial plan.
+pub(crate) fn current_claude_settings(
+    workspace: &Path,
+    user_home: Option<&Path>,
+    mut checkpoint: impl FnMut() -> Result<(), DiscoveryError>,
+) -> Result<BTreeMap<String, ClaudeSkillSetting>, DiscoveryError> {
+    let projects = claude_project_directories(workspace, &mut checkpoint)?.unwrap_or_default();
+    settings_for_projects(workspace, user_home, &projects, &mut checkpoint)
+}
+
 /// The production planner checks deadline/cancellation before and after
 /// filesystem work, including each bounded ancestor probe. An interrupted
 /// plan is never returned as a usable partial snapshot. Individual blocking
@@ -837,6 +887,7 @@ pub fn claude_code_plan_with_roots_checkpoint(
             vec![workspace.to_path_buf()]
         }
     };
+    plan.claude_settings = settings_for_projects(workspace, user_home, &projects, &mut checkpoint)?;
     let mut declared = Vec::with_capacity(projects.len() + 1);
     for (index, directory) in projects.iter().enumerate() {
         // Preserve the existing meaning of claude_code.project: it always

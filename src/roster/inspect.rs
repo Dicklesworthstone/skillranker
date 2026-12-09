@@ -47,6 +47,7 @@ pub struct Record {
     pub status: &'static str,
     pub agent_invocable: bool,
     pub user_invocable: bool,
+    pub prose_withheld: bool,
     pub usage_kind: &'static str,
     pub content_hash: String,
     /// Other bindings of the same file.
@@ -101,6 +102,7 @@ pub fn listing(roster: &ResolvedRoster) -> Listing {
                     .map_or("eligible", |reason| reason.as_str()),
                 agent_invocable: binding.restrictions.agent_invocable,
                 user_invocable: binding.restrictions.user_invocable,
+                prose_withheld: skill.prose_withheld(),
                 usage_kind: match record.usage_kind {
                     super::UsageKind::Reference => "reference",
                     super::UsageKind::Workflow => "workflow",
@@ -209,6 +211,7 @@ impl Page<'_> {
                     "status": r.status,
                     "agent_invocable": r.agent_invocable,
                     "user_invocable": r.user_invocable,
+                    "prose_withheld": r.prose_withheld,
                     "usage_kind": r.usage_kind,
                     "content_hash": r.content_hash,
                     "aliases": r.aliases,

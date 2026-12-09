@@ -875,3 +875,302 @@ fn actual_cli_lists_and_resolves_ancestor_skills_from_a_nested_workspace() {
     assert!(!fixture.root.join("cache").exists());
     assert!(!fixture.root.join("data").exists());
 }
+
+fn settings_fixture_skill(fixture: &Fixture, name: &str, flags: &str) -> PathBuf {
+    write_skill(
+        &fixture.workspace,
+        name,
+        &format!(
+            "---\nname: display-{name}\ndescription: Detail for {name} work.\n\
+             tags: [tag-{name}]\nphases: [phase-{name}]\n{flags}---\nBody for {name} work.\n"
+        ),
+    )
+}
+
+fn workspace_skill_settings(fixture: &Fixture, settings: &Value) {
+    fs::write(
+        fixture.workspace.join(".claude/settings.local.json"),
+        serde_json::to_vec(&json!({"skillOverrides": settings})).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn settings_apply_to_discovery_and_import_with_exact_explicit_and_metadata_results() {
+    use skillranker::roster::InvocationKind;
+
+    let fixture = Fixture::new(true);
+    let names = [
+        "ordinary",
+        "names-only",
+        "manual",
+        "blocked",
+        "frontmatter-manual",
+    ];
+    for name in names {
+        let flags = if name == "frontmatter-manual" {
+            "disable-model-invocation: true\n"
+        } else {
+            ""
+        };
+        settings_fixture_skill(&fixture, name, flags);
+    }
+    workspace_skill_settings(
+        &fixture,
+        &json!({
+            "ordinary": "on",
+            "names-only": "name-only",
+            "manual": "user-invocable-only",
+            "display-blocked": "off",
+            "frontmatter-manual": "on",
+        }),
+    );
+    let manifest = serde_json::to_vec(&json!({
+        "schema": "sr.roster.v1",
+        "harness": "claude_code",
+        "mode": "authorized_files",
+        "skills": names.map(|name| json!({
+            "source": CLAUDE_PROJECT_SOURCE,
+            "path": format!("{name}/SKILL.md")
+        })),
+    }))
+    .unwrap();
+    let plan = claude_code_plan(&fixture.workspace, Some(&fixture.home), verified()).unwrap();
+    let (clock, runtime, cx) = invocation();
+    let discovered = fixture.resolve(&cx, &clock);
+    let imported = import_authorized(&manifest, &plan, &BTreeMap::new(), &cx, &clock).unwrap();
+    for roster in [&discovered, &imported] {
+        assert_eq!(
+            advice_names(roster),
+            BTreeSet::from(["names-only".into(), "ordinary".into()])
+        );
+        assert_eq!(roster.exact_name("blocked"), ExactResolution::Forbidden);
+        for (name, expected) in [
+            ("ordinary", InvocationKind::Agent),
+            ("names-only", InvocationKind::Agent),
+            ("manual", InvocationKind::ManualOnly),
+            ("frontmatter-manual", InvocationKind::ManualOnly),
+        ] {
+            assert!(matches!(
+                roster.exact_name(name),
+                ExactResolution::Resolved { kind, .. } if kind == expected
+            ));
+        }
+        // Both names are otherwise legal advisory targets with matching bytes.
+        // An evaluation overlay must preserve the name-only disclosure boundary.
+        for candidate in roster.advisory() {
+            let overlay = json!({
+                "schema": "sr.description_overlay.v1",
+                "overlays": [{
+                    "skill_id": candidate.binding.id.as_str(),
+                    "expected_content_hash": candidate.record.source_content.as_str(),
+                    "proposed_description": "A replacement evaluation description."
+                }]
+            });
+            let overlays = skillranker::experiments::DescriptionOverlays::parse(
+                &serde_json::to_vec(&overlay).unwrap(),
+            )
+            .unwrap();
+            let updated = roster.with_description_overlays(&overlays);
+            if candidate.binding.invocation.as_str() == "names-only" {
+                assert!(updated.is_err());
+            } else {
+                let updated = updated.unwrap();
+                let changed = updated
+                    .advisory()
+                    .find(|entry| entry.binding.id == candidate.binding.id)
+                    .unwrap();
+                assert_eq!(
+                    changed.record.description_full.as_str(),
+                    "A replacement evaluation description."
+                );
+            }
+        }
+        for skill in roster.skills() {
+            let record = skill.record();
+            let name = record.invocation_name.as_str();
+            if name == "ordinary" {
+                assert_eq!(record.display_name.as_str(), "display-ordinary");
+                assert!(
+                    record
+                        .description_full
+                        .as_str()
+                        .contains("Detail for ordinary")
+                );
+                assert!(record.body_full.as_str().contains("Body for ordinary"));
+                assert_eq!(record.tags[0].as_str(), "tag-ordinary");
+                assert_eq!(record.phases[0].as_str(), "phase-ordinary");
+            } else if matches!(name, "names-only" | "manual" | "blocked") {
+                assert_eq!(record.display_name.as_str(), name);
+                for field in [
+                    &record.description_full,
+                    &record.description_short,
+                    &record.body_excerpt,
+                    &record.body_window,
+                    &record.body_full,
+                ] {
+                    assert!(field.as_str().is_empty(), "retained text for {name}");
+                }
+                assert!(record.tags.is_empty(), "retained tags for {name}");
+                assert!(record.phases.is_empty(), "retained phases for {name}");
+            }
+        }
+    }
+    assert!(runtime.shutdown());
+}
+
+#[test]
+fn a_restriction_on_an_alias_applies_to_every_declared_name_of_the_same_file() {
+    let fixture = Fixture::new(true);
+    let original = settings_fixture_skill(&fixture, "workflow", "");
+    let alias_dir = fixture.workspace.join(".claude/skills/other-name");
+    fs::create_dir(&alias_dir).unwrap();
+    let alias = alias_dir.join("SKILL.md");
+    fs::hard_link(&original, &alias).unwrap();
+    workspace_skill_settings(&fixture, &json!({"other-name": "off", "workflow": "on"}));
+    let plan = claude_code_plan(&fixture.workspace, Some(&fixture.home), verified()).unwrap();
+    let manifest = serde_json::to_vec(&json!({
+        "schema": "sr.roster.v1",
+        "harness": "claude_code",
+        "mode": "authorized_files",
+        "skills": [
+            {"source": CLAUDE_PROJECT_SOURCE, "path": "workflow/SKILL.md"},
+            {"source": CLAUDE_PROJECT_SOURCE, "path": "other-name/SKILL.md"}
+        ]
+    }))
+    .unwrap();
+    let (clock, runtime, cx) = invocation();
+    let discovered = fixture.resolve(&cx, &clock);
+    let imported = import_authorized(&manifest, &plan, &BTreeMap::new(), &cx, &clock).unwrap();
+    for roster in [&discovered, &imported] {
+        assert_eq!(roster.skills().len(), 1);
+        assert_eq!(roster.skills()[0].bindings().len(), 2);
+        assert_eq!(roster.advisory().count(), 0);
+        for (path, name) in [(&original, "workflow"), (&alias, "other-name")] {
+            assert_eq!(roster.exact_name(name), ExactResolution::Forbidden);
+            assert_eq!(roster.exact_file(path, name), ExactResolution::Forbidden);
+        }
+        let record = roster.skills()[0].record();
+        assert!(record.description_full.as_str().is_empty());
+        assert!(record.body_full.as_str().is_empty());
+        assert!(record.tags.is_empty());
+    }
+    assert!(runtime.shutdown());
+}
+
+#[test]
+fn name_only_changes_snapshot_and_invalidates_dependency_without_changing_source_bytes() {
+    use skillranker::roster::snapshot::{Namespace, capture as snapshot};
+
+    let fixture = Fixture::new(true);
+    settings_fixture_skill(&fixture, "workflow", "");
+    let (clock, runtime, cx) = invocation();
+    let before = fixture.resolve(&cx, &clock);
+    let dependencies = capture(
+        &before,
+        before.advisory().map(|skill| &skill.binding.id),
+        &clock,
+    )
+    .unwrap();
+    let namespace = Namespace::new("claude_code", &fixture.workspace, Some(&fixture.home));
+    let original = snapshot(&before, namespace.clone());
+    assert!(
+        revalidate_claude(
+            &dependencies,
+            &fixture.workspace,
+            Some(&fixture.home),
+            verified(),
+            &BTreeMap::new(),
+            &cx,
+            &clock
+        )
+        .is_ok()
+    );
+    workspace_skill_settings(&fixture, &json!({"workflow": "name-only"}));
+    let after = fixture.resolve(&cx, &clock);
+    let updated = snapshot(&after, namespace);
+    assert_eq!(before.advisory().count(), 1);
+    assert_eq!(after.advisory().count(), 1);
+    assert_eq!(original.records[0].skill_id, updated.records[0].skill_id);
+    assert_eq!(
+        original.records[0].content_hash,
+        updated.records[0].content_hash
+    );
+    assert_ne!(original.snapshot, updated.snapshot);
+    assert!(!original.records[0].prose_withheld);
+    assert!(updated.records[0].prose_withheld);
+    let changes = skillranker::roster::snapshot::diff(&original, &updated).unwrap();
+    assert_eq!(changes.restriction_changed, vec!["workflow".to_owned()]);
+    assert!(changes.content_changed.is_empty());
+    assert_eq!(
+        revalidate_claude(
+            &dependencies,
+            &fixture.workspace,
+            Some(&fixture.home),
+            verified(),
+            &BTreeMap::new(),
+            &cx,
+            &clock
+        )
+        .unwrap_err(),
+        RevalidationError::Changed
+    );
+    assert!(runtime.shutdown());
+}
+
+#[test]
+fn wide_and_rerank_previews_keep_name_only_choices_without_disclosing_their_prose() {
+    let fixture = Fixture::new(true);
+    settings_fixture_skill(&fixture, "visible-workflow", "");
+    settings_fixture_skill(&fixture, "restricted-workflow", "");
+    settings_fixture_skill(&fixture, "disabled-workflow", "");
+    workspace_skill_settings(
+        &fixture,
+        &json!({"restricted-workflow": "name-only", "disabled-workflow": "off"}),
+    );
+    fixture.context();
+    let (clock, runtime, cx) = invocation();
+    let roster = fixture.resolve(&cx, &clock);
+    let shortlist = roster
+        .advisory()
+        .map(|skill| skill.binding.id.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(runtime.shutdown());
+
+    let (output, preview) = fixture.run(&[
+        "rank",
+        "--context",
+        "context.json",
+        "--dry-run",
+        "--json",
+        "--timeout-ms",
+        "10000",
+        "--shortlist-ids",
+        &shortlist,
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{preview}");
+    let stages = preview["provider_request"]["stages"].as_array().unwrap();
+    assert_eq!(stages.len(), 2);
+    for stage in stages {
+        assert_eq!(stage["candidates"], 2);
+        let request = stage["request"].as_str().unwrap();
+        assert!(request.contains("restricted-workflow"), "{stage}");
+        assert!(
+            request.contains("Detail for visible-workflow work."),
+            "{stage}"
+        );
+        for hidden in [
+            "display-restricted-workflow",
+            "Detail for restricted-workflow",
+            "Body for restricted-workflow",
+            "tag-restricted-workflow",
+            "phase-restricted-workflow",
+            "disabled-workflow",
+        ] {
+            assert!(!request.contains(hidden), "disclosed {hidden} in {stage}");
+        }
+    }
+    assert!(!fixture.root.join("cache").exists());
+    assert!(!fixture.root.join("data").exists());
+}

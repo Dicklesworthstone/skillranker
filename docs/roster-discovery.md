@@ -57,6 +57,31 @@ from installed files.
 
 A partial pass can never support a global "no skill exists" claim.
 
+## Claude skill overrides
+
+Claude discovery and authorized file manifests apply `skillOverrides` before
+building the recommendation roster. SkillRanker reads the selected user's
+`~/.claude/settings.json`, the starting workspace's `.claude/settings.json` and
+`.claude/settings.local.json`, and the nearest proven repository root's
+`.claude/settings.local.json`. A malformed or unreadable settings file stops
+resolution. Each file has a 256 KiB read limit.
+
+| Setting | Effect |
+| --- | --- |
+| `on` or absent | Existing invocation and frontmatter restrictions apply. |
+| `name-only` | The skill can be selected by name. Descriptions, body text, tags and phases are withheld from ranking, including experiments. |
+| `user-invocable-only` | An explicit request can resolve a manual-only reference when frontmatter allows user invocation. Automatic advice excludes the skill. |
+| `off` | Automatic and explicit invocation are both disabled. |
+
+The strongest restriction wins across these files and all names observed for
+the same physical skill in the selected inventory. A setting can also match
+its display name, derived from frontmatter or the document heading. This conservative merge keeps user restrictions in force
+when project settings change. `sr roster --json` reports `prose_withheld`, and
+roster snapshot diffs report changes to that restriction even when the skill
+file is unchanged. Support covers the local files listed above. Launch-time
+settings, managed policy, plugin inventories, and alternate `CLAUDE_CONFIG_DIR`
+locations remain outside this adapter's verified scope.
+
 ## Configured roots for normalized contexts
 
 `configured_roots_plan` keeps the normalized context's actual harness and opens

@@ -116,6 +116,9 @@ fn digest(roster: &ResolvedRoster, content_scope: &BTreeSet<SkillId>) -> Content
             "-"
         };
         frame(&mut bytes, content.as_bytes());
+        if skill.prose_withheld() {
+            frame(&mut bytes, b"claude-skill-prose-withheld");
+        }
         let mut bindings: Vec<_> = skill.bindings().iter().collect();
         bindings.sort_by(|a, b| a.id.cmp(&b.id));
         frame(&mut bytes, &(bindings.len() as u64).to_le_bytes());

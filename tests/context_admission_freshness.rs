@@ -117,6 +117,8 @@ enum Mutation {
     None,
     Complete,
     Incomplete,
+    DisableSkill,
+    UnrelatedSettings,
 }
 
 struct Provider {
@@ -125,6 +127,7 @@ struct Provider {
     mutate_at: usize,
     fail_at: Option<usize>,
     before_first_send: AtomicBool,
+    during_preparation: AtomicBool,
     calls: AtomicUsize,
 }
 
@@ -136,13 +139,28 @@ impl Provider {
             mutate_at: at,
             fail_at: fail.then_some(at),
             before_first_send: AtomicBool::new(false),
+            during_preparation: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
         }
     }
 
     fn mutate(&self) {
-        if matches!(self.mutation, Mutation::None) {
-            return;
+        match self.mutation {
+            Mutation::None => return,
+            Mutation::DisableSkill | Mutation::UnrelatedSettings => {
+                let settings = if matches!(self.mutation, Mutation::DisableSkill) {
+                    json!({"skillOverrides": {"tester": "off"}})
+                } else {
+                    json!({"theme": "dark"})
+                };
+                fs::write(
+                    self.transcript.parent().unwrap().join(".claude/settings.local.json"),
+                    serde_json::to_vec(&settings).unwrap(),
+                )
+                .unwrap();
+                return;
+            }
+            Mutation::Complete | Mutation::Incomplete => {}
         }
         let next = json!({"type":"user","uuid":"u2","parentUuid":"u1",
             "sessionId":"session-1",
@@ -169,6 +187,26 @@ impl JevTransport for Provider {
             self.mutate();
         }
         None
+    }
+
+    fn send_accounted<'a>(
+        &'a self,
+        request: &'a Request,
+        credential: Option<&'a OriginScopedCredential>,
+        consent: NetworkConsent,
+        cx: &'a Cx,
+        clock: &'a EntryClock,
+        on_start: &'a mut (dyn FnMut() -> Result<(), TransportError> + Send),
+    ) -> TransportFuture<'a> {
+        Box::pin(async move {
+            // The retry session has authorized the stage. The real transport
+            // prepares the request before invoking this last pre-send callback.
+            if self.during_preparation.swap(false, Ordering::SeqCst) {
+                self.mutate();
+            }
+            on_start()?;
+            self.send(request, credential, consent, cx, clock).await
+        })
     }
 
     fn send<'a>(
@@ -300,6 +338,50 @@ fn a_new_turn_stops_wide_and_rerank_retries_preserving_unknown_usage() {
         );
         assert_eq!(value["usage"]["unknown_usage_attempts"], 1, "{value}");
     }
+}
+
+#[test]
+fn adding_a_claude_override_during_transport_preparation_prevents_the_first_send() {
+    let fixture = Fixture::new();
+    let provider = Provider::new(&fixture, Mutation::DisableSkill, usize::MAX, false);
+    provider.during_preparation.store(true, Ordering::SeqCst);
+    let value = fixture.run(&provider);
+    assert_eq!(value["decision"], "unavailable", "{value}");
+    assert_eq!(value["error"]["kind"], "roster-changed", "{value}");
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(value["usage"]["requests"], 0);
+    assert_eq!(value["usage"]["http_attempts"], 0);
+    assert_eq!(value["usage"]["unknown_usage_attempts"], 0);
+}
+
+#[test]
+fn disabling_a_skill_after_a_send_stops_rerank_and_retries_without_losing_charged_usage() {
+    for (changed_at, transient) in [(0, false), (0, true), (1, true)] {
+        let fixture = Fixture::new();
+        let provider = Provider::new(&fixture, Mutation::DisableSkill, changed_at, transient);
+        let value = fixture.run(&provider);
+        assert_eq!(value["decision"], "unavailable", "{value}");
+        assert_eq!(value["error"]["kind"], "roster-changed", "{value}");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), changed_at + 1);
+        assert_eq!(value["usage"]["requests"], changed_at + 1);
+        assert_eq!(value["usage"]["http_attempts"], changed_at + 1);
+        assert_eq!(value["usage"]["unknown_usage_attempts"], usize::from(transient));
+        let successful = changed_at + 1 - usize::from(transient);
+        assert_eq!(value["usage"]["input_tokens"], 100 * successful);
+        assert!(value["skills"].as_array().unwrap().is_empty());
+        assert!(!value.to_string().contains(fixture.root.to_str().unwrap()));
+    }
+}
+
+#[test]
+fn unrelated_claude_settings_changes_allow_an_authorized_retry() {
+    let fixture = Fixture::new();
+    let provider = Provider::new(&fixture, Mutation::UnrelatedSettings, 0, true);
+    let value = fixture.run(&provider);
+    assert_eq!(value["decision"], "ranked", "{value}");
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(value["usage"]["http_attempts"], 3);
+    assert_eq!(value["usage"]["unknown_usage_attempts"], 1);
 }
 
 #[test]

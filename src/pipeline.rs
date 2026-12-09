@@ -4417,6 +4417,8 @@ async fn rank_once(
                 &mut current_receipt,
                 &gate,
                 allowance_paths.as_ref(),
+                &roster_source,
+                &roster,
                 progress.source_fence.as_ref(),
                 progress.lease.as_ref(),
                 &mut progress.metrics,
@@ -4679,6 +4681,8 @@ async fn rank_once(
                         &mut current_receipt,
                         &gate,
                         allowance_paths.as_ref(),
+                        &roster_source,
+                        &roster,
                         progress.source_fence.as_ref(),
                         progress.lease.as_ref(),
                         &mut progress.metrics,
@@ -6100,6 +6104,8 @@ async fn provider_stage(
     receipt: &mut PolicyReceipt,
     gate: &EffectGate,
     allowance: Option<&crate::allowance::AllowancePaths>,
+    roster_source: &roster::Source<'_>,
+    roster: &ResolvedRoster,
     source: Option<&crate::context::freshness::SourceFence>,
     lease: Option<&(PathBuf, LeaderContext)>,
     metrics: &mut ExecutionMetrics,
@@ -6161,6 +6167,12 @@ async fn provider_stage(
                     .map_err(|failure| refusal = Some(failure))
             },
             || {
+                // Request serialization and transport preparation can outlast
+                // an earlier authorization check. Refuse a stale request before
+                // charging the shared allowance or starting the HTTP exchange.
+                roster_source
+                    .validate_provider_settings(roster, invocation, cx, clock)
+                    .map_err(|failure| guard_refusal = Some(failure))?;
                 let lease = clock.remaining_before_cleanup().as_millis();
                 let admitted = breaker.admit(now(), lease).map_err(|why| {
                     guard_refusal = Some(cooldown_refusal(why));

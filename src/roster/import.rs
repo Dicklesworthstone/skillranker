@@ -485,12 +485,13 @@ pub fn import_authorized(
     }
 
     // The manifest is the complete inventory by declaration, so not partial.
-    let roster =
-        ResolvedRoster::resolve(entries, false, cx, clock).map_err(|error| match error {
+    let roster = ResolvedRoster::resolve_for_plan(entries, false, plan, cx, clock).map_err(
+        |error| match error {
             ResolutionError::Cancelled => ImportError::Cancelled,
             ResolutionError::Deadline => ImportError::Deadline,
             other => ImportError::Resolution(other),
-        })?;
+        },
+    )?;
     for skill in roster.skills() {
         for binding in skill.bindings() {
             if let Some(&(index, claimed)) = claims.get(&binding.id)

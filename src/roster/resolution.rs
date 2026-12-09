@@ -4,7 +4,9 @@
 mod discovery_scope;
 pub(super) use discovery_scope::slot_matches;
 
-use super::discovery::{CandidateProblem, Diagnostic, DiscoveryLimits, DiscoveryPlan, SourceKind};
+use super::discovery::{
+    CandidateProblem, ClaudeSkillSetting, Diagnostic, DiscoveryLimits, DiscoveryPlan, SourceKind,
+};
 use super::{
     DisplayName, InvocationKind, InvocationName, InvocationRestrictions, LoadTarget, SkillAlias,
     SkillRecord, Visibility, parse_skill_metadata,
@@ -138,11 +140,15 @@ impl SkillEntry {
 pub struct ResolvedSkill {
     record: SkillRecord,
     bindings: Vec<Binding>,
+    prose_withheld: bool,
 }
 impl ResolvedSkill {
     /// Canonical representative; use a binding for invocation/visibility decisions.
     pub fn record(&self) -> &SkillRecord {
         &self.record
+    }
+    pub(crate) fn prose_withheld(&self) -> bool {
+        self.prose_withheld
     }
     pub fn bindings(&self) -> &[Binding] {
         &self.bindings
@@ -175,6 +181,7 @@ pub struct ResolvedRoster {
     partial: bool,
     diagnostics: Vec<(usize, ResolutionError)>,
     sources: Vec<Diagnostic>,
+    claude_settings: BTreeMap<String, ClaudeSkillSetting>,
 }
 impl fmt::Debug for ResolvedRoster {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -245,6 +252,7 @@ impl ResolvedRoster {
                     roster.skills.push(ResolvedSkill {
                         record: entry.record,
                         bindings: Vec::new(),
+                        prose_withheld: false,
                     });
                     s
                 }
@@ -269,6 +277,64 @@ impl ResolvedRoster {
         budget(cx, clock)?;
         Ok(roster)
     }
+    pub(crate) fn claude_settings(&self) -> &BTreeMap<String, ClaudeSkillSetting> {
+        &self.claude_settings
+    }
+
+    /// Apply the same effective permissions to discovered and imported bindings.
+    /// A second name for the same file cannot grant access to its withheld prose.
+    pub(super) fn resolve_for_plan(
+        entries: Vec<SkillEntry>,
+        partial: bool,
+        plan: &DiscoveryPlan,
+        cx: &Cx,
+        clock: &EntryClock,
+    ) -> Result<Self, ResolutionError> {
+        use crate::context::PrivateText;
+
+        let mut roster = Self::resolve(entries, partial, cx, clock)?;
+        let settings = plan.claude_settings();
+        if settings.is_empty() {
+            return Ok(roster);
+        }
+        for skill in &mut roster.skills {
+            budget(cx, clock)?;
+            let setting = skill
+                .bindings
+                .iter()
+                .map(|binding| binding.invocation.as_str())
+                .chain(std::iter::once(skill.record.display_name.as_str()))
+                .filter_map(|name| settings.get(name))
+                .max()
+                .copied();
+            let Some(setting) = setting else { continue };
+            for binding in &mut skill.bindings {
+                match setting {
+                    ClaudeSkillSetting::Off => {
+                        binding.restrictions.agent_invocable = false;
+                        binding.restrictions.user_invocable = false;
+                    }
+                    ClaudeSkillSetting::UserOnly => binding.restrictions.agent_invocable = false,
+                    ClaudeSkillSetting::NameOnly => {}
+                }
+            }
+            let record = &mut skill.record;
+            record.restrictions = skill.bindings[0].restrictions;
+            record.display_name = DisplayName::from_text(record.invocation_name.as_str());
+            record.description_full = PrivateText::new("");
+            record.description_short = PrivateText::new("");
+            record.body_excerpt = PrivateText::new("");
+            record.body_window = PrivateText::new("");
+            record.body_full = PrivateText::new("");
+            record.tags.clear();
+            record.phases.clear();
+            skill.prose_withheld = true;
+        }
+        roster.claude_settings = settings.clone();
+        budget(cx, clock)?;
+        Ok(roster)
+    }
+
     pub fn skills(&self) -> &[ResolvedSkill] {
         &self.skills
     }
@@ -297,6 +363,11 @@ impl ResolvedRoster {
             if !eligible(&original.bindings[binding_index]) {
                 return Err(ExperimentError::InvalidInput(
                     "overlay target must be an unambiguous advisory-eligible binding".into(),
+                ));
+            }
+            if original.prose_withheld() {
+                return Err(ExperimentError::InvalidInput(
+                    "Claude skill settings withhold the overlay target description".into(),
                 ));
             }
             if !targets.insert(skill_index) {
@@ -950,9 +1021,10 @@ impl PreparedResolution {
                 entry.record.visibility = Visibility::Unverified;
             }
         }
-        let mut roster = ResolvedRoster::resolve(
+        let mut roster = ResolvedRoster::resolve_for_plan(
             entries,
             discovery.is_partial() || !diagnostics.is_empty(),
+            plan,
             cx,
             clock,
         )?;

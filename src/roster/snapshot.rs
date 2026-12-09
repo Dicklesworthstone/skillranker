@@ -78,6 +78,8 @@ pub struct SnapshotRecord {
     pub status: String,
     pub agent_invocable: bool,
     pub user_invocable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prose_withheld: bool,
     pub content_hash: String,
 }
 
@@ -148,6 +150,7 @@ pub fn capture(roster: &ResolvedRoster, namespace: Namespace) -> Snapshot {
                 status: r.status.to_owned(),
                 agent_invocable: r.agent_invocable,
                 user_invocable: r.user_invocable,
+                prose_withheld: r.prose_withheld,
                 content_hash: r.content_hash.clone(),
             })
             .collect(),
@@ -285,6 +288,7 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Result<Diff, SnapshotError> {
                 }
                 if (now.agent_invocable, now.user_invocable)
                     != (record.agent_invocable, record.user_invocable)
+                    || now.prose_withheld != record.prose_withheld
                 {
                     result.restriction_changed.push(now.invocation_name.clone());
                 }

@@ -163,6 +163,12 @@ pub fn registry() -> Value {
                 "linked_worktree_fallback": false,
                 "plugin_inventory": false,
                 "installed_harness_qualified": false,
+                "skill_overrides": {
+                    "states": ["on", "name-only", "user-invocable-only", "off"],
+                    "scopes": ["home", "workspace-shared", "workspace-local", "repository-root-local"],
+                    "merge": "most-restrictive",
+                    "rechecked_per_provider_attempt": true,
+                },
             },
         },
         "normalized_context_input": {
