@@ -1600,6 +1600,15 @@ sr eval --dataset scratch/labeled-cases.jsonl --labels scratch/labels.jsonl \
   --replay-evidence scratch/replays.jsonl --compare-policy scratch/policy.json --json
 ```
 
+For a sampled live run, add `--sample-manifest scratch/live-report.json` to
+that command. Pass the original dataset and either the prior report or its
+standalone sample manifest. The comparison verifies the frozen draw on that
+frame, scores its selected primary cases in sample order, and rejects captures
+from outside the sample. Missing selected captures still contribute to the
+uncertainty bounds. The JSON records the manifest identity and the numbers of
+selected and unselected primary cases. The mean and bounds describe the
+selected judged cohort.
+
 This comparison runs offline. Each capture must match its sealed original frame
 row. The report scores both decisions with the same 0–2 advisory loss. A negative
 `mean_loss_delta` means the proposed policy lowered loss. Every judged primary

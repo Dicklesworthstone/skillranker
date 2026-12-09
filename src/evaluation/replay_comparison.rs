@@ -2,7 +2,8 @@
 //! evaluation. Archive membership must never select the comparison denominator.
 use super::batch::{FrameSelection, parse_live_cases_streaming, prepare_live_frame};
 use super::{
-    EvaluationCaseRecord, EvaluationError, EvaluationSplit, JudgedLabel, classify_relevance,
+    EvaluationCaseRecord, EvaluationError, EvaluationSplit, FrozenSampleManifest, JudgedLabel,
+    classify_relevance,
 };
 use crate::output::{OutputDocument, RunStatus};
 use crate::replay::{ReplayCase, ReplayPolicy, execute_replay};
@@ -161,15 +162,39 @@ fn score_capture(
 pub fn compare_judged_replays(
     cases: impl BufRead,
     labels: impl BufRead,
+    archive: impl BufRead,
+    policy: &ReplayPolicy,
+    clock: &EntryClock,
+) -> Result<OutputDocument, EvaluationError> {
+    compare_judged_replays_with_sample(cases, labels, archive, policy, None, clock)
+}
+
+/// Compare a previously sampled cohort on its original frame. A manifest
+/// selects primary rows before any archive outcome is inspected.
+pub fn compare_judged_replays_with_sample(
+    cases: impl BufRead,
+    labels: impl BufRead,
     mut archive: impl BufRead,
     policy: &ReplayPolicy,
+    sample: Option<FrozenSampleManifest>,
     clock: &EntryClock,
 ) -> Result<OutputDocument, EvaluationError> {
     policy
         .validate()
         .map_err(|_| invalid("invalid comparison policy"))?;
     let live = parse_live_cases_streaming(cases)?;
-    let frame = prepare_live_frame(&live, labels, FrameSelection::All, 0)?;
+    let sample_receipt = sample.as_ref().map(|manifest| {
+        json!({
+            "manifest_id": manifest.manifest_id,
+            "manifest_digest": manifest.compute_manifest_digest(),
+            "frame_digest": manifest.frame_digest,
+            "source": "supplied-unverified",
+        })
+    });
+    let selection = sample.map_or(FrameSelection::All, |manifest| {
+        FrameSelection::Reuse(Box::new(manifest))
+    });
+    let frame = prepare_live_frame(&live, labels, selection, 0)?;
     let frame_ids: BTreeSet<_> = live.iter().map(|c| c.key.case_id.as_str()).collect();
     if frame.judgments.iter().any(|(id, label)| {
         !frame_ids.contains(id.as_str())
@@ -225,6 +250,9 @@ pub fn compare_judged_replays(
         let expected = declared
             .get(id)
             .ok_or_else(|| invalid("comparison archive contains a foreign case"))?;
+        if !primary.contains_key(id) {
+            return Err(invalid("comparison archive contains an unselected primary case"));
+        }
         if results.contains_key(id) {
             return Err(invalid("comparison archive repeats a case"));
         }
@@ -285,7 +313,14 @@ pub fn compare_judged_replays(
         "actionable":false,"run_status":if complete {"complete"}else{"partial"},"gate_status":"not-established",
         "evidence_origin":"recorded","comparison_policy":policy,"loss_policy":"evaluation_policy.v1",
         "completeness":{"cases_requested":primary.len(),"cases_completed":completed,"stages_required":0,"stages_completed":0,"evidence_compatible":complete},
-        "accounting":super::batch::BatchAccounting::default(),"nonprimary_cases_excluded":live.len()-primary.len(),
+        "accounting":super::batch::BatchAccounting::default(),"nonprimary_cases_excluded":live.len()-declared.len(),
+        "comparison_scope":{
+            "kind":if sample_receipt.is_some() {"frozen-sample"}else{"all-primary"},
+            "frame_primary_cases":declared.len(),"selected_primary_cases":primary.len(),
+            "unselected_primary_cases":declared.len()-primary.len(),
+            "selected_nonprimary_cases_excluded":frame.selected.len()-primary.len(),
+            "sample":sample_receipt
+        },
         "case_details_omitted":primary.len() - cases.len(),
         "interpretation":"Negative mean loss delta favors the comparison policy. Bounds cover unknown outcomes on the declared judged advisory cohort. Recorded operational failures keep loss 2 on both arms.",
         "loss_comparison":overall.summary(),"by_split":splits.into_iter().map(|(s,t)|(s,t.summary())).collect::<BTreeMap<_,_>>(),"cases":cases

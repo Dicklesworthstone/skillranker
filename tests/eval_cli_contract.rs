@@ -3087,6 +3087,132 @@ fn live_replay_archive_retains_only_original_primary_requests_and_replays_offlin
 }
 
 #[test]
+fn judged_replay_uses_the_original_sample_order_and_keeps_missing_selected_cases() {
+    let root = live_workspace();
+    let ids = roster_ids(&root);
+    let (cases, labels) = live_inputs(
+        &root,
+        &[("one", &ids), ("two", &ids), ("three", &ids), ("four", &ids)],
+    );
+    // Replicates belong to the full frame but never add a primary comparison
+    // or inflate the number of unselected primary cases.
+    let mut frame: Vec<Value> = fs::read_to_string(&cases)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut replicate = frame[0].clone();
+    replicate["key"]["replicate"] = Value::from(1);
+    frame.push(replicate);
+    let cases = write_jsonl(&root, "full-sampled-frame.jsonl", &frame);
+    let archive = root.join("sample-replays.jsonl");
+    let archive = archive.to_str().unwrap();
+    let provider = LiveProvider::start(&root, "useful");
+    let live = run_live(
+        &root,
+        provider.port,
+        &[
+            "eval", "--dataset", &cases, "--labels", &labels, "--online",
+            "--allow-network", "--max-requests", "8", "--sample-size", "2",
+            "--seed", "19", "--save-replay-evidence", archive, "--json",
+        ],
+    );
+    assert_eq!(provider.finish().len(), 4);
+    let live = json_report(&live);
+    let manifest = &live["sample_manifest"];
+    let selected = selected_ids(&live);
+    assert_eq!(selected.len(), 2);
+
+    let policy = write_replay_policy(&root, r#"{"gate_threshold":1.0}"#);
+    let saved = root.join("sample.json");
+    let saved = saved.to_str().unwrap();
+    let compare = |dataset: &str, evidence: &str, sample: Option<&str>, format: &str| {
+        let mut args = vec![
+            "eval", "--dataset", dataset, "--labels", &labels, "--replay-evidence",
+            evidence, "--compare-policy", policy.to_str().unwrap(), format,
+        ];
+        if let Some(path) = sample {
+            args.extend(["--sample-manifest", path]);
+        }
+        run_sr(&root, &args)
+    };
+
+    // Full-frame comparison stays partial. Reversing archive lines does not
+    // change the order or denominator chosen by the frozen sample.
+    let full = json_report(&compare(&cases, archive, None, "--json"));
+    assert_eq!(full["loss_comparison"]["judged_advisory"], 4);
+    assert_eq!(full["loss_comparison"]["unknown_pairs"], 2);
+    assert!(full["loss_comparison"]["mean_loss_delta"].is_null());
+    let text = fs::read_to_string(archive).unwrap();
+    let rows: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    let reversed = write_jsonl(
+        &root,
+        "reverse-sample.jsonl",
+        &[rows[1].clone(), rows[0].clone()],
+    );
+    for input in [&live, manifest] {
+        fs::write(saved, serde_json::to_vec(input).unwrap()).unwrap();
+        let report = json_report(&compare(&cases, &reversed, Some(saved), "--json"));
+        assert_eq!(report["run_status"], "complete");
+        assert_eq!(report["completeness"]["cases_requested"], 2);
+        assert_eq!(report["loss_comparison"]["mean_loss_delta"], 1.0);
+        assert_eq!(report["loss_comparison"]["mean_loss_delta_bounds"], serde_json::json!([1.0, 1.0]));
+        assert_eq!(report["comparison_scope"]["sample"]["manifest_id"], manifest["manifest_id"]);
+        assert_eq!(report["comparison_scope"]["sample"]["source"], "supplied-unverified");
+        assert_eq!(report["comparison_scope"]["frame_primary_cases"], 4);
+        assert_eq!(report["comparison_scope"]["selected_primary_cases"], 2);
+        assert_eq!(report["comparison_scope"]["unselected_primary_cases"], 2);
+        assert_eq!(report["nonprimary_cases_excluded"], 1);
+        assert_eq!(report["comparison_scope"]["selected_nonprimary_cases_excluded"], 0);
+        assert_eq!(report["cases"][0]["case_id"], selected[0]);
+        assert_eq!(report["cases"][1]["case_id"], selected[1]);
+        assert_eq!(report["accounting"]["http_attempts"], 0);
+    }
+    let table = compare(&cases, archive, Some(saved), "--table");
+    assert!(table.status.success());
+    assert!(
+        String::from_utf8_lossy(&table.stdout)
+            .contains("Frozen sample: 2 of 4 primary frame cases")
+    );
+    let incomplete = write_jsonl(&root, "incomplete-sample.jsonl", &rows[..1]);
+    let partial = json_report(&compare(&cases, &incomplete, Some(saved), "--json"));
+    assert_eq!(partial["run_status"], "partial");
+    assert_eq!(partial["loss_comparison"]["paired"], 1);
+    assert_eq!(partial["loss_comparison"]["unknown_pairs"], 1);
+    assert!(partial["loss_comparison"]["mean_loss_delta"].is_null());
+    assert_eq!(partial["loss_comparison"]["mean_loss_delta_bounds"], serde_json::json!([-0.5, 1.5]));
+
+    // Recompute the manifest ID after reversing the draw. The original
+    // frame and seed must still reproduce the supplied order.
+    let mut forged: skillranker::evaluation::FrozenSampleManifest =
+        serde_json::from_value(manifest.clone()).unwrap();
+    forged.selected_cases.reverse();
+    for (index, entry) in forged.selected_cases.iter_mut().enumerate() {
+        entry.sample_order = index + 1;
+    }
+    forged.manifest_id = format!("man-{}", &forged.compute_manifest_digest()[..16]);
+    fs::write(saved, serde_json::to_vec(&forged).unwrap()).unwrap();
+    assert!(!compare(&cases, archive, Some(saved), "--json").status.success());
+
+    // A smaller valid sample of the same live frame cannot absorb a second
+    // primary capture just because its row digest and case ID are genuine.
+    let provider = LiveProvider::start(&root, "useful");
+    let smaller = run_live(
+        &root, provider.port,
+        &["eval", "--dataset", &cases, "--labels", &labels, "--online", "--allow-network",
+          "--max-requests", "1", "--sample-size", "1", "--seed", "19", "--json"],
+    );
+    assert!(provider.finish().is_empty());
+    let smaller = json_report(&smaller);
+    fs::write(saved, serde_json::to_vec(&smaller["sample_manifest"]).unwrap()).unwrap();
+    assert!(!compare(&cases, archive, Some(saved), "--json").status.success());
+}
+
+#[test]
 fn live_replay_archive_keeps_paid_failure_and_declares_unstarted_cases_missing() {
     let root = live_workspace();
     let ids = roster_ids(&root);
