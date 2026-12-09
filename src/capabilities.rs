@@ -165,6 +165,12 @@ pub fn registry() -> Value {
                 "installed_harness_qualified": false,
             },
         },
+        "normalized_context_input": {
+            "active_leaf_field": "active_leaf_event_id",
+            "commands": ["rank", "observe"],
+            "lineage": "exact-agent-and-branch-parent-chain-through-current-request",
+            "invalid_leaf": "malformed-input",
+        },
         "native_transcript_inputs": {
             "codex": {
                 "implemented": cfg!(unix),

@@ -32,13 +32,33 @@ byte, nesting or record limits. Derived struct deserializers reject repeated and
 unknown named fields. `validate_definitions` separately rejects repeated event
 IDs and repeated supplied-load definitions. A current request may reference an
 existing event; equal text in two different events remains two turns. Use
-`skillranker::context::parse_normalized_context(&[u8]) -> Result<NormalizedContext, ContextError>`
-for production input decoding. It checks the 1 MiB (1,048,576-byte) limit before
+`skillranker::context::parse_normalized_input(&[u8])` for production input decoding. It checks the 1 MiB (1,048,576-byte) limit before
 decoding, enforces JSON depth 64, and rejects duplicate keys at every object level
 before they can be discarded by a generic JSON map. It rejects malformed JSON,
 trailing input, unknown fields and invalid field values, then validates schema
 version 1 and event/supplied-load definitions before returning the context.
+The result contains the envelope and its optional selected branch.
 `ContextError` exposes fixed diagnostics without rejected input text.
+
+A version 1 producer may include `"active_leaf_event_id": "result-7"` to
+select assistant or tool activity after the current request. Null or omission
+retains the existing rank cutoff and observation branch-selection behavior.
+Every event from the declared cutoff to the root must have a unique ID and a
+resolvable parent whenever a parent is declared. All selected events must
+match the envelope's agent and branch exactly, including null values. The
+chain must contain the current request's identified user message, with exactly
+matching text. A later
+user message or independent task boundary on that path invalidates the
+selection. Other forks and events beyond the cutoff do not participate.
+File order and timestamps give no authority to join a partial or ambiguous path.
+
+Ranking uses the same validated lineage for the task anchor, retrieval,
+provider history and reusable-load evidence. An exact load before compaction
+retains its original epoch. A different selected leaf gets its own ranking
+decision identity. Observation writes only selected evidence and reports the
+declared cutoff as its cursor. A conflicting observation `--branch` is refused.
+The context-only `parse_normalized_context` API remains available for
+unselected inputs and rejects the selector field to prevent silently dropping it.
 
 The parser is a pure, bounded local-byte boundary, not a filesystem or stdin
 reader. It does not perform source selection, filesystem authorization, context

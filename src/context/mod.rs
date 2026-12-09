@@ -13,6 +13,7 @@ pub mod codex;
 pub mod discovery;
 pub mod freshness;
 pub mod jsonl;
+mod normalized_input;
 pub mod overlay;
 #[cfg(unix)]
 pub mod pi;
@@ -34,6 +35,7 @@ pub use jsonl::{
     CursorKind, FileIdentity, JsonlCursor, JsonlError, JsonlSnapshot, SkipKind, SkippedRecord,
     parse_line, snapshot_jsonl,
 };
+pub use normalized_input::{NormalizedInput, parse_normalized_input};
 pub use overlay::{
     ClaudeOverlayRequest, ClaudeOverlayResult, OverlayError, apply_claude_prompt_overlay,
 };
@@ -225,6 +227,7 @@ pub enum ContextError {
     UnsupportedSchema,
     DuplicateEvent,
     DuplicateLoadDefinition,
+    InvalidActiveLeaf,
 }
 
 impl fmt::Display for ContextError {
@@ -237,6 +240,7 @@ impl fmt::Display for ContextError {
             Self::UnsupportedSchema => "unsupported normalized context schema",
             Self::DuplicateEvent => "duplicate normalized event definition",
             Self::DuplicateLoadDefinition => "duplicate supplied load definition",
+            Self::InvalidActiveLeaf => "invalid normalized active leaf lineage",
         })
     }
 }
@@ -246,14 +250,21 @@ impl std::error::Error for ContextError {}
 /// Decode bounded local input, rejecting duplicate keys before deserialization.
 /// Paths and identities remain declarations, never filesystem or network authority.
 pub fn parse_normalized_context(bytes: &[u8]) -> Result<NormalizedContext, ContextError> {
+    deserialize_context(decode_context_value(bytes)?)
+}
+
+fn decode_context_value(bytes: &[u8]) -> Result<serde_json::Value, ContextError> {
     use crate::adapter::AdapterError;
-    let value =
-        crate::adapter::decode_json(bytes, crate::limits::NORMALIZED_CONTEXT_JSON_BYTES.max())
-            .map_err(|error| match error {
-                AdapterError::DuplicateKey => ContextError::DuplicateKey,
-                AdapterError::LimitExceeded => ContextError::LimitExceeded,
-                _ => ContextError::InvalidJson,
-            })?;
+    crate::adapter::decode_json(bytes, crate::limits::NORMALIZED_CONTEXT_JSON_BYTES.max()).map_err(
+        |error| match error {
+            AdapterError::DuplicateKey => ContextError::DuplicateKey,
+            AdapterError::LimitExceeded => ContextError::LimitExceeded,
+            _ => ContextError::InvalidJson,
+        },
+    )
+}
+
+fn deserialize_context(value: serde_json::Value) -> Result<NormalizedContext, ContextError> {
     let context: NormalizedContext =
         serde_json::from_value(value).map_err(|_| ContextError::InvalidField)?;
     context.validate_definitions()?;

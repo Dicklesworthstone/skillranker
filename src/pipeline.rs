@@ -31,7 +31,7 @@ use crate::context::tool::{
     SimpleSkillResolver, SkillEvidenceResolver, SkillMatch, extract_loaded_skill_records,
 };
 use crate::context::{
-    CurrentRequest, NormalizedContext, NormalizedEvent, PrivateText, parse_normalized_context,
+    CurrentRequest, NormalizedContext, NormalizedEvent, PrivateText, parse_normalized_input,
 };
 use crate::effects::EffectGate;
 use crate::eligibility::{Eligible, Evaluation, LoadedState, Verdict, admit, after_rerank};
@@ -1606,7 +1606,7 @@ fn unavailable_document(
     Some(document)
 }
 
-fn compute_context_digest(ctx: &NormalizedContext) -> ContentHash {
+fn compute_context_digest(ctx: &NormalizedContext, events: &[NormalizedEvent]) -> ContentHash {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(b"sr.norm-context.v1\0");
     bytes.extend_from_slice(ctx.harness.as_str().as_bytes());
@@ -1625,8 +1625,8 @@ fn compute_context_digest(ctx: &NormalizedContext) -> ContentHash {
     bytes.push(0);
     bytes.extend_from_slice(ctx.current_request.text.as_str().as_bytes());
     bytes.push(0);
-    bytes.extend_from_slice(&(ctx.events.len() as u64).to_le_bytes());
-    if let Ok(evt_json) = serde_json::to_vec(&ctx.events) {
+    bytes.extend_from_slice(&(events.len() as u64).to_le_bytes());
+    if let Ok(evt_json) = serde_json::to_vec(events) {
         bytes.extend_from_slice(&evt_json);
     }
     ContentHash::from_bytes(&bytes)
@@ -2044,9 +2044,20 @@ async fn rank_once(
     // whose invocations the read window does not explain has source gaps.
     let mut transcript_windowed = false;
     let mut transcript_gaps = false;
-    let mut native_selected_leaf = None;
+    let mut selected_leaf = None;
+    let mut normalized_selected_branch = None;
+    let mut parse_input = |bytes: &[u8]| {
+        let input = parse_normalized_input(bytes).map_err(|error| {
+            failure(
+                ErrorKind::MalformedInput,
+                format!("Invalid normalized context: {error}"),
+            )
+        })?;
+        normalized_selected_branch = input.selected_branch;
+        Ok::<_, PipelineFailure>(input.context)
+    };
     let mut native_skill_selections: Vec<NativeSkillRequirement> = Vec::new();
-    let mut native_resolved_branch: Option<crate::context::ActiveBranch> = None;
+    let mut input_resolved_branch: Option<crate::context::ActiveBranch> = None;
     let mut normalized_context = match source_selection.target() {
         SourceTarget::NormalizedFile(path) => {
             let bytes = match progress.supplied_context.take() {
@@ -2079,12 +2090,7 @@ async fn rank_once(
                     crate::limits::NORMALIZED_CONTEXT_JSON_BYTES,
                 )?,
             };
-            parse_normalized_context(&bytes).map_err(|e| {
-                failure(
-                    ErrorKind::MalformedInput,
-                    format!("Invalid normalized context: {e}"),
-                )
-            })?
+            parse_input(&bytes)?
         }
         SourceTarget::NormalizedStdin => {
             let limit = crate::limits::NORMALIZED_CONTEXT_JSON_BYTES.max();
@@ -2111,12 +2117,7 @@ async fn rank_once(
                     ),
                 },
             )?;
-            parse_normalized_context(&bytes).map_err(|e| {
-                failure(
-                    ErrorKind::MalformedInput,
-                    format!("Invalid normalized context: {e}"),
-                )
-            })?
+            parse_input(&bytes)?
         }
         SourceTarget::PiTranscript(path) => {
             if args.roster_file.is_none() || effective.roster_roots().is_empty() {
@@ -2150,7 +2151,7 @@ async fn rank_once(
                 crate::context::freshness::SourceFence::new(transcript_path, version, None)
             });
             transcript_gaps = snapshot.missing_tool_counterpart;
-            native_selected_leaf = snapshot.cursor.last_event_id;
+            selected_leaf = snapshot.cursor.last_event_id;
             native_skill_selections = snapshot
                 .skill_selections
                 .into_iter()
@@ -2195,7 +2196,7 @@ async fn rank_once(
                     .with_prefixes(snapshot.base_versions)
             );
             transcript_gaps = snapshot.missing_tool_counterpart;
-            native_selected_leaf = snapshot.cursor.last_event_id;
+            selected_leaf = snapshot.cursor.last_event_id;
             native_skill_selections = snapshot
                 .skill_selections
                 .into_iter()
@@ -2275,10 +2276,10 @@ async fn rank_once(
                 ));
             }
             transcript_gaps |= selected.partial;
-            native_selected_leaf = selected.branch.leaf_event_id.clone();
+            selected_leaf = selected.branch.leaf_event_id.clone();
             let branch_id = selected.branch.branch_id.clone();
             let context_epoch = Some(selected.branch.current_epoch.clone());
-            native_resolved_branch = Some(selected.branch);
+            input_resolved_branch = Some(selected.branch);
 
             NormalizedContext {
                 schema_version: 1,
@@ -2465,8 +2466,8 @@ async fn rank_once(
             if let Some(branch) = overlay.active_branch
                 && branch.events == overlay.events
             {
-                native_selected_leaf = branch.leaf_event_id.clone();
-                native_resolved_branch = Some(branch);
+                selected_leaf = branch.leaf_event_id.clone();
+                input_resolved_branch = Some(branch);
             }
 
             NormalizedContext {
@@ -2477,7 +2478,7 @@ async fn rank_once(
                 session_id: overlay.session_id,
                 agent_id: None,
                 branch_id: overlay.branch_id,
-                context_epoch: native_resolved_branch
+                context_epoch: input_resolved_branch
                     .as_ref()
                     .map(|branch| branch.current_epoch.clone()),
                 current_request: overlay.current_request,
@@ -2500,6 +2501,14 @@ async fn rank_once(
         }
     };
 
+    let normalized_leaf = normalized_selected_branch
+        .as_ref()
+        .and_then(|branch| branch.leaf_event_id.clone());
+    if let Some(branch) = normalized_selected_branch {
+        selected_leaf = normalized_leaf.clone();
+        input_resolved_branch = Some(branch);
+    }
+
     if let PipelineCaller::LiveTui { binding } = &progress.caller {
         let scope = TuiScope::from_context(
             &normalized_context,
@@ -2516,12 +2525,13 @@ async fn rank_once(
         &args.workspace,
         clock,
     )
+    .with_normalized_leaf(normalized_leaf.as_ref())
     .with_channel(mode_channel);
 
     if normalized_context.current_request.event_id.is_none() {
         let derived = derive_request_event_id(&normalized_context);
         if let Ok(id) = crate::identity::EventId::new(&derived) {
-            if let Some(branch) = native_resolved_branch.as_mut() {
+            if let Some(branch) = input_resolved_branch.as_mut() {
                 // A legacy native user record may be anonymous while later
                 // assistant/tool work is retained. Attribute the structurally
                 // selected user, without moving the branch's continuation leaf.
@@ -2542,7 +2552,7 @@ async fn rank_once(
                         branch.events[position].event_id = Some(id.clone());
                         if position + 1 == branch.events.len() {
                             branch.leaf_event_id = Some(id.clone());
-                            native_selected_leaf = Some(id.clone());
+                            selected_leaf = Some(id.clone());
                         }
                     }
                 }
@@ -2558,14 +2568,14 @@ async fn rank_once(
 
     // 3. Resolve active branch & task anchor
     let branch_target = crate::context::branch::BranchResolutionTarget {
-        target_event_id: native_selected_leaf
+        target_event_id: selected_leaf
             .clone()
             .or_else(|| normalized_context.current_request.event_id.clone()),
         target_branch_id: normalized_context.branch_id.clone(),
         target_agent_id: normalized_context.agent_id.clone(),
     };
-    let has_prepared_branch = native_resolved_branch.is_some();
-    let resolved_branch = match native_resolved_branch {
+    let has_prepared_branch = input_resolved_branch.is_some();
+    let resolved_branch = match input_resolved_branch {
         Some(branch) => crate::context::BranchResolution::Resolved(branch),
         None => resolve_active_branch(&normalized_context.events, &branch_target),
     };
@@ -2581,7 +2591,7 @@ async fn rank_once(
         &normalized_context,
         None,
         &redactor,
-        native_selected_leaf.as_ref(),
+        selected_leaf.as_ref(),
         prepared_branch,
     );
     // An evaluation needs a task anchor. A terse continuation without an
@@ -2621,8 +2631,11 @@ async fn rank_once(
                         .and_then(|anchor| anchor.source_event_id.as_ref())
         })
         .collect();
-    let has_history = normalized_context
-        .events
+    let assessment_events = match (&normalized_leaf, active_branch) {
+        (Some(_), Some(branch)) => branch.events.as_slice(),
+        _ => normalized_context.events.as_slice(),
+    };
+    let has_history = assessment_events
         .iter()
         .any(|e| e.event_id.is_none() || e.event_id != normalized_context.current_request.event_id);
     progress.evaluated.quality = Quality {
@@ -2682,7 +2695,7 @@ async fn rank_once(
         }
     }
 
-    let context_hash = compute_context_digest(&normalized_context);
+    let context_hash = compute_context_digest(&normalized_context, assessment_events);
     let trace_query_scope = TraceQueryScope {
         request_text: normalized_context.current_request.text.as_str(),
         why_not: args.why_not.as_ref(),
@@ -3360,7 +3373,7 @@ async fn rank_once(
                     redactor,
                     ..Default::default()
                 },
-                native_selected_leaf.as_ref(),
+                selected_leaf.as_ref(),
                 prepared_branch,
             )
             .map_err(|error| match error {
@@ -3649,7 +3662,7 @@ async fn rank_once(
         crate::context::render::render_context_and_receipt_with_branch(
             &normalized_context,
             &render_opts,
-            native_selected_leaf.as_ref(),
+            selected_leaf.as_ref(),
             prepared_branch,
         )
         .map_err(|e| match e {
@@ -6664,6 +6677,21 @@ struct RankingRecordIdentity {
 }
 
 impl RankingRecordIdentity {
+    /// A producer can select two different continuations of the same prompt.
+    /// Keep their decisions and feedback distinct without changing legacy IDs.
+    fn with_normalized_leaf(mut self, leaf: Option<&crate::identity::EventId>) -> Self {
+        if let Some(leaf) = leaf {
+            let identity = serde_json::to_vec(&json!([
+                "skillranker.normalized-ranking-leaf.v1",
+                self.event_id,
+                leaf.as_str(),
+            ]))
+            .expect("identity JSON");
+            self.event_id = format!("ranking-leaf-v1-{}", blake3::hash(&identity).to_hex());
+        }
+        self
+    }
+
     fn with_channel(mut self, channel: &str) -> Self {
         if channel == "tui" {
             // The ledger preserves a completed turn's first channel. A live
@@ -8171,7 +8199,7 @@ mod live_tui_scope_tests {
     }
 
     fn context(value: &Value) -> NormalizedContext {
-        parse_normalized_context(&serde_json::to_vec(value).unwrap()).unwrap()
+        crate::context::parse_normalized_context(&serde_json::to_vec(value).unwrap()).unwrap()
     }
 
     fn source() -> SourceTarget {

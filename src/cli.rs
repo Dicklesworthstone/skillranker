@@ -3232,7 +3232,8 @@ fn observe_owned(
     let mut unread_backlog = false;
     let mut claude_responses = std::collections::BTreeMap::new();
     let mut legacy_claude_window = None;
-    let mut native_cursor_event_id = None;
+    let mut source_cursor_event_id = None;
+    let mut normalized_selected_branch = None;
     let (normalized_context, bytes_scanned) = if let Some(context_path) = context_file {
         let path = PathBuf::from(context_path);
         let input_workspace = workspace.clone();
@@ -3258,14 +3259,28 @@ fn observe_owned(
         })?
         .value?;
         let bytes_len = bytes.len() as u64;
-        let ctx = crate::context::parse_normalized_context(&bytes).map_err(|e| {
+        let input = crate::context::parse_normalized_input(&bytes).map_err(|e| {
             (
                 7u8,
                 "malformed-input",
                 format!("Invalid normalized context: {e}"),
             )
         })?;
-        (ctx, bytes_len)
+        if let Some(branch) = input.selected_branch {
+            if requested_branch
+                .as_ref()
+                .is_some_and(|requested| Some(requested) != branch.branch_id.as_ref())
+            {
+                return Err((
+                    3u8,
+                    "ambiguous-branch",
+                    "Requested observation branch disagrees with the normalized active leaf".into(),
+                ));
+            }
+            source_cursor_event_id = branch.leaf_event_id.clone();
+            normalized_selected_branch = Some(branch);
+        }
+        (input.context, bytes_len)
     } else if let (Some(transcript_str), Some(harness_str)) = (transcript_file, harness_opt) {
         let harness_id = crate::identity::HarnessId::new(harness_str)
             .map_err(|_| (2u8, "invalid-arguments", "Invalid harness ID".into()))?;
@@ -3358,7 +3373,7 @@ fn observe_owned(
                 crate::context::freshness::SourceFence::new(transcript_path, tip, None)
                     .with_prefixes(snapshot.base_versions),
             );
-            native_cursor_event_id = snapshot.cursor.last_event_id;
+            source_cursor_event_id = snapshot.cursor.last_event_id;
             let bytes_scanned = snapshot.cursor.byte_offset;
             (snapshot.context, bytes_scanned)
         } else {
@@ -3445,7 +3460,7 @@ fn observe_owned(
             // there was more (AGENTS.md: expose truncation and partial coverage).
             unread_backlog = snapshot.unread_backlog;
             let bytes_scanned = snapshot.cursor.byte_offset;
-            native_cursor_event_id = snapshot.cursor.last_event_id.clone();
+            source_cursor_event_id = snapshot.cursor.last_event_id.clone();
             // Observation ingests this bounded historical delta; it does not
             // select the latest request from an unfinished prefix. Validate
             // attribution and retain response identities before resolving it.
@@ -3532,7 +3547,9 @@ fn observe_owned(
         },
         target_agent_id: normalized_context.agent_id.clone(),
     };
-    let resolved_branch = if let Some(truncated) = legacy_claude_window {
+    let resolved_branch = if let Some(branch) = normalized_selected_branch {
+        crate::context::branch::BranchResolution::Resolved(branch)
+    } else if let Some(truncated) = legacy_claude_window {
         let branch = crate::context::claude::legacy_linear_branch(
             &normalized_context.events,
             &branch_target,
@@ -3900,9 +3917,9 @@ fn observe_owned(
         });
     }
 
-    // Cursor proof follows the last complete source record, which may be a
-    // filtered sidechain or a content-free harness record.
-    let last_event_id = native_cursor_event_id
+    // An explicit normalized cutoff is the observed cursor. Native cursors
+    // continue to follow the last complete physical source record.
+    let last_event_id = source_cursor_event_id
         .as_ref()
         .map(|id| id.as_str().to_owned())
         .or_else(|| {

@@ -259,7 +259,7 @@ pub fn resolve_active_branch_with_response_evidence(
     lineage::resolve_with_evidence(events, target, responses)
 }
 
-fn epoch_name(index: u64) -> ContextEpoch {
+pub(super) fn epoch_name(index: u64) -> ContextEpoch {
     ContextEpoch::new(format!("epoch-{index}"))
         .unwrap_or_else(|_| ContextEpoch::new("epoch-0").expect("valid epoch"))
 }

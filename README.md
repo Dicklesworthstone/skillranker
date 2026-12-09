@@ -1066,6 +1066,13 @@ trusted executable roots; the minimal context profile omits dirty paths.
 Synchronous filesystem/spawn calls retain the subprocess boundary's documented
 uninterruptible-kernel-I/O limitation.
 
+A normalized context can set `active_leaf_event_id` to the assistant or tool
+event at which ranking should stop. Include the current user message and the
+parent-linked events through that leaf, with the same agent and branch IDs.
+Both `rank` and `observe` use the selected history, including skill loads that
+occurred after the request. Ambiguous or broken links cause an input error.
+See the [normalized context contract](docs/identity-contract.md).
+
 ### 2. Resolve what is loadable
 
 An explicit `--roster FILE` replaces discovery. Otherwise, a harness inventory

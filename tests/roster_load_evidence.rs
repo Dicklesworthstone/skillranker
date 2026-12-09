@@ -522,3 +522,156 @@ fn provider_session_projection_preserves_import_provenance_and_local_task_scope(
         "{unknown}"
     );
 }
+
+#[test]
+fn normalized_leaf_controls_exact_reference_suppression_and_observation() {
+    let f = Fixture::new();
+    let body = reference("Review", "Complete Rust reference.");
+    f.skill("workspace/.claude/skills", "review", &body);
+    f.context("normalized-cutoff", "Skill", json!({"skill":"review"}), &body);
+    let path = f.root.join("workspace/context.json");
+    let mut input: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    input["current_request"]["event_id"] = json!("request");
+    let events = input["events"].as_array_mut().unwrap();
+    events.push(json!({
+        "event_id":"compacted","parent_id":"load","branch_id":"main",
+        "role":"system","kind":"compaction","text":"Compacted context."
+    }));
+    events.push(json!({
+        "event_id":"other-fork","parent_id":"request","branch_id":"main",
+        "role":"assistant","kind":"message","text":"A separate attempt."
+    }));
+    let save = |input: &Value| fs::write(&path, serde_json::to_vec(input).unwrap()).unwrap();
+
+    // Existing inputs stop at the current request even with a successful
+    // exact load later in their supplied vector.
+    save(&input);
+    f.assert_eligible(1);
+    input["active_leaf_event_id"] = json!("other-fork");
+    save(&input);
+    f.assert_eligible(1);
+    input["active_leaf_event_id"] = json!("compacted");
+    save(&input);
+    f.assert_eligible(1);
+    input["active_leaf_event_id"] = json!("load");
+    save(&input);
+    f.assert_loaded();
+
+    f.init_ledger();
+    let observed = f.observe();
+    assert_eq!(observed["observations_recorded"], 1, "{observed}");
+    assert_eq!(observed["last_event_id"], "load", "{observed}");
+    assert_eq!(f.observed().len(), 1);
+
+    // Selecting the other fork makes the successful load unreachable, even
+    // though the previous observation remains in the append-only ledger.
+    input["active_leaf_event_id"] = json!("other-fork");
+    save(&input);
+    let other = f.observe();
+    assert_eq!(other["observations_recorded"], 0, "{other}");
+    assert_eq!(other["last_event_id"], "other-fork", "{other}");
+    assert_eq!(f.observed().len(), 1);
+
+    let database = Connection::open(f.root.join("ledger").join(LEDGER_FILE)).unwrap();
+    let watermark = || -> (i64, String) {
+        database
+            .query_row(
+                "SELECT transcript_generation, last_complete_event_id FROM session_cursors",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    let previous = watermark();
+    for (leaf, branch, expected) in [
+        ("next", None, "malformed-input"),
+        ("load", Some("another-branch"), "ambiguous-branch"),
+    ] {
+        input["active_leaf_event_id"] = json!(leaf);
+        save(&input);
+        let ledger = f.root.join("ledger");
+        let mut args = vec!["observe", "--context", "context.json", "--dir", ledger.to_str().unwrap()];
+        if let Some(branch) = branch {
+            args.extend(["--branch", branch]);
+        }
+        let (output, rejected) = f.run(&args);
+        assert!(!output.status.success(), "{rejected}");
+        assert_eq!(rejected["error"]["kind"], expected, "{rejected}");
+        assert_eq!(watermark(), previous);
+        assert_eq!(f.observed().len(), 1);
+    }
+}
+
+#[test]
+fn normalized_leaf_discloses_selected_progress_and_binds_the_ranking_decision() {
+    let f = Fixture::new();
+    f.skill(
+        "workspace/.claude/skills",
+        "review",
+        &reference("Review", "Useful Rust reference."),
+    );
+    f.context("leaf-preview", "diagnose", json!({}), "ACTIVE_TOOL_OUTPUT");
+    let path = f.root.join("workspace/context.json");
+    let mut input: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    input["agent_id"] = json!("primary");
+    input["current_request"]["event_id"] = json!("request");
+    input["active_leaf_event_id"] = json!("progress");
+    let events = input["events"].as_array_mut().unwrap();
+    // An earlier user turn with identical text is a separate message.
+    events[0]["parent_id"] = json!("prior");
+    events.push(json!({"event_id":"prior","branch_id":"main",
+        "role":"user","kind":"message","text":TASK}));
+    events.push(json!({"event_id":"progress","parent_id":"load","branch_id":"main",
+        "role":"assistant","kind":"message","text":"ACTIVE_ASSISTANT_PROGRESS"}));
+    events.push(json!({"event_id":"sibling","parent_id":"request","branch_id":"main",
+        "role":"assistant","kind":"message","text":"PRIVATE_SIBLING_PROGRESS"}));
+    // Deliberately remove any file-order or timestamp shortcut.
+    events.reverse();
+    for event in events {
+        event["agent_id"] = json!("primary");
+    }
+    let save = |input: &Value| fs::write(&path, serde_json::to_vec(input).unwrap()).unwrap();
+    save(&input);
+    let preview = f.ok(&[
+        "rank", "--context", "context.json", "--dry-run", "--no-persist",
+        "--timeout-ms", "10000",
+    ]);
+    let wire: Value = serde_json::from_str(
+        preview["provider_request"]["stages"][0]["request"].as_str().unwrap(),
+    )
+    .unwrap();
+    let state = &wire["state"];
+    assert_eq!(state["latest_user_request"], TASK, "{wire}");
+    let history = state["recent_messages"].as_array().unwrap();
+    assert_eq!(history.iter().filter(|m| m["text"] == TASK).count(), 1);
+    let disclosed = state.to_string();
+    assert!(disclosed.contains("ACTIVE_ASSISTANT_PROGRESS"), "{state}");
+    assert!(disclosed.contains("ACTIVE_TOOL_OUTPUT"), "{state}");
+    assert!(!disclosed.contains("PRIVATE_SIBLING_PROGRESS"));
+
+    // Keep complete attribution and identical prompt, scope and skill across
+    // runs. The same cutoff is stable and a different continuation is distinct.
+    input["current_request"]["text"] = json!("/use-skill review");
+    for event in input["events"].as_array_mut().unwrap() {
+        if event["event_id"] == "request" {
+            event["text"] = json!("/use-skill review");
+        }
+    }
+    save(&input);
+    let first = f.rank().1;
+    assert_eq!(first["decision"], "explicit", "{first}");
+    assert!(first["event_id"].is_string());
+    assert_eq!(f.rank().1["event_id"], first["event_id"]);
+    input["active_leaf_event_id"] = json!("sibling");
+    save(&input);
+    let second = f.rank().1;
+    assert_eq!(second["decision"], "explicit", "{second}");
+    assert_ne!(first["event_id"], second["event_id"]);
+
+    input["active_leaf_event_id"] = json!("next");
+    save(&input);
+    let (status, error) = f.rank();
+    assert_eq!(status.status.code(), Some(7), "{error}");
+    assert_eq!(error["error"]["kind"], "malformed-input", "{error}");
+    assert_eq!(error["usage"]["http_attempts"], 0);
+}

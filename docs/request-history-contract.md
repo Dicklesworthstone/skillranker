@@ -5,8 +5,13 @@ user prose. A sibling's `/use-skill` or `/exclude-skill` is not a requirement of
 the active request, even when it appears later in the input vector.
 
 `context::anchor::history::select` is the local selection boundary. Parent-linked
-histories use the existing qualified branch resolver. The current request is the
-leaf when its scoped event is present. A prompt not yet recorded may use a unique
+histories use the existing qualified branch resolver. For normalized input
+without an explicit cutoff, the current request is the leaf when its scoped
+event is present. A producer may instead bind `active_leaf_event_id` to include
+subsequent assistant and tool progress. The normalized input reader checks the
+parent-linked lineage and the identified current message before passing the
+same selected history to ranking and observation. A prompt not yet recorded
+in an input without a cutoff may use a unique
 leaf in the same scope; an ambiguous graph, cycle, conflicting definition, or a
 current ID present only in a foreign scope is refused, not flattened or sorted by
 time. Missing ancestry remains incomplete and never imports a foreign parent.

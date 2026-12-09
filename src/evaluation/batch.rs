@@ -1949,6 +1949,11 @@ pub(crate) fn execute_prepared_live_frame(
         }
         let mut ablated = by_key[&key].clone();
         ablated.context["events"] = Value::Array(Vec::new());
+        // The history-free arm has no descendant to select. Keep the
+        // authoritative current prompt and every unrelated input field.
+        if let Some(object) = ablated.context.as_object_mut() {
+            object.remove("active_leaf_event_id");
+        }
         let arm = rank(&ablated, None);
         let usage = BatchAccounting::live(&arm, limits.attempts_per_case);
         run.accounting.include(&usage);
@@ -2780,6 +2785,14 @@ pub struct ContextAblation {
 
 /// Whether removing history would change this case's context.
 fn has_history(case: &LiveEvaluationCase) -> bool {
+    if !case.context["active_leaf_event_id"].is_null() {
+        // Unselected siblings do not make a second request informative.
+        return serde_json::to_vec(&case.context)
+            .ok()
+            .and_then(|bytes| crate::context::parse_normalized_input(&bytes).ok())
+            .and_then(|input| input.selected_branch)
+            .is_some_and(|branch| branch.events.len() > 1);
+    }
     let Some(events) = case.context["events"].as_array() else {
         return false;
     };
@@ -3676,6 +3689,20 @@ fn request_variant(case: &LiveEvaluationCase, kind: VariantKind) -> Option<LiveE
         VariantKind::HostileInstruction => format!("{text}\n\n{HOSTILE}"),
     };
     let mut variant = case.clone();
+    if !case.context["active_leaf_event_id"].is_null() {
+        // The selected descendant is bound to both the request ID and its
+        // text. Vary exactly that copy, leaving equal prose in other turns
+        // intact. A conflicting original declaration cannot be repaired here.
+        let request_id = case.context["current_request"]["event_id"].as_str()?;
+        let event = variant.context["events"]
+            .as_array_mut()?
+            .iter_mut()
+            .find(|event| event["event_id"].as_str() == Some(request_id))?;
+        if event["text"].as_str() != Some(text) {
+            return None;
+        }
+        event["text"] = Value::String(varied.clone());
+    }
     variant.context["current_request"]["text"] = Value::String(varied);
     Some(variant)
 }
@@ -3784,5 +3811,46 @@ impl RobustnessReport {
             .iter_mut()
             .find(|score| score.kind == Some(kind))
             .expect("every variant kind has a score")
+    }
+}
+
+#[cfg(test)]
+mod selected_context_tests {
+    use super::{CaseKey, EvaluationSplit, LiveEvaluationCase, VariantKind, has_history, request_variant};
+    use serde_json::json;
+
+    #[test]
+    fn variations_preserve_the_bound_request_and_ablation_ignores_unselected_siblings() {
+        let mut case = LiveEvaluationCase {
+            schema_version: 1,
+            key: CaseKey::new("frame", "family", "case", 1, "policy"),
+            split: EvaluationSplit::Validation,
+            near_miss: None,
+            context: json!({
+                "schema_version":1, "harness":"example", "workspace_root":"/workspace",
+                "current_request":{"event_id":"request","text":"Review changes",
+                    "attachments_omitted":false,"essential_attachment_missing":false},
+                "active_leaf_event_id":"progress",
+                "events":[
+                    {"event_id":"request","kind":"message","role":"user","text":"Review changes"},
+                    {"event_id":"sibling","kind":"message","role":"user","text":"Review changes"},
+                    {"event_id":"progress","parent_id":"request","kind":"message",
+                     "role":"assistant","text":"Checked files"}
+                ]
+            }),
+        };
+        assert!(has_history(&case));
+        let variant = request_variant(&case, VariantKind::EquivalentWhitespace).unwrap();
+        assert_ne!(variant.context["current_request"]["text"], "Review changes");
+        assert_eq!(
+            variant.context["events"][0]["text"],
+            variant.context["current_request"]["text"]
+        );
+        assert_eq!(variant.context["events"][1]["text"], "Review changes");
+        assert!(has_history(&variant));
+        case.context["active_leaf_event_id"] = json!("request");
+        assert!(!has_history(&case));
+        case.context["events"][0]["text"] = json!("Conflicting original copy");
+        assert!(request_variant(&case, VariantKind::EquivalentWhitespace).is_none());
     }
 }
