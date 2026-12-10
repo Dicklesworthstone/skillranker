@@ -56,6 +56,28 @@ permuted input, foreign reused IDs, receipt totals, incomplete/ambiguous history
 and the actual production dry-run request. These tests do not establish live
 provider quality, a new native adapter contract, or new load evidence.
 
+## Diagnostic context for retrieval
+
+Overflow retrieval uses the same selected lineage, but keeps the identified
+current request as a local tool-association barrier. User and lifecycle records
+retire name-only associations even when adapters omit or repeat turn labels.
+Their text and any supplied tool payload are excluded from diagnostic material;
+the current request still occupies no additional history-window slot.
+
+Association precedes diagnostic windowing. Earlier exact call-ID collisions
+remain visible until compaction resets the identity epoch, while completed
+diagnostics still require an invocation after the latest lifecycle boundary and
+a result inside the recent window. Exact call-ID completions may cross an
+ordinary user turn; name-only pairs may not. Sibling and future records never
+enter the selected stream. Minimal disclosure and `--no-tools` still omit this
+query source entirely.
+
+`tests/retrieval_error_context.rs` and the renderer's active-leaf unit tests cover
+turn barriers, new-turn recovery, collision history, compaction, recency limits,
+and successful same-turn or exact-ID pairs. This changes only the diagnostic
+input supplied to the existing Quill policy; it adds no provider requests or
+tool execution.
+
 ## Session evidence is also provider input
 
 Both rendering APIs prepare a separate, bounded provider view of session state.

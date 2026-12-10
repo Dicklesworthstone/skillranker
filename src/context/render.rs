@@ -5,6 +5,9 @@ mod labels;
 mod payload;
 mod session;
 
+#[cfg(test)]
+mod retrieval_tests;
+
 pub use payload::{
     IMAGE_OMISSION_MARKER, MEDIA_OMISSION_MARKER, RenderContextError, RenderContextOptions,
     RenderedContextPayload, RenderedLoadedReference, RenderedMessage, RenderedProjectSignals,
@@ -64,8 +67,18 @@ pub(crate) fn retrieval_error_context_with_branch(
     if options.no_tools || options.context_profile == ContextProfile::Minimal {
         return Ok(PrivateText::new(""));
     }
-    let (history, _) = super::anchor::history::select_with_branch(context, leaf, branch)
+    let (history, _) = super::anchor::history::select_for_tool_association(context, leaf, branch)
         .map_err(|reason| RenderContextError::UnsupportedContext(reason.to_owned()))?;
+    let current_position = context.current_request.event_id.as_ref().and_then(|id| {
+        history
+            .iter()
+            .position(|event| event.event_id.as_ref() == Some(id))
+    });
+    // The current request participates only as an association barrier. Keep
+    // recency positions identical to the provider history that excludes it.
+    let history_position = |index: usize| {
+        index - usize::from(current_position.is_some_and(|current| current < index))
+    };
     let task_start = history
         .iter()
         .rposition(|event| {
@@ -78,8 +91,9 @@ pub(crate) fn retrieval_error_context_with_branch(
                     | EventKind::SessionEnd
             )
         })
-        .map_or(0, |index| index + 1);
-    let recent_start = history.len().saturating_sub(options.max_messages);
+        .map_or(0, |index| history_position(index) + 1);
+    let recent_start = (history.len() - usize::from(current_position.is_some()))
+        .saturating_sub(options.max_messages);
     // Flat normalized inputs may legitimately omit event IDs. Give every
     // selected clone a unique position-only ID for association; these IDs never
     // escape this local selection or replace the context's actual provenance.
@@ -87,32 +101,51 @@ pub(crate) fn retrieval_error_context_with_branch(
     let events: Vec<_> = history
         .iter()
         .enumerate()
-        .skip(task_start)
-        .filter(|(_, event)| match (event.kind, event.role) {
-            (EventKind::ToolInvocation, Role::Assistant | Role::Tool)
-            | (EventKind::ToolResult, Role::Tool) => true,
-            (EventKind::Message, Role::Assistant | Role::Tool) => {
-                // Legacy inline calls carry both halves. A result-only
-                // message must not manufacture its own invocation.
-                event
-                    .tool
-                    .as_ref()
-                    .is_some_and(|tool| tool.arguments.is_some() && tool.result.is_some())
+        .filter_map(|(index, event)| {
+            let tool_record = match (event.kind, event.role) {
+                (EventKind::ToolInvocation, Role::Assistant | Role::Tool)
+                | (EventKind::ToolResult, Role::Tool) => true,
+                (EventKind::Message, Role::Assistant | Role::Tool) => {
+                    // Legacy inline calls carry both halves. A result-only
+                    // message must not manufacture its own invocation.
+                    event
+                        .tool
+                        .as_ref()
+                        .is_some_and(|tool| tool.arguments.is_some() && tool.result.is_some())
+                }
+                _ => false,
+            };
+            let barrier = (event.kind == EventKind::Message && event.role == Role::User)
+                || matches!(
+                    event.kind,
+                    EventKind::TurnBoundary
+                        | EventKind::TaskBoundary
+                        | EventKind::Compaction
+                        | EventKind::Resume
+                        | EventKind::SessionEnd
+                );
+            if !tool_record && !barrier {
+                return None;
             }
-            _ => false,
-        })
-        .map(|(index, event)| {
             let mut event = event.clone();
             let id = crate::identity::EventId::new(format!("retrieval-error-{index}"))
                 .expect("bounded local event position");
-            positions.insert(id.clone(), index);
+            positions.insert(id.clone(), history_position(index));
             event.event_id = Some(id);
-            if let Some(tool) = &mut event.tool {
+            event.text = PrivateText::default();
+            if !tool_record {
+                // A user or lifecycle record only retires associations; even
+                // a supplied tool payload cannot turn it into a diagnostic.
+                event.tool = None;
+            } else if let Some(tool) = &mut event.tool {
                 tool.arguments = None;
             }
-            event
+            Some(event)
         })
         .collect();
+    // Keep barriers and earlier call identities until after association. A
+    // turn change retires name-only pairs, but only compaction resets exact
+    // call-ID collisions. Windowing first would discard that evidence.
     let associated = associate_tool_events(&events, RECENT_ERROR_RESULT_SCALARS);
     let mut completed: Vec<_> = associated
         .iter()
@@ -123,7 +156,8 @@ pub(crate) fn retrieval_error_context_with_branch(
             }
             let result = call.result_event_id.as_ref().unwrap_or(invocation);
             let index = *positions.get(result)?;
-            (index >= recent_start).then_some((index, call))
+            (*positions.get(invocation)? >= task_start && index >= recent_start)
+                .then_some((index, call))
         })
         .collect();
     completed.sort_by_key(|(index, _)| std::cmp::Reverse(*index));

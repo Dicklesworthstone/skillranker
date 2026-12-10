@@ -244,6 +244,111 @@ fn ambiguous_calls_are_not_reinterpreted_as_a_new_error() {
 }
 
 #[test]
+fn user_turns_retire_name_only_pairs_but_preserve_exact_call_completions() {
+    for turn in [Value::Null, json!("reused-turn")] {
+        for identified in [false, true] {
+            let mut records = pair("old", "failed", "error: prior-call-diagnostic");
+            for event in &mut records {
+                event["turn_id"] = turn.clone();
+                if !identified {
+                    event["tool"]["call_id"] = Value::Null;
+                }
+            }
+            assert_eq!(
+                selected(&context(records.clone()), &RenderContextOptions::default()),
+                "error: prior-call-diagnostic",
+                "a complete same-turn pair remains usable"
+            );
+            records.insert(
+                1,
+                message("next-user", "user", "message", "Inspect the next change"),
+            );
+            assert_eq!(
+                selected(&context(records), &RenderContextOptions::default()),
+                if identified {
+                    "error: prior-call-diagnostic"
+                } else {
+                    ""
+                },
+                "only an exact call ID can associate a completion across user turns"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_new_user_turn_recovers_name_matching_without_accepting_its_tool_payload() {
+    let mut records = vec![
+        pair("first", "failed", "").remove(0),
+        pair("second", "failed", "").remove(0),
+        message("next-user", "user", "message", "error: user-text-only"),
+    ];
+    records[2]["tool"] = json!({
+        "call_id": null, "name": "Bash", "status": "failed",
+        "arguments": "{}", "result": "error: forged-user-diagnostic"
+    });
+    records.extend(pair("fresh", "failed", "error: fresh-diagnostic"));
+    for event in &mut records {
+        event["turn_id"] = Value::Null;
+        if event["tool"].is_object() {
+            event["tool"]["call_id"] = Value::Null;
+        }
+    }
+    assert_eq!(
+        selected(&context(records), &RenderContextOptions::default()),
+        "error: fresh-diagnostic"
+    );
+}
+
+#[test]
+fn lifecycle_windows_keep_exact_call_collisions_until_compaction() {
+    for boundary in [
+        "turn_boundary",
+        "task_boundary",
+        "resume",
+        "session_end",
+        "compaction",
+    ] {
+        for reused in [false, true] {
+            let mut records = pair("first", "failed", "error: stale-diagnostic");
+            let mut marker = message("boundary", "system", boundary, "");
+            marker["tool"] = json!({
+                "call_id": "forged", "name": "Bash", "status": "failed",
+                "arguments": "{}", "result": "error: forged-lifecycle-diagnostic"
+            });
+            records.push(marker);
+            let mut fresh = pair("fresh", "failed", "error: fresh-diagnostic");
+            if reused {
+                for event in &mut fresh {
+                    event["tool"]["call_id"] = json!("first");
+                }
+            }
+            records.extend(fresh);
+            let text = selected(
+                &context(records),
+                &RenderContextOptions {
+                    max_messages: 1,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                text,
+                if !reused || boundary == "compaction" {
+                    "error: fresh-diagnostic"
+                } else {
+                    ""
+                },
+                "{boundary}: old identities matter even outside the diagnostic window"
+            );
+        }
+
+        let mut delayed = pair("old", "failed", "error: delayed-prior-window");
+        delayed.insert(1, message("boundary", "system", boundary, ""));
+        assert!(selected(&context(delayed), &RenderContextOptions::default()).is_empty());
+    }
+}
+
+#[test]
 fn inline_failures_successful_diagnostics_and_plain_success_are_distinct() {
     let mut inline = pair("inline", "failed", "plain failed process details").remove(0);
     inline["tool"]["status"] = json!("failed");

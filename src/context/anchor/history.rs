@@ -39,6 +39,26 @@ pub(crate) fn select_with_branch(
     leaf: Option<&crate::identity::EventId>,
     resolved: Option<&crate::context::ActiveBranch>,
 ) -> Result<(Vec<NormalizedEvent>, bool), &'static str> {
+    select_history(context, leaf, resolved, false)
+}
+
+/// Association needs the current user turn as a barrier when a selected leaf
+/// includes later tool results. Retain that event in the same proven lineage;
+/// callers must not disclose its text or count it as an extra history message.
+pub(crate) fn select_for_tool_association(
+    context: &NormalizedContext,
+    leaf: Option<&crate::identity::EventId>,
+    resolved: Option<&crate::context::ActiveBranch>,
+) -> Result<(Vec<NormalizedEvent>, bool), &'static str> {
+    select_history(context, leaf, resolved, true)
+}
+
+fn select_history(
+    context: &NormalizedContext,
+    leaf: Option<&crate::identity::EventId>,
+    resolved: Option<&crate::context::ActiveBranch>,
+    keep_current: bool,
+) -> Result<(Vec<NormalizedEvent>, bool), &'static str> {
     if let Some(branch) = resolved {
         if leaf.is_some_and(|id| branch.leaf_event_id.as_ref() != Some(id)) {
             return Err(AMBIGUOUS);
@@ -59,6 +79,9 @@ pub(crate) fn select_with_branch(
                     return Err(WRONG_REQUEST);
                 }
                 found_current = true;
+                if keep_current {
+                    selected.push(event.clone());
+                }
             } else {
                 selected.push(event.clone());
             }
@@ -124,6 +147,9 @@ pub(crate) fn select_with_branch(
                     continue;
                 }
                 if Some(id) == current {
+                    if keep_current {
+                        selected.push(event.clone());
+                    }
                     past_current = true;
                 }
             }
@@ -163,7 +189,7 @@ pub(crate) fn select_with_branch(
             .iter()
             .filter(in_scope)
             .any(|event| event.event_id.is_none());
-    if has_current {
+    if has_current && !keep_current {
         branch
             .events
             .retain(|event| event.event_id.as_ref() != current);

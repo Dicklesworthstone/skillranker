@@ -114,6 +114,12 @@
 
 ### Fixed
 
+- Overflow retrieval now associates tool events before filtering diagnostic
+  history. Real user turns retire name-only pairs even with missing or reused
+  turn labels; active-leaf inputs preserve the current prompt as a local barrier.
+  Exact call-ID collisions survive windowing until compaction, while user and
+  lifecycle payloads cannot become diagnostics. Valid completed pairs retain
+  their existing recency, privacy, and lifecycle limits.
 - Completed single-flight leases now preserve a rival refresher's live
   ownership. A follower that loses refresh joins the normal bounded wait and
   exact-cache lookup instead of issuing duplicate paid provider requests.
