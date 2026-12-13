@@ -725,6 +725,62 @@ fn real_cli_previews_final_selected_wire_for_both_stages_without_effects() {
 }
 
 #[test]
+fn missing_essential_input_cannot_become_a_judged_local_abstention() {
+    let (root, workspace) = create_test_env();
+    create_skill(
+        &workspace.join(".claude/skills"),
+        "review",
+        "Inspect code changes",
+        "Review the change",
+    );
+    let run = |prompt: &str, essential: bool| {
+        let path = create_context_file(&workspace, prompt);
+        let mut input: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        input["current_request"]["attachments_omitted"] = json!(true);
+        input["current_request"]["essential_attachment_missing"] = json!(essential);
+        fs::write(&path, serde_json::to_vec(&input).unwrap()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_sr"))
+            .env_clear()
+            .env("HOME", root.join("home"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .current_dir(&workspace)
+            .args([
+                "rank",
+                "--context",
+                "context.json",
+                "--offline",
+                "--no-persist",
+                "--timeout-ms",
+                "10000",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(document["usage"]["http_attempts"], 0, "{document}");
+        (output.status.code(), document)
+    };
+    let excluded = "Check the attached diff. Do not use skill review.";
+    for prompt in [excluded, "Check the attached diff."] {
+        let (code, doc) = run(prompt, true);
+        assert_eq!(code, Some(7), "{doc}");
+        assert_eq!(doc["decision"], "unavailable");
+        assert_eq!(doc["error"]["kind"], "insufficient-context");
+        assert_eq!(doc["context_quality"], "insufficient");
+        assert_eq!(doc["quality"]["prompt_complete"], false);
+        assert_eq!(doc["quality"]["attachments_omitted"], true);
+        assert!(doc["skills"].as_array().unwrap().is_empty());
+    }
+    let (code, doc) = run(excluded, false);
+    assert_eq!(code, Some(0), "{doc}");
+    assert_eq!(doc["decision"], "abstain");
+    assert_eq!(doc["reason"], "excluded");
+    let (code, doc) = run("/use-skill review", true);
+    assert_eq!(code, Some(0), "{doc}");
+    assert_eq!(doc["decision"], "explicit");
+}
+
+#[test]
 fn test_cli_bare_sr_and_rank_flags() {
     let (_root, workspace) = create_test_env();
     let skills_dir = workspace.join(".claude/skills");

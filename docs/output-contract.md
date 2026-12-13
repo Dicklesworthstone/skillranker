@@ -112,6 +112,10 @@ sum tolerance remain distinct from normalized probabilities.
 `complete`, `prompt_only`, `partial`, and `insufficient`. Ranked results require
 a complete prompt and known anchor; insufficient context permits only unavailable
 output. Windowed history and omitted nonessential attachments are representable.
+When an input declares an essential attachment missing, advisory ranking returns
+`unavailable` with `insufficient-context` before local exclusions, snoozes or
+reusable loads can produce an abstention. An exact user selection still resolves
+locally and reports the incomplete prompt in its quality flags.
 Partial roster positives still require independent target revalidation; this
 schema does not authorize them or turn a partial result into a global negative.
 

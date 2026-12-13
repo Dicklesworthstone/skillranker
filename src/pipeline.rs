@@ -3043,6 +3043,17 @@ async fn rank_once(
     }
 
     // 6. Advisory candidate admission & local policy filtering
+    // An exclusion, snooze, or reusable load can finish ranking before the
+    // provider renderer runs. Never freeze that local result as a judged
+    // abstention if the producer declared the request itself incomplete.
+    // Exact user selections above do not need to infer the missing content.
+    if normalized_context.current_request.essential_attachment_missing {
+        progress.evaluated.quality.summary = crate::output::ContextQuality::Insufficient;
+        return Err(failure(
+            ErrorKind::InsufficientContext,
+            "The request depends on an omitted attachment",
+        ));
+    }
     let evidence_resolver = skill_evidence_resolver_from_roster(
         &roster,
         matches!(
