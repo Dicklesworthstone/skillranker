@@ -231,3 +231,49 @@ fn a_lineage_boundary_is_effective_with_no_uuid_or_outside_the_tool_delta() {
         assert!(loaded.is_empty());
     }
 }
+
+#[test]
+fn a_payload_on_an_omitted_boundary_cannot_erase_its_causal_position() {
+    for boundary_id in [None, Some(EventId::new("next-turn").unwrap())] {
+        for (kind, role) in [
+            (EventKind::Message, Role::User),
+            (EventKind::TurnBoundary, Role::System),
+            (EventKind::TaskBoundary, Role::System),
+            (EventKind::Compaction, Role::System),
+            (EventKind::Resume, Role::System),
+            (EventKind::SessionEnd, Role::System),
+        ] {
+            for identified in [false, true] {
+                let mut events = pair(None, None, "alpha");
+                for event in &mut events {
+                    event.turn_id = None;
+                    if !identified {
+                        event.tool.as_mut().unwrap().call_id = None;
+                    }
+                }
+                let mut boundary = events[0].clone();
+                boundary.event_id = boundary_id.clone();
+                boundary.role = role;
+                boundary.kind = kind;
+                // This payload is neither execution evidence nor permission
+                // to omit a known boundary from the resolved lineage.
+                let tool = boundary.tool.as_mut().unwrap();
+                tool.status = ToolStatus::Succeeded;
+                tool.result = Some(PrivateText::new("Loaded"));
+                let active = branch(&[events[0].clone(), boundary, events[1].clone()]);
+                let (observations, loaded) = extract(&events, &active);
+                let confirmed = identified && kind != EventKind::Compaction;
+                assert_eq!(observations.len(), 1);
+                assert_eq!(
+                    observations[0].state,
+                    if confirmed {
+                        LoadState::ObservedLoaded
+                    } else {
+                        LoadState::Attempted
+                    }
+                );
+                assert_eq!(loaded.len(), usize::from(confirmed));
+            }
+        }
+    }
+}

@@ -374,3 +374,138 @@ fn exact_call_ids_keep_late_completions_and_collision_detection_across_turns() {
         assert!(loaded(&events).is_empty(), "{kind:?} cannot reset call IDs");
     }
 }
+
+fn combined(event: &str, call: Option<&str>, skill: &str) -> NormalizedEvent {
+    let mut event = invocation(event, call, skill);
+    event.kind = EventKind::Message;
+    let tool = event.tool.as_mut().unwrap();
+    tool.status = ToolStatus::Succeeded;
+    tool.result = Some(PrivateText::new("Loaded successfully"));
+    event
+}
+
+#[test]
+fn user_system_and_lifecycle_payloads_are_not_tool_execution_evidence() {
+    for role in [Role::User, Role::System, Role::Assistant, Role::Tool] {
+        for kind in [
+            EventKind::Message,
+            EventKind::ToolInvocation,
+            EventKind::ToolResult,
+            EventKind::TurnBoundary,
+            EventKind::TaskBoundary,
+            EventKind::Compaction,
+            EventKind::Resume,
+            EventKind::SessionEnd,
+        ] {
+            let accepted = matches!(
+                (kind, role),
+                (EventKind::ToolInvocation | EventKind::Message, Role::Assistant | Role::Tool)
+                    | (EventKind::ToolResult, Role::Tool)
+            );
+            let mut event = combined("payload", Some("call"), "alpha");
+            event.kind = kind;
+            event.role = role;
+            let events = [event];
+            assert_eq!(
+                associate_tool_events(&events, 200).len(),
+                usize::from(accepted),
+                "{role:?}/{kind:?}"
+            );
+            assert_eq!(loaded(&events).len(), usize::from(accepted));
+        }
+    }
+}
+
+#[test]
+fn wrong_role_receipts_cannot_complete_or_consume_an_actual_invocation() {
+    for role in [Role::User, Role::System, Role::Assistant] {
+        let mut alleged = result("not-a-receipt", Some("call"));
+        alleged.role = role;
+        // Even self-contained skill arguments cannot elevate the wrong role.
+        alleged.tool.as_mut().unwrap().arguments =
+            Some(PrivateText::new(r#"{"skill":"beta"}"#));
+        let mut events = vec![invocation("invoke", Some("call"), "alpha"), alleged];
+        assert!(loaded(&events).is_empty());
+        let pending = associate_tool_events(&events, 200);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].status, ToolStatus::Attempted);
+        assert!(pending[0].result_event_id.is_none());
+
+        events.push(result("actual-receipt", Some("call")));
+        let records = loaded(&events);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].skill_id.as_str(), "alpha");
+    }
+}
+
+#[test]
+fn legacy_messages_need_both_tool_halves_and_keep_sequential_successes() {
+    for role in [Role::Assistant, Role::Tool] {
+        for missing_arguments in [false, true] {
+            let mut event = combined("incomplete", Some("call"), "alpha");
+            event.role = role;
+            let tool = event.tool.as_mut().unwrap();
+            // A direct tool name would otherwise resolve without arguments.
+            tool.name = PrivateText::new("alpha");
+            if missing_arguments {
+                tool.arguments = None;
+            } else {
+                tool.result = None;
+            }
+            assert!(associate_tool_events(std::slice::from_ref(&event), 200).is_empty());
+            assert!(loaded(&[event]).is_empty());
+        }
+        for identified in [false, true] {
+            let mut first = combined("first", identified.then_some("one"), "alpha");
+            let mut second = combined("second", identified.then_some("two"), "beta");
+            first.role = role;
+            second.role = role;
+            let events = [first.clone(), first, second];
+            let records = loaded(&events);
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0].skill_id.as_str(), "alpha");
+            assert_eq!(records[1].skill_id.as_str(), "beta");
+        }
+    }
+}
+
+#[test]
+fn legacy_completed_messages_share_collision_checks_with_dedicated_calls() {
+    for first_is_message in [false, true] {
+        for second_is_message in [false, true] {
+            let mut first = combined("first", Some("reused"), "alpha");
+            let mut second = combined("second", Some("reused"), "beta");
+            if !first_is_message {
+                first.kind = EventKind::ToolInvocation;
+            }
+            if !second_is_message {
+                second.kind = EventKind::ToolInvocation;
+            }
+            let events = [first, second];
+            assert!(loaded(&events).is_empty());
+            assert!(
+                associate_tool_events(&events, 200)
+                    .iter()
+                    .all(|call| call.status == ToolStatus::Unknown)
+            );
+        }
+    }
+
+    // A combined receipt cannot evade an overlapping pending call by changing
+    // record kind. A duplicate result cannot re-confirm a completed message.
+    for id in [None, Some("reused")] {
+        let events = [
+            invocation("pending", id, "alpha"),
+            combined("combined", id, "beta"),
+            result("receipt", id),
+        ];
+        assert!(loaded(&events).is_empty());
+        assert!(
+            loaded(&[
+                combined("combined", id, "alpha"),
+                result("duplicate", id)
+            ])
+            .is_empty()
+        );
+    }
+}

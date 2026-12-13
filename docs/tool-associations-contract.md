@@ -15,8 +15,19 @@ This contract ensures that tool evidence is extracted safely, bounds are enforce
 
 ### Invariant 1: Association of Invocations and Results
 - A tool invocation event (`EventKind::ToolInvocation`) is paired with its matching tool result event (`EventKind::ToolResult`) by `call_id`.
+- Invocations have the normalized `assistant` or `tool` role; results have the
+  `tool` role. Native adapters normalize harness-specific result containers
+  before association. A user/system message or lifecycle marker carrying a
+  tool-shaped payload is not execution evidence and cannot confirm a load.
 - If an invocation does not receive a matching result event (e.g. session interrupted, task aborted, or crash), it is treated as an incomplete attempt with status `ToolStatus::Attempted`.
-- Legacy or single-turn tool events containing both arguments and results in one event are supported.
+- Legacy `message` records are supported for assistant/tool roles when both
+  arguments and results are present. They enter the same call-ID and sequential
+  name-association tables as dedicated invocations: changing record kind cannot
+  evade duplicate-call or duplicate-result checks. A combined record has no
+  independent completion timestamp and cannot alone prove an attribution window.
+- A selected user/lifecycle boundary remains effective even when it carries
+  unrelated tool metadata and is absent from an observation delta. It retires
+  name-only associations; exact call IDs survive until compaction.
 
 ### Invariant 2: Argument Allowlisting and Head/Tail Excerpts
 - Tool arguments are summarized using allowlisted JSON keys:
@@ -52,6 +63,9 @@ This contract ensures that tool evidence is extracted safely, bounds are enforce
 
 - Implementation: [`src/context/tool.rs`](../src/context/tool.rs)
 - Unit & Contract Tests: [`tests/context_contract.rs::tool_associations`](../tests/context_contract.rs)
+- Role, record-kind and call-identity checks: [`tests/tool_call_identity.rs`](../tests/tool_call_identity.rs)
+- Delta/lineage isolation: [`tests/tool_active_scope.rs`](../tests/tool_active_scope.rs)
+- Actual ranking and SQLite observation: [`tests/roster_load_evidence.rs`](../tests/roster_load_evidence.rs)
 - Contract Boundary: `p3_tool_associations` (Assertion ID: `tool_association_exact`)
 
 ## 4. Explicit observation command boundary

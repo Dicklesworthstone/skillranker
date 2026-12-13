@@ -675,3 +675,88 @@ fn normalized_leaf_discloses_selected_progress_and_binds_the_ranking_decision() 
     assert_eq!(error["error"]["kind"], "malformed-input", "{error}");
     assert_eq!(error["usage"]["http_attempts"], 0);
 }
+
+#[test]
+fn non_tool_payloads_cannot_suppress_references_or_enter_observation_history() {
+    let f = Fixture::new();
+    let body = reference("Review", "Complete Rust reference.");
+    f.skill("workspace/.claude/skills", "review", &body);
+    f.init_ledger();
+    let path = f.root.join("workspace/context.json");
+
+    for (role, kind) in [
+        ("user", "message"),
+        ("system", "message"),
+        ("user", "tool_invocation"),
+        ("system", "tool_invocation"),
+        ("assistant", "tool_result"),
+        ("user", "tool_result"),
+        ("system", "tool_result"),
+        ("system", "turn_boundary"),
+        ("system", "task_boundary"),
+        ("system", "compaction"),
+        ("system", "resume"),
+        ("system", "session_end"),
+    ] {
+        f.context(
+            &format!("payload-{role}-{kind}"),
+            "Skill",
+            json!({"skill":"review"}),
+            &body,
+        );
+        let mut input: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let events = input["events"].as_array_mut().unwrap();
+        events[1]["role"] = json!(role);
+        events[1]["kind"] = json!(kind);
+        events[1]["tool"]["status"] = json!("succeeded");
+        events[1]["tool"]["result"] = json!(body);
+        events.remove(2);
+        events[2]["parent_id"] = json!("invoke");
+        fs::write(&path, serde_json::to_vec(&input).unwrap()).unwrap();
+        f.assert_eligible(1);
+        let observed = f.observe();
+        assert_eq!(
+            observed["observations_recorded"], 0,
+            "{role}/{kind}: {observed}"
+        );
+        assert!(f.observed().is_empty());
+    }
+
+    // The ordinary legacy counterpart still proves a complete reference and
+    // remains an imported observation, with the same exact-content checks.
+    f.context("legacy-success", "Skill", json!({"skill":"review"}), &body);
+    let mut input: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let events = input["events"].as_array_mut().unwrap();
+    events[1]["kind"] = json!("message");
+    events[1]["tool"]["status"] = json!("succeeded");
+    events[1]["tool"]["result"] = json!(body);
+    events.remove(2);
+    events[2]["parent_id"] = json!("invoke");
+    fs::write(&path, serde_json::to_vec(&input).unwrap()).unwrap();
+    f.assert_loaded();
+    assert_eq!(f.observe()["observations_recorded"], 1);
+    let recorded = f.observed();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].1, "loaded");
+}
+
+#[test]
+fn a_second_receipt_invalidates_a_legacy_combined_load_before_ranking_and_observation() {
+    let f = Fixture::new();
+    let body = reference("Review", "Complete Rust reference.");
+    f.skill("workspace/.claude/skills", "review", &body);
+    f.context("legacy-duplicate", "Skill", json!({"skill":"review"}), &body);
+    let path = f.root.join("workspace/context.json");
+    let mut input: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    input["events"][1]["kind"] = json!("message");
+    input["events"][1]["tool"]["status"] = json!("succeeded");
+    input["events"][1]["tool"]["result"] = json!(body);
+    fs::write(&path, serde_json::to_vec(&input).unwrap()).unwrap();
+
+    f.assert_eligible(1);
+    f.init_ledger();
+    assert_eq!(f.observe()["observations_recorded"], 1);
+    let recorded = f.observed();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].1, "attempted");
+}

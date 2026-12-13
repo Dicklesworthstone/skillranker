@@ -295,6 +295,18 @@ pub fn native_invocation_windows(
     windows
 }
 
+fn is_association_boundary(event: &NormalizedEvent) -> bool {
+    (event.role == Role::User && event.kind == EventKind::Message)
+        || matches!(
+            event.kind,
+            EventKind::TurnBoundary
+                | EventKind::TaskBoundary
+                | EventKind::Compaction
+                | EventKind::Resume
+                | EventKind::SessionEnd
+        )
+}
+
 /// Associate tool invocations and results from a sequence of normalized events.
 pub fn associate_tool_events(
     events: &[NormalizedEvent],
@@ -336,15 +348,7 @@ fn associate_tool_event_iter<'a>(
         // reused label). Keep identified calls: an asynchronous completion can
         // still prove a load by its exact call ID after a later prompt, and a
         // new turn cannot authorize reusing that ID within the same epoch.
-        if (event.role == Role::User && event.kind == EventKind::Message)
-            || matches!(
-                event.kind,
-                EventKind::TurnBoundary
-                    | EventKind::TaskBoundary
-                    | EventKind::Resume
-                    | EventKind::SessionEnd
-            )
-        {
+        if is_association_boundary(event) {
             pending_by_name.retain(|(owner, _, _), _| *owner != scope);
         }
 
@@ -354,8 +358,16 @@ fn associate_tool_event_iter<'a>(
 
         let tool_name_str = tool.name.as_str();
 
-        match event.kind {
-            EventKind::ToolInvocation => {
+        // A tool-shaped payload does not make a user message, system message,
+        // or lifecycle marker an executed tool. Native adapters normalize
+        // receipts to Role::Tool. Legacy combined messages are accepted only
+        // from an assistant/tool with both halves present, and must enter the
+        // same call-identity tables as dedicated invocation records.
+        match (event.kind, event.role) {
+            (EventKind::ToolInvocation | EventKind::Message, Role::Assistant | Role::Tool)
+                if event.kind == EventKind::ToolInvocation
+                    || (tool.arguments.is_some() && tool.result.is_some()) =>
+            {
                 let (args_summary, _) = tool
                     .arguments
                     .as_ref()
@@ -420,7 +432,7 @@ fn associate_tool_event_iter<'a>(
                     );
                 }
             }
-            EventKind::ToolResult => {
+            (EventKind::ToolResult, Role::Tool) => {
                 let (res_summary, error_lines) = tool
                     .result
                     .as_ref()
@@ -498,37 +510,7 @@ fn associate_tool_event_iter<'a>(
                     });
                 }
             }
-            _ => {
-                // Event contains tool call and/or result directly
-                let args_summary = tool
-                    .arguments
-                    .as_ref()
-                    .map(|a| summarize_tool_arguments(a.as_str(), max_excerpt_chars));
-                let (res_summary, error_lines) = tool
-                    .result
-                    .as_ref()
-                    .map(|r| {
-                        let (s, errs) = summarize_tool_result(r.as_str(), max_excerpt_chars);
-                        (Some(s), errs)
-                    })
-                    .unwrap_or((None, Vec::new()));
-
-                associated.push(AssociatedToolCall {
-                    call_id: tool.call_id.clone(),
-                    invocation_event_id: event.event_id.clone(),
-                    result_event_id: event.event_id.clone(),
-                    turn_id: event.turn_id.clone(),
-                    agent_id: event.agent_id.clone(),
-                    branch_id: event.branch_id.clone(),
-                    tool_name: tool.name.clone(),
-                    status: tool.status,
-                    raw_arguments: tool.arguments.clone(),
-                    raw_result: tool.result.clone(),
-                    arguments_summary: args_summary.map(PrivateText::new),
-                    result_summary: res_summary.map(PrivateText::new),
-                    error_lines,
-                });
-            }
+            _ => {}
         }
     }
 
@@ -651,7 +633,10 @@ fn active_tool_events<'a>(
             let Some(supplied) = &supplied else {
                 return Some(event);
             };
-            if event.tool.is_none() {
+            if event.tool.is_none() || is_association_boundary(event) {
+                // A known user/lifecycle boundary still retires associations
+                // when an observation delta omits it. Bogus tool metadata on
+                // that boundary must not erase its causal position.
                 return Some(event);
             }
             supplied
