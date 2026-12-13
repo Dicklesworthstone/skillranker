@@ -1202,6 +1202,57 @@ fn a_live_batch_ranks_each_case_fresh_and_accounts_every_attempt() {
 }
 
 #[test]
+fn live_ablation_binds_both_wide_previews_to_the_actual_provider_bytes() {
+    let root = live_workspace();
+    let ids = roster_ids(&root);
+    let (cases, labels) = live_inputs(&root, &[("history", &ids)]);
+    let mut case: Value = serde_json::from_slice(&fs::read(&cases).unwrap()).unwrap();
+    let context = &mut case["context"];
+    context["active_leaf_event_id"] = serde_json::json!("progress");
+    context["events"] = serde_json::json!([
+        {"event_id":"history-request", "kind":"message", "role":"user",
+            "text": context["current_request"]["text"]},
+        {"event_id":"progress", "parent_id":"history-request", "kind":"message",
+            "role":"assistant", "text":"Checked the stale cache fixture"}
+    ]);
+    let cases = write_jsonl(&root, "with-history.jsonl", &[case]);
+    let provider = LiveProvider::start(&root, "useful");
+    let out = run_live(
+        &root,
+        provider.port,
+        &[
+            "eval",
+            "--dataset",
+            &cases,
+            "--labels",
+            &labels,
+            "--online",
+            "--allow-network",
+            "--max-requests",
+            "8",
+            "--json",
+        ],
+    );
+    let served = provider.finish();
+    let report = json_report(&out);
+    assert_eq!(served.len(), 4, "{report}");
+    let wide: Vec<_> = served.iter().filter(|row| row["stage"] == "wide").collect();
+    assert_eq!(wide.len(), 2);
+    assert_ne!(wide[0]["body"], wide[1]["body"]);
+    let bytes: u64 = wide
+        .iter()
+        .map(|row| row["request_bytes"].as_u64().unwrap())
+        .sum();
+    let preflight = &report["disclosure_preflight"];
+    assert_eq!(preflight["cases_checked"], 1);
+    assert_eq!(preflight["ablations_checked"], 1);
+    assert_eq!(preflight["ablations_refused"], 0);
+    assert_eq!(preflight["previewed_wide_request_bytes"], bytes);
+    assert_eq!(report["baselines"]["context_ablation"]["cases"], 1);
+    assert_eq!(report["accounting"]["http_attempts"], 4);
+}
+
+#[test]
 fn a_failed_live_variant_keeps_its_observed_wide_coverage_and_paid_usage() {
     let root = live_workspace();
     let ids = roster_ids(&root);
@@ -1257,6 +1308,10 @@ fn a_failed_live_variant_keeps_its_observed_wide_coverage_and_paid_usage() {
     assert_eq!(report["accounting"]["unknown_usage_attempts"], 1);
     assert_eq!(report["accounting"]["input_tokens"], 320);
     assert_eq!(report["accounting"]["output_tokens"], 80);
+    let preflight = &report["disclosure_preflight"];
+    assert_eq!(preflight["request_variants_checked"], 3);
+    assert_eq!(preflight["request_variants_refused"], 0);
+    assert_eq!(preflight["wire_variants_checked"], 2);
     let variants = report["baselines"]["robustness"]["variants"]
         .as_array()
         .unwrap();

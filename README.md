@@ -434,9 +434,14 @@ A live case carries its frame key, split and a normalized request `context`; it 
 a fresh evaluation of today's selector and roster, not a replay. A case is sent only
 while its worst-case attempts still fit the cap. Cases without a judgment, or whose
 judgment names a skill missing from the current roster, are reported not estimable
-and are never sent. Before the first request, every remaining case is previewed
-with no network; a refused preview is never sent, and the report freezes the
-batch's disclosure totals and receipt digest. An authentication or consent failure
+and are never sent. Before the first request, SkillRanker previews each remaining
+case and its eligible comparisons locally, including the latest-request-only
+context and each request-text variant. Every wide request must still match its
+own preview and frozen inventory when sent. A refused comparison leaves that
+arm unevaluated. The report includes its refusal count and freezes disclosure
+totals and a receipt digest across all previews, including those later skipped
+for budget. Rerank excerpts depend on the wide answer and are outside this
+preview. An authentication or consent failure
 stops scheduling. Live runs write nothing to the ledger or response cache;
 a configured [shared attempt allowance](#share-an-http-attempt-allowance-across-sessions)
 still charges each of their sends.

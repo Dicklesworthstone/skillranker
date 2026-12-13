@@ -1146,25 +1146,36 @@ fn assert_withheld_for(preview: skillranker::pipeline::WidePreview) {
     assert_withheld_for_fixture(|_, _| preview);
 }
 
+fn fixture_inventory(workspace: &Path, cx: &Cx) -> [u8; 32] {
+    let plan = skillranker::roster::discovery::claude_code_plan(
+        workspace,
+        None,
+        skillranker::roster::Visibility::Verified {
+            contract_version: "claude-code-documented-unverified".into(),
+        },
+    )
+    .unwrap();
+    let roster = skillranker::roster::resolution::resolve_claude_plan(
+        &plan,
+        &std::collections::BTreeMap::new(),
+        cx,
+        &test_clock(),
+    )
+    .unwrap();
+    skillranker::pipeline::evaluation_roster_digest(&roster)
+}
+
+#[test]
+fn matching_inventory_alone_cannot_authorize_unpreviewed_request_bytes() {
+    assert_withheld_for_fixture(|workspace, cx| {
+        skillranker::pipeline::WidePreview::Roster(fixture_inventory(workspace, cx))
+    });
+}
+
 #[test]
 fn identical_descriptions_cannot_reuse_a_different_roster_snapshot() {
     assert_withheld_for_fixture(|workspace, cx| {
-        let plan = skillranker::roster::discovery::claude_code_plan(
-            workspace,
-            None,
-            skillranker::roster::Visibility::Verified {
-                contract_version: "claude-code-documented-unverified".into(),
-            },
-        )
-        .unwrap();
-        let roster = skillranker::roster::resolution::resolve_claude_plan(
-            &plan,
-            &std::collections::BTreeMap::new(),
-            cx,
-            &test_clock(),
-        )
-        .unwrap();
-        let digest = skillranker::pipeline::evaluation_roster_digest(&roster);
+        let digest = fixture_inventory(workspace, cx);
         // Same visible descriptions, but a new identity changes the candidate set.
         create_skill(
             &workspace.join(".claude/skills"),

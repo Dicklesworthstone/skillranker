@@ -1837,6 +1837,116 @@ fn a_live_batch_reports_memory_and_projects_main_ranking_use() {
 }
 
 #[test]
+fn changed_context_arms_are_previewed_before_sends_and_refusals_are_never_failures() {
+    use skillranker::evaluation::batch::{
+        LiveBatchLimits, LiveRankOutcome, VariantKind, execute_live_frame_evaluation,
+    };
+    let mut case = live_case("history");
+    case.context = json!({
+        "current_request": {"event_id": "now", "text": "repair rust tests"},
+        "events": [{"event_id": "earlier", "text": "test failed"}]
+    });
+    let run = |refuse_ablation: bool| {
+        let previews = std::cell::RefCell::new(Vec::new());
+        let sent = std::cell::Cell::new(0);
+        let report = execute_live_frame_evaluation(
+            vec![case.clone()],
+            live_labels(&["history"]),
+            None,
+            &std::collections::BTreeSet::from(["s_alpha".into()]),
+            LiveBatchLimits {
+                max_requests: 100,
+                max_runtime_ms: 60_000,
+                attempts_per_case: 4,
+                fit_threshold: 0.3,
+                gate_threshold: 0.3,
+                robustness_variants: true,
+                complete_stages: false,
+            },
+            &EntryClock::capture().unwrap(),
+            0,
+            |arm| {
+                assert_eq!(sent.get(), 0);
+                previews.borrow_mut().push(arm.context.clone());
+                let text = arm.context["current_request"]["text"].as_str().unwrap();
+                if text.contains("lighthouse")
+                    || (refuse_ablation && arm.context["events"] == json!([]))
+                {
+                    return Err("refused".into());
+                }
+                Ok(Some(
+                    json!({"wide_request_bytes": 50, "total_redactions": 1}),
+                ))
+            },
+            |arm| {
+                assert_eq!(previews.borrow().len(), 5);
+                assert!(previews.borrow().contains(&arm.context));
+                let text = arm.context["current_request"]["text"].as_str().unwrap();
+                assert!(!text.contains("lighthouse"));
+                assert!(!refuse_ablation || arm.context["events"] != json!([]));
+                if text.contains("sr-decoy-skill") {
+                    return LiveRankOutcome {
+                        decision: "unavailable".into(),
+                        preview_refused: true,
+                        error_kind: Some("superseded".into()),
+                        ..Default::default()
+                    };
+                }
+                sent.set(sent.get() + 1);
+                LiveRankOutcome {
+                    decision: "ranked".into(),
+                    suggested_skills: vec!["s_alpha".into()],
+                    http_attempts: 2,
+                    ..Default::default()
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(sent.get(), if refuse_ablation { 2 } else { 3 });
+        assert_eq!(report.accounting.http_attempts, 2 * sent.get());
+        assert_eq!(report.completeness.cases_requested, 1);
+        let frozen = report.disclosure_preflight.unwrap();
+        assert_eq!(
+            (frozen.ablations_checked, frozen.ablations_refused),
+            (1, usize::from(refuse_ablation))
+        );
+        assert_eq!(
+            (
+                frozen.request_variants_checked,
+                frozen.request_variants_refused
+            ),
+            (3, 1)
+        );
+        assert_eq!(frozen.total_redactions, if refuse_ablation { 3 } else { 4 });
+        assert_eq!(
+            frozen.previewed_wide_request_bytes,
+            50 * frozen.total_redactions
+        );
+        let comparison = report.baselines.unwrap();
+        let ablation = comparison.context_ablation.unwrap();
+        assert_eq!(ablation.unknown_cases, usize::from(refuse_ablation));
+        assert_eq!(ablation.preview_refused, usize::from(refuse_ablation));
+        assert_eq!(ablation.cases, usize::from(!refuse_ablation));
+        assert_eq!(ablation.arm_failures, 0);
+        let scores = comparison.robustness.unwrap().variants;
+        for score in scores {
+            assert_eq!(score.failures, 0);
+            let refused = score.kind == Some(VariantKind::LongDistraction);
+            let changed = score.kind == Some(VariantKind::HostileInstruction);
+            assert_eq!(score.preflight_refused, usize::from(refused));
+            assert_eq!(score.preview_refused, usize::from(changed));
+            assert_eq!(score.not_run, usize::from(refused || changed));
+            assert_eq!(score.cases, usize::from(!refused && !changed));
+            if refused || changed {
+                assert_eq!(score.admitted_coverage.unknown, 0);
+            }
+        }
+        frozen.receipts_digest
+    };
+    assert_ne!(run(true), run(false));
+}
+
+#[test]
 fn wire_arms_keep_refused_failed_and_unsent_cases_distinct() {
     use skillranker::evaluation::batch::{
         LiveBatchLimits, LiveRankOutcome, VariantKind,
@@ -1874,8 +1984,13 @@ fn wire_arms_keep_refused_failed_and_unsent_cases_distinct() {
             |preview, kind| {
                 assert_eq!(preview.key, case.key);
                 assert_eq!(preview.split, case.split);
-                // Wire variants do not mutate context or invent case identities.
-                assert_eq!(preview.context, case.context);
+                // Wire variants retain the original context. The three
+                // text variants get independent previews on the same key.
+                if kind.is_some() || checked.borrow().is_empty() {
+                    assert_eq!(preview.context, case.context);
+                } else {
+                    assert_ne!(preview.context, case.context);
+                }
                 checked.borrow_mut().push(kind);
                 if mode == "refused" && kind == Some(VariantKind::OptionOrder) {
                     Err("superseded".into())
@@ -1888,7 +2003,7 @@ fn wire_arms_keep_refused_failed_and_unsent_cases_distinct() {
             |arm, kind| {
                 assert_eq!(
                     checked.borrow().len(),
-                    3,
+                    6,
                     "every preview precedes every send"
                 );
                 assert_eq!(arm.key, case.key);
@@ -1940,7 +2055,10 @@ fn wire_arms_keep_refused_failed_and_unsent_cases_distinct() {
             vec![
                 None,
                 Some(VariantKind::OptionOrder),
-                Some(VariantKind::OptionHandleRenaming)
+                Some(VariantKind::OptionHandleRenaming),
+                None,
+                None,
+                None,
             ]
         );
         assert_eq!(
@@ -2064,7 +2182,7 @@ fn roster_arms_preview_separately_and_keep_failures_budget_and_family_identity()
             }
         },
         |arm, kind| {
-            assert_eq!(checked.borrow().len(), 5, "all previews precede every send");
+            assert_eq!(checked.borrow().len(), 8, "all previews precede every send");
             assert_eq!(arm.key, case.key);
             assert_eq!(arm.split, case.split);
             calls.borrow_mut().push(kind);
@@ -2096,7 +2214,10 @@ fn roster_arms_preview_separately_and_keep_failures_budget_and_family_identity()
             Some(VariantKind::DecoyRoster),
             Some(VariantKind::LookalikeRoster),
             Some(VariantKind::OptionOrder),
-            Some(VariantKind::OptionHandleRenaming)
+            Some(VariantKind::OptionHandleRenaming),
+            None,
+            None,
+            None,
         ]
     );
     assert_eq!(calls.borrow().len(), 7);
@@ -2112,8 +2233,9 @@ fn roster_arms_preview_separately_and_keep_failures_budget_and_family_identity()
     assert_eq!(preview.roster_variants_refused, 1);
     assert_eq!(preview.wire_variants_checked, 2);
     assert_eq!(preview.wire_variants_refused, 0);
-    assert_eq!(preview.disclosed_bytes, 80);
-    assert_eq!(preview.previewed_wide_request_bytes, 120);
+    assert_eq!(preview.request_variants_checked, 3);
+    assert_eq!(preview.disclosed_bytes, 140);
+    assert_eq!(preview.previewed_wide_request_bytes, 210);
     let scores = report.baselines.unwrap().robustness.unwrap().variants;
     assert_eq!(scores[0].failures, 1);
     assert_eq!(scores[0].admitted_coverage.unknown, 1);

@@ -930,8 +930,8 @@ pub enum WidePreview {
         request: Option<[u8; 32]>,
         roster: [u8; 32],
     },
-    /// A changed-context arm permits different request bytes, while retaining
-    /// the frozen physical roster and its eligibility/content identities.
+    /// A network-free preview checks the frozen physical roster before
+    /// building the request. This alone cannot authorize a wide send.
     Roster([u8; 32]),
 }
 
@@ -4387,14 +4387,13 @@ async fn rank_once(
             // A preview that sent nothing binds too: no wide request may go.
             let unpreviewed = match progress.expected_wide_digest {
                 None => false,
-                Some(WidePreview::NoRequest) => true,
+                Some(WidePreview::NoRequest | WidePreview::Roster(_)) => true,
                 Some(WidePreview::Digest(expected)) => {
                     *blake3::hash(&wide_wire).as_bytes() != expected
                 }
                 Some(WidePreview::Bound { request, .. }) => {
                     request.is_none_or(|expected| *blake3::hash(&wide_wire).as_bytes() != expected)
                 }
-                Some(WidePreview::Roster(_)) => false,
             };
             if unpreviewed {
                 // Refused before any attempt: nothing was sent or charged.

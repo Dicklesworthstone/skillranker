@@ -1195,6 +1195,15 @@ pub struct DisclosurePreflight {
     pub wire_variants_refused: usize,
     #[serde(default)]
     pub roster_variants_refused: usize,
+    /// Altered contexts are previewed separately, even on the same roster.
+    #[serde(default)]
+    pub ablations_checked: usize,
+    #[serde(default)]
+    pub ablations_refused: usize,
+    #[serde(default)]
+    pub request_variants_checked: usize,
+    #[serde(default)]
+    pub request_variants_refused: usize,
     /// Evaluation-only description arms use the same physical roster.
     #[serde(default)]
     pub description_overlay_checked: usize,
@@ -1222,6 +1231,35 @@ pub struct DisclosurePreflight {
     pub total_omitted: u64,
     /// BLAKE3 over each checked case's ID and receipt, in selection order.
     pub receipts_digest: String,
+}
+
+impl DisclosurePreflight {
+    /// Cover each arm exactly once in both the receipt digest and byte totals.
+    fn record_receipt(
+        &mut self,
+        hasher: &mut blake3::Hasher,
+        receipt: &Result<Option<Value>, String>,
+    ) {
+        match receipt {
+            Ok(receipt) => {
+                let bytes = serde_json::to_vec(receipt).unwrap_or_default();
+                hasher.update(&(bytes.len() as u64).to_le_bytes());
+                hasher.update(&bytes);
+                if let Some(receipt) = receipt {
+                    let count = |name: &str| receipt[name].as_u64().unwrap_or(0);
+                    self.disclosed_bytes += count("disclosed_bytes");
+                    self.previewed_wide_request_bytes += count("wide_request_bytes");
+                    self.total_redactions += count("total_redactions");
+                    self.total_truncated += count("total_truncated");
+                    self.total_omitted += count("total_omitted");
+                }
+            }
+            Err(kind) => {
+                hasher.update(b"refused\0");
+                hasher.update(kind.as_bytes());
+            }
+        }
+    }
 }
 
 /// Errors after which no further case can succeed: scheduling stops.
@@ -1659,6 +1697,7 @@ pub(crate) fn execute_prepared_live_frame(
     }
     let mut admitted = Vec::with_capacity(pending.len());
     let mut previewed_variants = BTreeSet::new();
+    let mut previewed_ablations = BTreeSet::new();
     let mut paired_disclosure = PairedPreflight::default();
     for record in pending {
         frozen.cases_checked += 1;
@@ -1683,48 +1722,19 @@ pub(crate) fn execute_prepared_live_frame(
             hasher.update(kind.name().as_bytes());
             let paired_receipt = preflight(by_key[&record.key], Some(kind));
             paired_disclosure.intervention.record(&paired_receipt);
-            match paired_receipt {
-                Ok(receipt) => {
-                    let bytes = serde_json::to_vec(&receipt).unwrap_or_default();
-                    hasher.update(&(bytes.len() as u64).to_le_bytes());
-                    hasher.update(&bytes);
-                    if let Some(receipt) = receipt {
-                        let count = |name: &str| receipt[name].as_u64().unwrap_or(0);
-                        frozen.disclosed_bytes += count("disclosed_bytes");
-                        frozen.previewed_wide_request_bytes += count("wide_request_bytes");
-                        frozen.total_redactions += count("total_redactions");
-                        frozen.total_truncated += count("total_truncated");
-                        frozen.total_omitted += count("total_omitted");
-                    }
-                    previewed_variants.insert((record.key.clone(), kind));
-                }
-                Err(error_kind) => {
-                    hasher.update(b"refused\0");
-                    hasher.update(error_kind.as_bytes());
-                    if kind == VariantKind::DescriptionOverlay {
-                        frozen.description_overlay_refused += 1;
-                    } else {
-                        frozen.ranking_experiment_refused += 1;
-                    }
-                }
+            frozen.record_receipt(&mut hasher, &paired_receipt);
+            if paired_receipt.is_ok() {
+                previewed_variants.insert((record.key.clone(), kind));
+            } else if kind == VariantKind::DescriptionOverlay {
+                frozen.description_overlay_refused += 1;
+            } else {
+                frozen.ranking_experiment_refused += 1;
             }
         }
+        frozen.record_receipt(&mut hasher, &receipt);
         match receipt {
             Ok(receipt) => {
-                let bytes = serde_json::to_vec(&receipt).unwrap_or_default();
-                hasher.update(&(bytes.len() as u64).to_le_bytes());
-                hasher.update(&bytes);
-                match &receipt {
-                    Some(receipt) => {
-                        let count = |name: &str| receipt[name].as_u64().unwrap_or(0);
-                        frozen.disclosed_bytes += count("disclosed_bytes");
-                        frozen.previewed_wide_request_bytes += count("wide_request_bytes");
-                        frozen.total_redactions += count("total_redactions");
-                        frozen.total_truncated += count("total_truncated");
-                        frozen.total_omitted += count("total_omitted");
-                    }
-                    None => frozen.cases_without_request += 1,
-                }
+                frozen.cases_without_request += usize::from(receipt.is_none());
                 for kind in variant_rosters.keys().copied().chain(
                     WIRE_VARIANTS
                         .into_iter()
@@ -1737,37 +1747,55 @@ pub(crate) fn execute_prepared_live_frame(
                     }
                     hasher.update(kind.name().as_bytes());
                     let receipt = preflight(by_key[&record.key], Some(kind));
-                    match receipt {
-                        Ok(receipt) => {
-                            let bytes = serde_json::to_vec(&receipt).unwrap_or_default();
-                            hasher.update(&(bytes.len() as u64).to_le_bytes());
-                            hasher.update(&bytes);
-                            if let Some(receipt) = receipt {
-                                let count = |name: &str| receipt[name].as_u64().unwrap_or(0);
-                                frozen.disclosed_bytes += count("disclosed_bytes");
-                                frozen.previewed_wide_request_bytes += count("wide_request_bytes");
-                                frozen.total_redactions += count("total_redactions");
-                                frozen.total_truncated += count("total_truncated");
-                                frozen.total_omitted += count("total_omitted");
-                            }
+                    frozen.record_receipt(&mut hasher, &receipt);
+                    if receipt.is_ok() {
+                        previewed_variants.insert((record.key.clone(), kind));
+                    } else if kind.is_wire_variant() {
+                        frozen.wire_variants_refused += 1;
+                    } else {
+                        frozen.roster_variants_refused += 1;
+                    }
+                }
+                // Removing history or perturbing the request can change
+                // retrieval, loaded-state exclusions, and the text disclosed.
+                // Preview those exact inputs now, then regenerate them on
+                // demand so the batch need not retain extra context copies.
+                let case = by_key[&record.key];
+                if ablation_cohort.contains(&record.key) {
+                    frozen.ablations_checked += 1;
+                    hasher.update(b"latest-request-only\0");
+                    let receipt = preflight(&latest_request_only(case), None);
+                    frozen.record_receipt(&mut hasher, &receipt);
+                    if receipt.is_ok() {
+                        previewed_ablations.insert(record.key.clone());
+                    } else {
+                        frozen.ablations_refused += 1;
+                    }
+                }
+                if limits.robustness_variants
+                    && judgments[&record.key.case_id].explicit_directive.is_none()
+                {
+                    for kind in VARIANT_KINDS
+                        .into_iter()
+                        .filter(|kind| !kind.is_wire_variant())
+                    {
+                        let Some(variant) = request_variant(case, kind) else {
+                            continue;
+                        };
+                        frozen.request_variants_checked += 1;
+                        hasher.update(kind.name().as_bytes());
+                        let receipt = preflight(&variant, None);
+                        frozen.record_receipt(&mut hasher, &receipt);
+                        if receipt.is_ok() {
                             previewed_variants.insert((record.key.clone(), kind));
-                        }
-                        Err(error_kind) => {
-                            hasher.update(b"refused\0");
-                            hasher.update(error_kind.as_bytes());
-                            if kind.is_wire_variant() {
-                                frozen.wire_variants_refused += 1;
-                            } else {
-                                frozen.roster_variants_refused += 1;
-                            }
+                        } else {
+                            frozen.request_variants_refused += 1;
                         }
                     }
                 }
                 admitted.push(record);
             }
             Err(kind) => {
-                hasher.update(b"refused\0");
-                hasher.update(kind.as_bytes());
                 frozen.cases_refused += 1;
                 run.skipped.push((
                     record.key,
@@ -1779,12 +1807,12 @@ pub(crate) fn execute_prepared_live_frame(
         }
     }
     frozen.receipts_digest = hasher.finalize().to_hex().to_string();
-    frozen.scope = "Baseline, configured paired ranking/description and roster arms, and prespecified wire-variant wide requests exactly as previewed, each bound to its send by digest; \
-        receipt counts describe the context before per-stage trimming. Rerank requests (which \
-        add shortlisted skill descriptions and excerpts), context-ablation arms (a subset of \
-        the previewed context) and request robustness variants (fixed synthetic text added) are not \
-        previewed."
-        .into();
+    frozen.scope =
+        "Every baseline, paired experiment, context ablation and robustness arm is bound \
+        to its own wide request preview. Totals include previews for arms later skipped. \
+        Context counts precede per-stage trimming. Rerank requests (including shortlisted \
+        skill descriptions and excerpts) are not previewed."
+            .into();
     run.preflight = Some(frozen);
 
     let mut executed = Vec::with_capacity(admitted.len());
@@ -1842,7 +1870,11 @@ pub(crate) fn execute_prepared_live_frame(
             paired_baseline_accounting.include(&usage);
         }
         if ablation_cohort.contains(&record.key) && !outcome.preview_refused {
-            ablation_queue.push((record.key.clone(), usage));
+            if previewed_ablations.contains(&record.key) {
+                ablation_queue.push((record.key.clone(), usage));
+            } else {
+                ablation_preview_refused += 1;
+            }
         }
         main_cases += usize::from(!outcome.preview_refused);
         // The request changed after its preview (for example a newly dirtied
@@ -1947,14 +1979,7 @@ pub(crate) fn execute_prepared_live_frame(
             ablation_skipped += 1;
             continue;
         }
-        let mut ablated = by_key[&key].clone();
-        ablated.context["events"] = Value::Array(Vec::new());
-        // The history-free arm has no descendant to select. Keep the
-        // authoritative current prompt and every unrelated input field.
-        if let Some(object) = ablated.context.as_object_mut() {
-            object.remove("active_leaf_event_id");
-        }
-        let arm = rank(&ablated, None);
+        let arm = rank(&latest_request_only(by_key[&key]), None);
         let usage = BatchAccounting::live(&arm, limits.attempts_per_case);
         run.accounting.include(&usage);
         if let Some((kind, code)) = FATAL_LIVE_KINDS
@@ -2005,10 +2030,14 @@ pub(crate) fn execute_prepared_live_frame(
             let label = &judgments[&record.key.case_id];
             for &kind in &kinds {
                 let score = report.score_mut(kind);
-                if (kind.is_roster_variant() || kind.is_wire_variant())
-                    && !previewed_variants.contains(&(record.key.clone(), kind))
-                {
-                    score.preflight_refused += 1;
+                if !previewed_variants.contains(&(record.key.clone(), kind)) {
+                    // A missing request text isn't a rejected disclosure.
+                    if kind.is_roster_variant()
+                        || kind.is_wire_variant()
+                        || request_variant(by_key[&record.key], kind).is_some()
+                    {
+                        score.preflight_refused += 1;
+                    }
                     score.not_run += 1;
                     continue;
                 }
@@ -2054,6 +2083,11 @@ pub(crate) fn execute_prepared_live_frame(
                             retryable: false,
                         },
                     ));
+                }
+                if outcome.preview_refused {
+                    score.preview_refused += 1;
+                    score.not_run += 1;
+                    continue;
                 }
                 if positive_case(label) {
                     let base = evidence_by_case.get(&record.key);
@@ -2766,7 +2800,7 @@ pub struct ContextAblation {
     pub unknown_cases: usize,
     /// Latest-only minus recent-context mean loss, only on a complete cohort.
     pub mean_loss_delta: Option<f64>,
-    /// Second arms withheld because their disclosure changed before sending.
+    /// Second arms withheld at preview or because disclosure changed before sending.
     #[serde(default)]
     pub preview_refused: usize,
     /// Matched usage over the same pairs as both scores. Older reports omit this field.
@@ -2781,6 +2815,18 @@ pub struct ContextAblation {
     /// Cases whose second arm was not sent: it did not fit the request or
     /// runtime cap, or a fatal provider error had stopped the batch.
     pub skipped_for_budget: usize,
+}
+
+/// Use one transformation for both the network-free preview and the actual ranking.
+fn latest_request_only(case: &LiveEvaluationCase) -> LiveEvaluationCase {
+    let mut ablated = case.clone();
+    ablated.context["events"] = Value::Array(Vec::new());
+    // The history-free arm has no descendant to select. Keep the
+    // authoritative current prompt and every unrelated input field.
+    if let Some(object) = ablated.context.as_object_mut() {
+        object.remove("active_leaf_event_id");
+    }
+    ablated
 }
 
 /// Whether removing history would change this case's context.
@@ -3727,11 +3773,14 @@ pub struct VariantScore {
     #[serde(default)]
     pub intrinsic_shortlist_coverage: PairedStageCoverage,
     pub failures: usize,
-    /// Variants not sent: no request text, or no budget or time left.
+    /// Variants not sent, including refusals and insufficient budget.
     pub not_run: usize,
-    /// Roster or wire arms refused during the network-free disclosure preflight.
+    /// Arms refused during the network-free disclosure preflight.
     #[serde(default)]
     pub preflight_refused: usize,
+    /// Previewed arms withheld at send time because disclosure changed.
+    #[serde(default)]
+    pub preview_refused: usize,
 }
 
 /// Descriptive paired stage counts within the original task families, not

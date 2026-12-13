@@ -5670,19 +5670,19 @@ fn eval_live_command(
             )
         },
         |case, variant| {
-            // Only the previewed context is bound; an ablation arm or a
-            // robustness variant of the same case is a different request.
-            let context = serde_json::to_vec(&case.context).unwrap_or_default();
-            let expected = previews
-                .borrow()
-                .get(&(case.key.clone(), variant))
-                .filter(|(previewed, _)| *previewed == context)
-                .map(|(_, preview)| *preview)
-                .or_else(|| {
-                    rosters
-                        .digest(case, variant)
-                        .map(crate::pipeline::WidePreview::Roster)
-                });
+            // A changed context can alter retrieval and disclosure. A roster
+            // snapshot alone never authorizes a request without its preview.
+            let Some(expected) = crate::evaluation::replay_archive::live_frame_digest(case)
+                .ok()
+                .and_then(|digest| previews.borrow().get(&(digest, variant)).copied())
+            else {
+                return crate::evaluation::batch::LiveRankOutcome {
+                    decision: "unavailable".into(),
+                    error_kind: Some("superseded".into()),
+                    preview_refused: true,
+                    ..Default::default()
+                };
+            };
             let capture_primary = variant.is_none()
                 && replay_archive
                     .as_ref()
@@ -5693,7 +5693,7 @@ fn eval_live_command(
                 per_case_ms,
                 case_args(case, variant, gate),
                 case,
-                expected,
+                Some(expected),
                 variant.map_or(crate::jev::codec::WireVariant::Canonical, |kind| {
                     kind.wire_variant()
                 }),
@@ -5890,38 +5890,50 @@ fn preview_live_case(
         .as_array()
         .and_then(|stages| stages.iter().find(|stage| stage["stage"] == "wide"))
         .and_then(|stage| stage["request"].as_str());
-    // A preview that sends no wide request binds too: the live run may then
-    // send none either, or it would disclose something nobody previewed.
-    if let Ok(context) = serde_json::to_vec(&case.context) {
-        let request = wide.map(|request| *blake3::hash(request.as_bytes()).as_bytes());
-        let preview = match roster_digest {
-            Some(roster) => crate::pipeline::WidePreview::Bound { request, roster },
-            None => request
-                .map(crate::pipeline::WidePreview::Digest)
-                .unwrap_or(crate::pipeline::WidePreview::NoRequest),
-        };
-        previews
-            .borrow_mut()
-            .insert((case.key.clone(), variant), (context, preview));
-    }
+    // Record a binding only after the entire preview has been accepted.
     // Every preview carries a `disclosure` key; it is null when the run ends
     // locally, which must fall through to the local decision below rather
     // than count as a receipt (or admit a local `unavailable`).
-    if let Some(receipt) = value.get("disclosure").filter(|receipt| !receipt.is_null()) {
-        let mut receipt = receipt.clone();
-        if let (Some(object), Some(request)) = (receipt.as_object_mut(), wide) {
-            object.insert("wide_request_bytes".into(), Value::from(request.len()));
-        }
-        return Ok(Some(receipt));
+    let receipt =
+        if let Some(receipt) = value.get("disclosure").filter(|receipt| !receipt.is_null()) {
+            let mut receipt = receipt.clone();
+            if let (Some(object), Some(request)) = (receipt.as_object_mut(), wide) {
+                object.insert("wide_request_bytes".into(), Value::from(request.len()));
+            }
+            Some(receipt)
+        } else {
+            let local = value.get("local_decision").unwrap_or(value);
+            match local["decision"].as_str() {
+                Some("unavailable") | None => {
+                    return Err(local["error"]["kind"]
+                        .as_str()
+                        .unwrap_or("unavailable")
+                        .to_owned());
+                }
+                Some(_) => None,
+            }
+        };
+    // A preview that ends locally binds too. A later wide send must fail.
+    let request = wide.map(|request| *blake3::hash(request.as_bytes()).as_bytes());
+    let preview = match roster_digest {
+        Some(roster) => crate::pipeline::WidePreview::Bound { request, roster },
+        None => request
+            .map(crate::pipeline::WidePreview::Digest)
+            .unwrap_or(crate::pipeline::WidePreview::NoRequest),
+    };
+    let digest = crate::evaluation::replay_archive::live_frame_digest(case)
+        .map_err(|_| "malformed-input".to_owned())?;
+    // A whitespace perturbation can already equal its original. It cannot
+    // overwrite a different binding for that same context and variant.
+    if *previews
+        .borrow_mut()
+        .entry((digest, variant))
+        .or_insert(preview)
+        != preview
+    {
+        return Err("superseded".into());
     }
-    let local = value.get("local_decision").unwrap_or(value);
-    match local["decision"].as_str() {
-        Some("unavailable") | None => Err(local["error"]["kind"]
-            .as_str()
-            .unwrap_or("unavailable")
-            .to_owned()),
-        Some(_) => Ok(None),
-    }
+    Ok(receipt)
 }
 
 /// One case's fresh ranking under its own deadline, bounded by the batch's.
@@ -6038,14 +6050,11 @@ fn live_rank_outcome(
     }
 }
 
-/// Each previewed case's context bytes and what its preview bound: the BLAKE3
-/// digest of the exact wide request it would send, or that it sends none.
+/// A streaming digest of the full row binds each context without retaining
+/// another copy of its private text. Wire and roster arms use distinct keys.
 type PreviewedRequests = std::collections::BTreeMap<
-    (
-        crate::evaluation::CaseKey,
-        Option<crate::evaluation::batch::VariantKind>,
-    ),
-    (Vec<u8>, crate::pipeline::WidePreview),
+    (String, Option<crate::evaluation::batch::VariantKind>),
+    crate::pipeline::WidePreview,
 >;
 
 /// The longest live or replay batch deadline accepted: one day.
