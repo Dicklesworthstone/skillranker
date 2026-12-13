@@ -113,6 +113,46 @@ fn ordinary_apostrophes_and_actual_negative_directives_are_preserved() {
     );
 }
 
+#[test]
+fn prohibitions_cover_action_verbs_without_creating_spurious_authority() {
+    for verb in ["use", "run", "invoke", "execute"] {
+        for prohibition in ["Do not", "Don't", "Don’t", "Never", "must not", "mustn’t"] {
+            let prompt = format!("{prohibition} {verb} skill Review.Tools, use skill Other.");
+            assert_eq!(
+                parse_prompt_directives(&prompt),
+                vec![excluded("Review.Tools"), required("Other")],
+                "{prompt:?}"
+            );
+        }
+        let quoted = format!("Don't {verb} skill `Sample` instead.");
+        assert!(parse_prompt_directives(&quoted).is_empty());
+    }
+    for prompt in [
+        "Do not require skill alpha.",
+        "Do not use skill.",
+        "Don't use SKILL",
+        "Don't exclude skill alpha.",
+        "Why not run skill alpha?",
+        "Please use alpha.",
+        "/unrelated alpha, run skill beta",
+        "/skill `example` and beta",
+    ] {
+        assert!(parse_prompt_directives(prompt).is_empty(), "{prompt:?}");
+    }
+    assert_eq!(
+        parse_prompt_directives("Don't use alpha,never invoke skill beta"),
+        vec![excluded("alpha"), excluded("beta")]
+    );
+    assert_eq!(
+        parse_prompt_directives("/skill alpha, \"do not run skill alpha\""),
+        vec![required("alpha")]
+    );
+    assert_eq!(
+        parse_prompt_directives("/skill `example` and run skill beta"),
+        vec![required("beta")]
+    );
+}
+
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture(PathBuf);
@@ -200,6 +240,59 @@ fn success(output: Output) -> Value {
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn cli_prohibitions_filter_before_ranking_and_survive_continuation() {
+    let fixture = Fixture::new();
+    let prompt = "Review the code. Don't invoke skill alpha, never execute skill beta.";
+    let args = ["--offline", "--no-persist", "--timeout-ms", "10000"];
+    let events = [
+        json!({"event_id":"prior", "role":"user", "kind":"message", "text":prompt}),
+        json!({"event_id":"request-1", "parent_id":"prior", "role":"user",
+               "kind":"message", "text":"continue"}),
+    ];
+    for output in [
+        fixture.run(prompt, &args),
+        fixture.run_with_events("continue", &events, &args),
+    ] {
+        let doc = success(output);
+        assert_eq!(doc["decision"], "abstain", "{doc}");
+        assert_eq!(doc["reason"], "excluded");
+        assert_eq!(doc["usage"]["http_attempts"], 0);
+    }
+    let doc = success(fixture.run("Do not run skill alpha. Review the code.", &["--dry-run"]));
+    let wide = &doc["provider_request"]["stages"][0];
+    assert_eq!(wide["candidates"], 1, "{doc}");
+    let wire: Value = serde_json::from_str(wide["request"].as_str().unwrap()).unwrap();
+    assert!(
+        wire["questions"]["which"]["criteria"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|text| text.as_str().unwrap().starts_with("beta: "))
+    );
+}
+
+#[test]
+fn cli_slash_commands_preserve_following_prohibitions_and_conflicts() {
+    let fixture = Fixture::new();
+    let args = ["--offline", "--no-persist", "--timeout-ms", "10000"];
+    for prompt in [
+        "/skill alpha, do not use skill alpha",
+        "/use-skill alpha but don't run skill alpha",
+        "/exclude-skill alpha and invoke skill alpha",
+    ] {
+        let output = fixture.run(prompt, &args);
+        assert_eq!(output.status.code(), Some(5), "{prompt}: {output:?}");
+        let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(doc["decision"], "unavailable");
+        assert_eq!(doc["error"]["kind"], "unresolved-explicit");
+    }
+    let doc = success(fixture.run("/no-skill alpha, invoke skill beta", &args));
+    assert_eq!(doc["decision"], "explicit");
+    assert_eq!(doc["skills"][0]["invocation_name"], "beta");
+    assert_eq!(doc["usage"]["http_attempts"], 0);
 }
 
 #[test]

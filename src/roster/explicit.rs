@@ -134,101 +134,86 @@ pub fn parse_prompt_directives(prompt: &str) -> Vec<ParsedDirective> {
     let sanitized = strip_quotes_and_code_blocks(prompt);
 
     for segment in directive_segments(&sanitized) {
-        let trimmed = segment.trim();
+        let mut trimmed = segment.trim();
         if trimmed.is_empty() {
             continue;
         }
 
-        // 1. Slash command directives: /use-skill <name>, /require-skill <name>, /skill <name>
+        // Only the named slash commands confer authority. A following clause
+        // can still contain a conflict, e.g. "/skill alpha, don't run skill alpha".
         if let Some(rest) = trimmed.strip_prefix('/') {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() >= 2 {
-                let cmd = parts[0].to_ascii_lowercase();
-                let target = clean_target_name(parts[1]);
-                if !target.is_empty() {
-                    if cmd == "use-skill" || cmd == "require-skill" || cmd == "skill" {
-                        directives.push(ParsedDirective {
-                            target,
-                            kind: DirectiveKind::Require,
-                        });
-                    } else if cmd == "exclude-skill" || cmd == "no-skill" {
-                        directives.push(ParsedDirective {
-                            target,
-                            kind: DirectiveKind::Exclude,
-                        });
-                    }
-                }
+            let Some((command, args)) = rest.split_once(char::is_whitespace) else {
+                continue;
+            };
+            let kind = match command.to_ascii_lowercase().as_str() {
+                "use-skill" | "require-skill" | "skill" => DirectiveKind::Require,
+                "exclude-skill" | "no-skill" => DirectiveKind::Exclude,
+                _ => continue,
+            };
+            let args = args.trim_start();
+            let (name, suffix) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+            let target = clean_target_name(name);
+            if target.is_empty() {
+                continue;
             }
-            continue;
+            directives.push(ParsedDirective { target, kind });
+            trimmed = suffix.trim_start();
+            if !name.ends_with(',')
+                && !trimmed.starts_with(',')
+                && !trimmed.split_whitespace().next().is_some_and(|word| {
+                    word.eq_ignore_ascii_case("and") || word.eq_ignore_ascii_case("but")
+                })
+            {
+                continue;
+            }
         }
 
-        // 2. Natural language directives. A segment can hold both kinds
-        // ("don't use skill lint, use skill deploy"). A requirement phrase
-        // governed by a negation never requires its target: "don’t use skill
-        // deploy" (typographic apostrophe) must not become the opposite of
-        // what the user asked.
-        let lower = trimmed.to_ascii_lowercase();
-        for (_, target) in natural_directives(trimmed, &lower, EXCLUSION_PREFIXES) {
-            directives.push(ParsedDirective {
-                target,
-                kind: DirectiveKind::Exclude,
-            });
-        }
-        for (pos, target) in natural_directives(trimmed, &lower, REQUIREMENT_PREFIXES) {
-            if !negated(&lower[..pos]) {
-                directives.push(ParsedDirective {
-                    target,
-                    kind: DirectiveKind::Require,
-                });
-            }
-        }
+        directives.extend(natural_directives(trimmed));
     }
 
     directives
 }
 
 /// Longer phrases first: a shorter one at the same offset is the same phrase.
-const EXCLUSION_PREFIXES: &[&str] = &[
-    "do not use skill ",
-    "do not use ",
-    "don't use skill ",
-    "don't use ",
-    "don\u{2019}t use skill ",
-    "don\u{2019}t use ",
-    "dont use skill ",
-    "never use skill ",
+const DIRECTIVE_PREFIXES: &[&str] = &[
     "exclude skill ",
-];
-
-const REQUIREMENT_PREFIXES: &[&str] = &[
     "use skill ",
     "require skill ",
     "run skill ",
     "invoke skill ",
     "execute skill ",
+    "use ", // Only the narrow "do not use X" / "don't use X" shorthand.
 ];
 
-/// Whether the text before a requirement phrase ends in a word that negates
-/// it. Punctuation ends the clause: "No, use skill X" still requires X.
-fn negated(before: &str) -> bool {
-    let Some(word) = before.split_whitespace().next_back() else {
-        return false;
-    };
-    matches!(
-        word.replace('\u{2019}', "'").as_str(),
-        "not"
-            | "don't"
-            | "dont"
-            | "never"
-            | "no"
-            | "avoid"
-            | "without"
-            | "cannot"
-            | "can't"
-            | "won't"
-            | "shouldn't"
-            | "mustn't"
-    )
+/// A prohibition on running a skill excludes it from advisory ranking too.
+/// A negated requirement ("don't require skill X") does not forbid using it.
+/// Punctuation ends the clause: "No, use skill X" still requires X.
+fn directive_kind(before: &str, prefix: &str) -> Option<DirectiveKind> {
+    let mut words = before
+        .split_whitespace()
+        .rev()
+        .map(|word| word.rsplit(',').next().unwrap_or_default());
+    let word = words.next().unwrap_or_default().replace('\u{2019}', "'");
+    let previous = words.next();
+    let direct = word == "don't" || (word == "not" && previous == Some("do"));
+    if prefix == "use " {
+        return direct.then_some(DirectiveKind::Exclude);
+    }
+    let prohibited = direct
+        || matches!(word.as_str(), "dont" | "never" | "shouldn't" | "mustn't")
+        || (word == "not" && matches!(previous, Some("must" | "should")));
+    let negated = prohibited
+        || matches!(
+            word.as_str(),
+            "not" | "no" | "avoid" | "without" | "cannot" | "can't" | "won't"
+        );
+    match prefix {
+        "exclude skill " => (!negated).then_some(DirectiveKind::Exclude),
+        "require skill " => (!negated).then_some(DirectiveKind::Require),
+        _ if prohibited => Some(DirectiveKind::Exclude),
+        _ if negated => None,
+        _ => Some(DirectiveKind::Require),
+    }
 }
 
 /// Internal dots belong to exact invocation names. A terminal dot, or one
@@ -254,10 +239,10 @@ fn directive_segments(text: &str) -> impl Iterator<Item = &str> {
 /// first occurrence: "to reuse skill output, use skill deploy" must still see
 /// the second. Where a longer prefix already matched at an offset, a shorter
 /// one there is the same phrase and is skipped.
-fn natural_directives(original: &str, line: &str, prefixes: &[&str]) -> Vec<(usize, String)> {
-    let mut found: Vec<(usize, String)> = Vec::new();
-    let mut claimed = std::collections::BTreeSet::new();
-    for prefix in prefixes {
+fn natural_directives(original: &str) -> impl Iterator<Item = ParsedDirective> {
+    let line = original.to_ascii_lowercase();
+    let mut found = BTreeMap::new();
+    for &prefix in DIRECTIVE_PREFIXES {
         for (pos, _) in line.match_indices(prefix) {
             // Must be at line start or preceded by punctuation/space
             let bounded = pos == 0
@@ -265,9 +250,12 @@ fn natural_directives(original: &str, line: &str, prefixes: &[&str]) -> Vec<(usi
                 || line.as_bytes()[pos - 1] == b'.'
                 || line.as_bytes()[pos - 1] == b';'
                 || line.as_bytes()[pos - 1] == b',';
-            if !bounded || !claimed.insert(pos) {
+            if !bounded || (prefix == "use " && line[pos..].starts_with("use skill ")) {
                 continue;
             }
+            let Some(kind) = directive_kind(&line[..pos], prefix) else {
+                continue;
+            };
             // ASCII case folding preserves byte offsets, but only the
             // directive vocabulary is case-insensitive. Targets are exact.
             let after = &original[pos + prefix.len()..];
@@ -275,13 +263,12 @@ fn natural_directives(original: &str, line: &str, prefixes: &[&str]) -> Vec<(usi
                 continue;
             };
             let target = clean_target_name(first_word);
-            if !target.is_empty() {
-                found.push((pos, target));
+            if !target.is_empty() && !(prefix == "use " && target.eq_ignore_ascii_case("skill")) {
+                found.insert(pos, ParsedDirective { target, kind });
             }
         }
     }
-    found.sort_by_key(|(pos, _)| *pos);
-    found
+    found.into_values()
 }
 
 fn clean_target_name(word: &str) -> String {
