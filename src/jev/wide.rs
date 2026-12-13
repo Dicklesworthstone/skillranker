@@ -146,7 +146,8 @@ pub fn validate_gate(gate: f64) -> Result<f64, WideError> {
 }
 
 /// What trimming the request needed to fit.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Trimming {
     /// Oldest recent messages removed; the latest request is always kept.
     pub dropped_messages: usize,

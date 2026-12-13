@@ -562,6 +562,24 @@ fn validate_decision(m: &Map<String, Value>, decision: Decision) -> Result<CliEx
         CliExit::Success
     };
     validate_unresolved(m, decision)?;
+    if m.contains_key("disclosure") || m.contains_key("stage_trimming") {
+        if !m.contains_key("event_id") || decision == Decision::Explicit {
+            return Err(ContractError::InconsistentFields);
+        }
+        let receipt: crate::privacy::DisclosureReceipt = enum_field(m, "disclosure")?;
+        if receipt.schema_version != 1 {
+            return Err(ContractError::UnsupportedVersion);
+        }
+        receipt
+            .verify_counts()
+            .map_err(|_| ContractError::InconsistentFields)?;
+        let trimming = object(field(m, "stage_trimming")?)?;
+        let wide: Option<crate::jev::wide::Trimming> = enum_field(trimming, "wide")?;
+        let rerank: Option<crate::jev::rerank::RerankTrimming> = enum_field(trimming, "rerank")?;
+        if trimming.len() != 2 || (rerank.is_some() && wide.is_none()) {
+            return Err(ContractError::InconsistentFields);
+        }
+    }
     // A pre-input failure has no fabricated session, roster or model metadata.
     if decision == Decision::Unavailable && !m.contains_key("event_id") {
         if m.get("skills")

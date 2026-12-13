@@ -161,11 +161,13 @@ impl DisclosureReceipt {
         self.categories.iter().find(|c| c.category == cat)
     }
 
-    /// Verifies that receipt counts strictly match the actual serialized payload.
-    pub fn verify_against_payload(
-        &self,
-        payload: &RenderedContextPayload,
-    ) -> Result<(), ReceiptVerificationError> {
+    /// Check the exported counts without needing a retained private payload.
+    pub(crate) fn verify_counts(&self) -> Result<(), ReceiptVerificationError> {
+        self.verify_inventory()?;
+        self.verify_totals()
+    }
+
+    fn verify_inventory(&self) -> Result<(), ReceiptVerificationError> {
         // Missing categories must not bypass the payload comparisons below.
         // Check cardinality first so hostile inventories require bounded work.
         let expected_categories = [
@@ -186,31 +188,10 @@ impl DisclosureReceipt {
         {
             return Err(ReceiptVerificationError::InvalidCategoryInventory);
         }
-        if self.context_profile != payload.context_profile {
-            return Err(ReceiptVerificationError::ProfileMismatch {
-                receipt: self.context_profile,
-                payload: payload.context_profile,
-            });
-        }
-        if self.context_quality != payload.context_quality {
-            return Err(ReceiptVerificationError::QualityMismatch {
-                receipt: self.context_quality,
-                payload: payload.context_quality,
-            });
-        }
-        if self.disclosed_bytes != payload.disclosed_bytes() {
-            return Err(ReceiptVerificationError::ByteCountMismatch {
-                receipt: self.disclosed_bytes,
-                payload: payload.disclosed_bytes(),
-            });
-        }
-        if self.disclosed_scalars != payload.total_message_scalars() {
-            return Err(ReceiptVerificationError::ScalarCountMismatch {
-                receipt: self.disclosed_scalars,
-                payload: payload.total_message_scalars(),
-            });
-        }
+        Ok(())
+    }
 
+    fn verify_totals(&self) -> Result<(), ReceiptVerificationError> {
         // Verify total sums match category sums
         let sum_included = self.checked_total(|c| c.included_count)?;
         if sum_included != self.total_included {
@@ -240,6 +221,41 @@ impl DisclosureReceipt {
                 sum: sum_redactions,
             });
         }
+        Ok(())
+    }
+
+    /// Verifies that receipt counts strictly match the actual serialized payload.
+    pub fn verify_against_payload(
+        &self,
+        payload: &RenderedContextPayload,
+    ) -> Result<(), ReceiptVerificationError> {
+        self.verify_inventory()?;
+        if self.context_profile != payload.context_profile {
+            return Err(ReceiptVerificationError::ProfileMismatch {
+                receipt: self.context_profile,
+                payload: payload.context_profile,
+            });
+        }
+        if self.context_quality != payload.context_quality {
+            return Err(ReceiptVerificationError::QualityMismatch {
+                receipt: self.context_quality,
+                payload: payload.context_quality,
+            });
+        }
+        if self.disclosed_bytes != payload.disclosed_bytes() {
+            return Err(ReceiptVerificationError::ByteCountMismatch {
+                receipt: self.disclosed_bytes,
+                payload: payload.disclosed_bytes(),
+            });
+        }
+        if self.disclosed_scalars != payload.total_message_scalars() {
+            return Err(ReceiptVerificationError::ScalarCountMismatch {
+                receipt: self.disclosed_scalars,
+                payload: payload.total_message_scalars(),
+            });
+        }
+
+        self.verify_totals()?;
 
         // Verify UserRequest
         if let Some(cat) = self.category(SourceCategory::UserRequest) {

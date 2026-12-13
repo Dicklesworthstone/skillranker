@@ -149,6 +149,37 @@ pub fn render_table(doc: &OutputDocument) -> String {
         OutputKind::Decision(Decision::Unavailable) => render_unavailable_view(val),
         OutputKind::Artifact(_) => render_artifact_view(val),
     };
+    // Only the allowlisted numeric receipt is printable. A preview can
+    // contain request bodies, which this view intentionally never renders.
+    if let Some(receipt) = val
+        .get("disclosure")
+        .and_then(|v| serde_json::from_value::<crate::privacy::DisclosureReceipt>(v.clone()).ok())
+        && receipt.categories.len() == 5
+    {
+        out.push_str(&format!(
+            "\nRendered context before stage trimming ({} bytes)\n",
+            receipt.disclosed_bytes
+        ));
+        for entry in receipt.categories {
+            out.push_str(&format!(
+                "  {}  {} included, {} omitted, {} truncated, {} redactions\n",
+                entry.category,
+                entry.included_count,
+                entry.omitted_count,
+                entry.truncated_count,
+                entry.redaction_count,
+            ));
+        }
+        for stage in ["wide", "rerank"] {
+            let trimming = &val["stage_trimming"][stage];
+            if let Some(dropped) = trimming["dropped_messages"].as_u64() {
+                out.push_str(&format!(
+                    "  {stage}  {dropped} messages dropped, {} redactions\n",
+                    trimming["redactions"].as_u64().unwrap_or(0)
+                ));
+            }
+        }
+    }
     if let Some(trace) = val.get("trace") {
         out.push_str(&render_trace_section(trace));
     }

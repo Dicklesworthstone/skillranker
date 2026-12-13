@@ -375,7 +375,7 @@ fn test_ranked_flow_with_mock_jev() {
         require_skills: Vec::new(),
         shortlist_ids: Vec::new(),
         roster_file: None,
-        explain: false,
+        explain: true,
         why_not: None,
         cursor: None,
         output_json: true,
@@ -398,6 +398,14 @@ fn test_ranked_flow_with_mock_jev() {
 
     let val = doc.as_value();
     assert_eq!(val["decision"], "ranked");
+    assert_eq!(val["disclosure"]["categories"].as_array().unwrap().len(), 5);
+    assert!(val["disclosure"]["disclosed_bytes"].as_u64().unwrap() > 0);
+    assert!(val["stage_trimming"]["wide"]["description_cap"].is_u64());
+    assert!(val["stage_trimming"]["rerank"]["body_cap"].is_u64());
+    assert!(doc.render_table().contains("Rendered context before stage trimming"));
+    let mut corrupt = val.clone();
+    corrupt["disclosure"]["total_included"] = json!(999_999);
+    assert!(skillranker::output::OutputDocument::from_value(corrupt).is_err());
     let skills = val["skills"].as_array().expect("skills array");
     assert!(!skills.is_empty());
     assert_eq!(skills[0]["rank"], 1);
@@ -509,7 +517,7 @@ fn test_low_need_abstention() {
         require_skills: Vec::new(),
         shortlist_ids: Vec::new(),
         roster_file: None,
-        explain: false,
+        explain: true,
         why_not: None,
         cursor: None,
         output_json: true,
@@ -533,6 +541,9 @@ fn test_low_need_abstention() {
     let val = doc.as_value();
     assert_eq!(val["decision"], "abstain");
     assert_eq!(val["reason"], "low-need");
+    assert_eq!(val["disclosure"]["schema_version"], 1);
+    assert!(val["stage_trimming"]["wide"].is_object());
+    assert!(val["stage_trimming"]["rerank"].is_null());
     // Only 1 wide request, 0 rerank requests
     assert_eq!(mock_transport.recorded_requests.lock().unwrap().len(), 1);
 }
@@ -1293,7 +1304,7 @@ fn assert_withheld_for_fixture(
         require_skills: Vec::new(),
         shortlist_ids: Vec::new(),
         roster_file: None,
-        explain: false,
+        explain: true,
         why_not: None,
         cursor: None,
         output_json: true,
@@ -1335,6 +1346,10 @@ fn assert_withheld_for_fixture(
     assert!(evidence.preview_refused, "{detail}");
     if let Ok(doc) = &outcome {
         assert_eq!(doc.as_value()["usage"]["http_attempts"], 0, "{detail}");
+        if doc.as_value()["roster"]["wide_candidates"].as_u64().unwrap() > 0 {
+            assert!(doc.as_value()["disclosure"].is_object());
+            assert!(doc.as_value()["stage_trimming"]["rerank"].is_null());
+        }
     }
     assert!(invocation.shutdown());
 }

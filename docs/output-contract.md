@@ -116,6 +116,14 @@ When an input declares an essential attachment missing, advisory ranking returns
 `unavailable` with `insufficient-context` before local exclusions, snoozes or
 reusable loads can produce an abstention. An exact user selection still resolves
 locally and reports the incomplete prompt in its quality flags.
+
+After context rendering, `--explain` and `--why-not` include a `disclosure`
+receipt for that rendered context, even on an exact cache hit or a provider
+failure. Its five categories contain counts only. The separate `stage_trimming`
+object reports dropped messages, excerpt limits and redactions for `wide` and
+`rerank`. A null stage means it was never built. Use `usage.http_attempts` for
+network activity. A prepared request may have been served locally. Local
+decisions taken before rendering have neither field.
 Partial roster positives still require independent target revalidation; this
 schema does not authorize them or turn a partial result into a global negative.
 

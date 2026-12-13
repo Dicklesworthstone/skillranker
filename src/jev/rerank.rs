@@ -60,7 +60,8 @@ fn shortlist_identity(options: &OptionMap<'_>) -> ContentHash {
     ContentHash::from_bytes(&bytes)
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RerankTrimming {
     pub dropped_messages: usize,
     pub description_cap: usize,

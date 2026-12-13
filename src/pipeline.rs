@@ -1100,7 +1100,9 @@ async fn execute_pipeline_supplied(
         capture: (save_case.is_some() || replay_capture.is_some()).then(CaseCapture::default),
         ..Progress::default()
     };
-    let result = rank_once(invocation, clock, cx, args, transport, &mut progress).await;
+    let result = rank_once(invocation, clock, cx, args, transport, &mut progress)
+        .await
+        .and_then(|doc| progress.evaluated.explain_disclosure(doc));
     let result = match (result, progress.snooze_provenance.take()) {
         (Ok(doc), Some(snoozes)) => doc.with_snoozes(snoozes).map_err(|e| {
             failure(
@@ -1295,6 +1297,7 @@ async fn execute_pipeline_supplied(
         let terminal = |failure| {
             let doc = unavailable_document(&failure, admitted, &evaluated, clock.now().as_millis())
                 .ok_or(failure)?;
+            let doc = evaluated.explain_disclosure(doc)?;
             with_storage_warnings(
                 doc,
                 progress.cache_recording_failures,
@@ -3702,6 +3705,9 @@ async fn rank_once(
     let (_, request_truncated) = category(crate::privacy::receipt::SourceCategory::UserRequest);
     let (history_omitted, history_truncated) =
         category(crate::privacy::receipt::SourceCategory::MessageHistory);
+    if !dry_run && (args.explain || args.why_not.is_some()) {
+        progress.evaluated.disclosure = Some(disclosure_receipt.clone());
+    }
     let quality = &mut progress.evaluated.quality;
     quality.summary = match rendered_context.context_quality {
         crate::output::ContextQuality::Complete | crate::output::ContextQuality::PromptOnly
@@ -3945,6 +3951,7 @@ async fn rank_once(
     )
     .map_err(|e| failure(e.kind(), format!("Wide build failed: {e:?}")))?;
     progress.evaluated.quality.history_windowed |= wide_builder.trimming().dropped_messages > 0;
+    progress.evaluated.wide_trimming = Some(wide_builder.trimming());
 
     if let Some(frozen) = progress
         .capture
@@ -4614,6 +4621,7 @@ async fn rank_once(
             .map_err(|e| failure(e.kind(), format!("Rerank build failed: {e:?}")))?;
             progress.evaluated.quality.history_windowed |=
                 rerank_builder.trimming().dropped_messages > 0;
+            progress.evaluated.rerank_trimming = Some(rerank_builder.trimming());
             if let Some(evidence) = progress.stage_evidence.as_mut() {
                 for passage in &mut evidence.passages {
                     passage.rerank_body_cap = Some(rerank_builder.trimming().body_cap);
@@ -6521,11 +6529,34 @@ struct Evaluated {
     unavailable_trace: Option<Value>,
     /// All failed exact requirements. OutputDocument sanitizes each target.
     unresolved: Vec<crate::output::UnresolvedReference>,
+    /// The rendered context precedes request-specific cuts. Prepared stages
+    /// can be served from cache or refused, so neither field implies a send.
+    disclosure: Option<crate::privacy::DisclosureReceipt>,
+    wide_trimming: Option<wide::Trimming>,
+    rerank_trimming: Option<rerank::RerankTrimming>,
     /// How a discovered session was chosen, disclosed first among warnings.
     source_warning: Option<Value>,
 }
 
 impl Evaluated {
+    fn explain_disclosure(&self, doc: OutputDocument) -> Result<OutputDocument, PipelineFailure> {
+        let Some(receipt) = &self.disclosure else {
+            return Ok(doc);
+        };
+        let mut value = doc.as_value().clone();
+        value["disclosure"] = json!(receipt);
+        value["stage_trimming"] = json!({
+            "wide": self.wide_trimming,
+            "rerank": self.rerank_trimming,
+        });
+        OutputDocument::from_value(value).map_err(|_| {
+            failure(
+                ErrorKind::OutputLimit,
+                "Disclosure details exceed the output contract",
+            )
+        })
+    }
+
     fn ranking_evidence(&self) -> crate::storage::RankingEvidence {
         let quality = &self.quality;
         crate::storage::RankingEvidence {
