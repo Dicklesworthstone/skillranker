@@ -434,6 +434,8 @@ pub enum UnresolvedReason {
     Missing,
     Ambiguous,
     Restricted,
+    #[serde(rename = "conflicting-directive")]
+    ConflictingDirective,
 }
 
 impl UnresolvedReason {
@@ -442,6 +444,7 @@ impl UnresolvedReason {
             Self::Missing => "missing",
             Self::Ambiguous => "ambiguous",
             Self::Restricted => "restricted",
+            Self::ConflictingDirective => "conflicting-directive",
         }
     }
 }
@@ -773,7 +776,10 @@ fn validate_unresolved(m: &Map<String, Value>, decision: Decision) -> Result<(),
             let item = object(item)?;
             text(field(item, "reference")?)?;
             let reason = text(field(item, "reason")?)?;
-            if !matches!(reason, "missing" | "ambiguous" | "restricted") {
+            if !matches!(
+                reason,
+                "missing" | "ambiguous" | "restricted" | "conflicting-directive"
+            ) {
                 return Err(ContractError::InvalidField);
             }
         }

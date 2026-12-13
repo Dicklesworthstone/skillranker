@@ -1598,6 +1598,9 @@ fn unavailable_document(
         "error": error,
     });
     let document = OutputDocument::from_value(val).ok()?;
+    if kind == ErrorKind::UnresolvedExplicit {
+        return document.with_unresolved(evaluated.unresolved.clone()).ok();
+    }
     if let Some(trace) = &evaluated.unavailable_trace
         && let Ok(traced) = document.clone().with_trace(trace.clone())
     {
@@ -2596,10 +2599,11 @@ async fn rank_once(
         &redactor,
         selected_leaf.as_ref(),
         prepared_branch,
+        crate::context::anchor::ConflictCheck::AtRoster,
     );
     // An evaluation needs a task anchor. A terse continuation without an
-    // antecedent, an uninspectable request or contradictory directives never
-    // reaches ranking.
+    // antecedent or an uninspectable request never reaches ranking. Directive
+    // conflicts are resolved together with the remaining exact requirements.
     let task_anchor_text = match &anchor_res {
         crate::context::anchor::AnchorResolution::Established(a) => a.text.as_str(),
         crate::context::anchor::AnchorResolution::MissingTaskContext { .. } => {
@@ -2829,7 +2833,9 @@ async fn rank_once(
         cli_excluded_skills: explicit_exclusions,
         context_skill_references: selected_ids,
         context_excluded_skills: Vec::new(),
-        user_prompt: Some(normalized_context.current_request.text.as_str().to_string()),
+        // The anchor already parsed the complete bounded current request and
+        // selected history. Do not parse the current prompt a second time.
+        user_prompt: None,
     };
     let mut explicit_result =
         resolve_with_unresolved_count(&explicit_req, &roster, selected_unresolved.len()).map_err(
@@ -3003,7 +3009,7 @@ async fn rank_once(
             } else {
                 "Unresolved explicit skill".to_string()
             };
-            let unresolved_refs: Vec<crate::output::UnresolvedReference> = unresolved
+            progress.evaluated.unresolved = unresolved
                 .iter()
                 .map(|u| {
                     let reason = match u.reason {
@@ -3013,9 +3019,11 @@ async fn rank_once(
                         crate::roster::explicit::UnresolvedReason::Ambiguous => {
                             crate::output::UnresolvedReason::Ambiguous
                         }
+                        crate::roster::explicit::UnresolvedReason::ConflictingDirective => {
+                            crate::output::UnresolvedReason::ConflictingDirective
+                        }
                         crate::roster::explicit::UnresolvedReason::Forbidden
                         | crate::roster::explicit::UnresolvedReason::Shadowed
-                        | crate::roster::explicit::UnresolvedReason::ConflictingDirective
                         | crate::roster::explicit::UnresolvedReason::Unverified
                         | crate::roster::explicit::UnresolvedReason::InvalidName => {
                             crate::output::UnresolvedReason::Restricted
@@ -3027,20 +3035,7 @@ async fn rank_once(
                     }
                 })
                 .collect();
-            let doc = OutputDocument::failure_with_details(
-                ErrorKind::UnresolvedExplicit,
-                &msg,
-                "Inspect available skills in the roster or configure skill roots.",
-                false,
-            )
-            .with_unresolved(unresolved_refs)
-            .map_err(|e| {
-                failure(
-                    ErrorKind::UnresolvedExplicit,
-                    format!("Contract error: {e:?}"),
-                )
-            })?;
-            return Ok(doc);
+            return Err(failure(ErrorKind::UnresolvedExplicit, msg));
         }
         ExplicitResolutionResult::NoneSpecified {
             excluded_skills: resolved,
@@ -6514,6 +6509,8 @@ struct Evaluated {
     none_probability: Option<f64>,
     /// Evidence for the requested explanation when a provider stage could not finish.
     unavailable_trace: Option<Value>,
+    /// All failed exact requirements. OutputDocument sanitizes each target.
+    unresolved: Vec<crate::output::UnresolvedReference>,
     /// How a discovered session was chosen, disclosed first among warnings.
     source_warning: Option<Value>,
 }

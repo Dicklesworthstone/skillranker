@@ -270,7 +270,23 @@ pub(crate) fn resolve_task_anchor_at_leaf(
     redactor: &Redactor,
     leaf: Option<&crate::identity::EventId>,
 ) -> AnchorResolution {
-    resolve_task_anchor_with_branch(context, supplied_anchor, redactor, leaf, None)
+    resolve_task_anchor_with_branch(
+        context,
+        supplied_anchor,
+        redactor,
+        leaf,
+        None,
+        ConflictCheck::AtAnchor,
+    )
+}
+
+/// Standalone anchor callers need immediate conflict detection. Ranking must
+/// preserve *all* directives until the exact roster resolver can report every
+/// failed target (including aliases and structured IDs) in a single refusal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConflictCheck {
+    AtAnchor,
+    AtRoster,
 }
 
 pub(crate) fn resolve_task_anchor_with_branch(
@@ -279,6 +295,7 @@ pub(crate) fn resolve_task_anchor_with_branch(
     redactor: &Redactor,
     leaf: Option<&crate::identity::EventId>,
     branch: Option<&crate::context::ActiveBranch>,
+    conflict_check: ConflictCheck,
 ) -> AnchorResolution {
     let req_raw = context.current_request.text.as_str();
 
@@ -313,6 +330,10 @@ pub(crate) fn resolve_task_anchor_with_branch(
     let mut negative_skills: HashSet<String> = HashSet::new();
 
     let mut check_directive = |d: &ParsedDirective| -> Result<(), AnchorResolution> {
+        if conflict_check == ConflictCheck::AtRoster {
+            all_directives.push(AnchorDirective::from(d.clone()));
+            return Ok(());
+        }
         // Invocation names and opaque IDs resolve exactly. Folding only this
         // early check would manufacture conflicts between distinct bindings
         // (for example, `Build` and `build`) before the roster can resolve them.

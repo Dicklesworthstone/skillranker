@@ -166,7 +166,10 @@ A failure before input admission may contain just version, unavailable decision,
 and `error: {code, kind, message, hint, retryable}`. It must not fabricate a session,
 roster, scores, or model metadata. `OutputDocument::failure` constructs this form
 with fixed diagnostics. Optional unresolved references contain `reference` and a
-`missing`, `ambiguous`, or `restricted` reason; they never substitute suggestions.
+`missing`, `ambiguous`, `restricted`, or `conflicting-directive` reason. An
+explicit request that fails after roster admission reports every failed target
+in the bounded request, including conflicts across active turns and aliases.
+It retains usage and roster metadata and never substitutes a suggestion.
 
 | Exit | Stable `error.kind` values |
 | --- | --- |
