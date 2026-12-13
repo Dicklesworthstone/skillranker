@@ -125,6 +125,17 @@ for one boundary's dependency projection:
 | Hook advisory publication | CLI advisory fields plus hook mode |
 | Hook explicit publication | roster roots, hook mode |
 
+Provider admission is checked again in the transport's pre-send callback after
+request preparation, alongside the selected transcript, request-owner lease and
+Claude skill settings, before shared allowance debit. A change observed there
+withholds the prepared request without recording a sent attempt. Incomplete
+transcript appends remain outside the complete-event snapshot.
+
+Each comparison uses the invocation's original full policy receipt. Passing an
+admission projection does not replace that receipt with newer values for fields
+outside the projection: gate, fit, weight and top-K edits still invalidate final
+publication of a decision computed with the old policy.
+
 The invocation deadline is fixed at entry and appears in no projection. Network
 consent does not gate local publication. Comments, file bytes and hidden edits
 do not supersede advice: an edit overridden by a fixed CLI or environment value

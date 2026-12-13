@@ -1903,7 +1903,10 @@ async fn rank_once(
         .as_deref()
         .map(crate::allowance::AllowancePaths::for_user);
     let resolved_config = config_files.load(clock, args.sources.clone())?;
-    let mut current_receipt = resolved_config.receipt(gate.policy());
+    // Keep the full captured policy fixed. Admission compares only its own
+    // dependency projection; accepting that check must not rebase thresholds
+    // or weights that the final publication check still needs to validate.
+    let current_receipt = resolved_config.receipt(gate.policy());
 
     let effective = resolved_config.effective();
     let mode_channel: &'static str = if dry_run {
@@ -4343,7 +4346,7 @@ async fn rank_once(
                 clock,
                 &config_files,
                 &resolved_config,
-                &mut current_receipt,
+                &current_receipt,
                 &gate,
                 RankingStage::Wide,
             )
@@ -4414,7 +4417,7 @@ async fn rank_once(
                 wide_builder.request(),
                 &config_files,
                 &resolved_config,
-                &mut current_receipt,
+                &current_receipt,
                 &gate,
                 allowance_paths.as_ref(),
                 &roster_source,
@@ -4678,7 +4681,7 @@ async fn rank_once(
                         rerank_builder.request(),
                         &config_files,
                         &resolved_config,
-                        &mut current_receipt,
+                        &current_receipt,
                         &gate,
                         allowance_paths.as_ref(),
                         &roster_source,
@@ -6033,7 +6036,7 @@ fn authorize_send(
     clock: &EntryClock,
     config_files: &ConfigFiles,
     resolved_config: &ResolvedConfig,
-    receipt: &mut PolicyReceipt,
+    receipt: &PolicyReceipt,
     gate: &EffectGate,
     stage: RankingStage,
 ) -> Result<NetworkConsent, PipelineFailure> {
@@ -6058,7 +6061,6 @@ fn authorize_send(
             format!("Policy changed before {} send: {fields:?}", stage.as_str()),
         ));
     }
-    *receipt = current;
     Ok(consent)
 }
 
@@ -6101,7 +6103,7 @@ async fn provider_stage(
     request: &Request,
     config_files: &ConfigFiles,
     resolved_config: &ResolvedConfig,
-    receipt: &mut PolicyReceipt,
+    receipt: &PolicyReceipt,
     gate: &EffectGate,
     allowance: Option<&crate::allowance::AllowancePaths>,
     roster_source: &roster::Source<'_>,
@@ -6134,45 +6136,39 @@ async fn provider_stage(
             cx,
             || {
                 authorize_send(clock, config_files, resolved_config, receipt, gate, stage)
-                    .and_then(|consent| {
-                        // A final publication check prevents stale advice, but
-                        // cannot recover an unnecessary paid rerank or retry.
-                        // Reuse the same private witness and hook-prompt echo
-                        // allowance before admitting each provider attempt.
-                        if let Some(source) = source {
-                            source.validate(invocation, cx).map_err(|error| match error {
-                                crate::context::freshness::FreshnessError::Changed => failure(
-                                    ErrorKind::Superseded,
-                                    "The selected transcript changed before the provider attempt; capture the current turn again",
-                                ),
-                                crate::context::freshness::FreshnessError::Deadline => failure(
-                                    ErrorKind::Timeout,
-                                    "The transcript admission check exceeded the invocation deadline",
-                                ),
-                            })?;
-                        }
-                        // A successor can take over while an attempt is in flight
-                        // or sleeping for Retry-After. Check every admission before
-                        // charging a retry for a result we can no longer publish.
-                        if let Some((path, leader)) = lease
-                            && !persistent::still_leads(invocation, cx, path, leader)
-                        {
-                            return Err(failure(
-                                ErrorKind::Timeout,
-                                "Leader was superseded before its provider attempt",
-                            ));
-                        }
-                        Ok(consent)
-                    })
                     .map_err(|failure| refusal = Some(failure))
             },
             || {
-                // Request serialization and transport preparation can outlast
-                // an earlier authorization check. Refuse a stale request before
-                // charging the shared allowance or starting the HTTP exchange.
-                roster_source
-                    .validate_provider_settings(roster, invocation, cx, clock)
-                    .map_err(|failure| guard_refusal = Some(failure))?;
+                // Recheck prepared requests at the transport's last pre-send
+                // boundary. A new turn, successor or policy change can arrive
+                // during serialization or admission-journal writes.
+                let validate_prepared = || -> Result<(), PipelineFailure> {
+                    if let Some(source) = source {
+                        source.validate(invocation, cx).map_err(|error| match error {
+                            crate::context::freshness::FreshnessError::Changed => failure(
+                                ErrorKind::Superseded,
+                                "The selected transcript changed before the provider attempt; capture the current turn again",
+                            ),
+                            crate::context::freshness::FreshnessError::Deadline => failure(
+                                ErrorKind::Timeout,
+                                "The transcript admission check exceeded the invocation deadline",
+                            ),
+                        })?;
+                    }
+                    if let Some((path, leader)) = lease
+                        && !persistent::still_leads(invocation, cx, path, leader)
+                    {
+                        return Err(failure(
+                            ErrorKind::Timeout,
+                            "Leader was superseded before its provider attempt",
+                        ));
+                    }
+                    roster_source
+                        .validate_provider_settings(roster, invocation, cx, clock)?;
+                    authorize_send(clock, config_files, resolved_config, receipt, gate, stage)?;
+                    Ok(())
+                };
+                validate_prepared().map_err(|failure| guard_refusal = Some(failure))?;
                 let lease = clock.remaining_before_cleanup().as_millis();
                 let admitted = breaker.admit(now(), lease).map_err(|why| {
                     guard_refusal = Some(cooldown_refusal(why));

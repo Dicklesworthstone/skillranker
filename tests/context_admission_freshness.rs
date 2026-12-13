@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 struct Fixture {
     root: PathBuf,
     transcript: PathBuf,
+    config_root: PathBuf,
 }
 
 impl Fixture {
@@ -50,10 +51,25 @@ impl Fixture {
             ),
         )
         .unwrap();
-        Self { root, transcript }
+        let config_root = root.join("config");
+        fs::create_dir_all(config_root.join("sr")).unwrap();
+        fs::write(
+            config_root.join("sr/config.toml"),
+            "[network]\nenabled = true\n",
+        )
+        .unwrap();
+        Self {
+            root,
+            transcript,
+            config_root,
+        }
     }
 
     fn run(&self, provider: &Provider) -> Value {
+        self.run_with_network_flag(provider, true)
+    }
+
+    fn run_with_network_flag(&self, provider: &Provider, allow_network: bool) -> Value {
         let clock = EntryClock::capture_with(
             DurationMillis::new("test", 10_000, 30_000).unwrap(),
             DurationMillis::new("cleanup", 500, 30_000).unwrap(),
@@ -63,7 +79,7 @@ impl Fixture {
         let cx = invocation.request_cx().unwrap();
         let args = RankArgs {
             workspace: self.root.clone(),
-            user_config_root: None,
+            user_config_root: Some(self.config_root.clone()),
             home: None,
             cache_dir: Some(self.root.join("cache")),
             ledger_dir: Some(self.root.join("ledger")),
@@ -79,7 +95,7 @@ impl Fixture {
             },
             gate: EffectGate::new(
                 EffectFlags {
-                    allow_network: true,
+                    allow_network,
                     no_persist: true,
                     ..Default::default()
                 },
@@ -119,10 +135,16 @@ enum Mutation {
     Incomplete,
     DisableSkill,
     UnrelatedSettings,
+    RevokeNetwork,
+    NoTools,
+    RaiseFits,
+    RaiseGate,
+    InvalidConfig,
 }
 
 struct Provider {
     transcript: PathBuf,
+    config_file: PathBuf,
     mutation: Mutation,
     mutate_at: usize,
     fail_at: Option<usize>,
@@ -135,6 +157,7 @@ impl Provider {
     fn new(fixture: &Fixture, mutation: Mutation, at: usize, fail: bool) -> Self {
         Self {
             transcript: fixture.transcript.clone(),
+            config_file: fixture.config_root.join("sr/config.toml"),
             mutation,
             mutate_at: at,
             fail_at: fail.then_some(at),
@@ -147,6 +170,28 @@ impl Provider {
     fn mutate(&self) {
         match self.mutation {
             Mutation::None => return,
+            Mutation::RevokeNetwork
+            | Mutation::NoTools
+            | Mutation::RaiseFits
+            | Mutation::RaiseGate
+            | Mutation::InvalidConfig => {
+                let config = match self.mutation {
+                    Mutation::RevokeNetwork => "[network]\nenabled = false\n",
+                    Mutation::NoTools => {
+                        "[network]\nenabled = true\n[context]\nno_tools = true\n"
+                    }
+                    Mutation::RaiseFits => {
+                        "[network]\nenabled = true\n[ranking]\nfits = 0.99\n"
+                    }
+                    Mutation::RaiseGate => {
+                        "[network]\nenabled = true\n[ranking]\ngate = 0.99\n"
+                    }
+                    Mutation::InvalidConfig => "[network]\nenabled =",
+                    _ => unreachable!(),
+                };
+                fs::write(&self.config_file, config).unwrap();
+                return;
+            }
             Mutation::DisableSkill | Mutation::UnrelatedSettings => {
                 let settings = if matches!(self.mutation, Mutation::DisableSkill) {
                     json!({"skillOverrides": {"tester": "off"}})
@@ -410,5 +455,87 @@ fn unchanged_or_unfinished_context_still_allows_rerank_and_transient_retry() {
                 "{value}"
             );
         }
+    }
+}
+
+#[test]
+fn a_new_turn_during_transport_preparation_stops_the_prepared_request() {
+    let fixture = Fixture::new();
+    let provider = Provider::new(&fixture, Mutation::Complete, usize::MAX, false);
+    provider.during_preparation.store(true, Ordering::SeqCst);
+    let value = fixture.run(&provider);
+    superseded(&value);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(value["usage"]["http_attempts"], 0);
+    assert_eq!(value["usage"]["unknown_usage_attempts"], 0);
+}
+
+#[test]
+fn incomplete_appends_during_transport_preparation_do_not_invent_a_new_turn() {
+    let fixture = Fixture::new();
+    let provider = Provider::new(&fixture, Mutation::Incomplete, usize::MAX, false);
+    provider.during_preparation.store(true, Ordering::SeqCst);
+    let value = fixture.run(&provider);
+    assert_eq!(value["decision"], "ranked", "{value}");
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(value["usage"]["http_attempts"], 2);
+}
+
+#[test]
+fn withdrawn_consent_during_preparation_prevents_disclosure() {
+    let fixture = Fixture::new();
+    let provider = Provider::new(&fixture, Mutation::RevokeNetwork, usize::MAX, false);
+    provider.during_preparation.store(true, Ordering::SeqCst);
+    let value = fixture.run_with_network_flag(&provider, false);
+    assert_eq!(value["decision"], "unavailable", "{value}");
+    assert_eq!(value["error"]["kind"], "network-denied", "{value}");
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(value["usage"]["http_attempts"], 0);
+    assert_eq!(value["usage"]["unknown_usage_attempts"], 0);
+}
+
+#[test]
+fn fixed_cli_consent_survives_an_overridden_file_edit_during_preparation() {
+    let fixture = Fixture::new();
+    let provider = Provider::new(&fixture, Mutation::RevokeNetwork, usize::MAX, false);
+    provider.during_preparation.store(true, Ordering::SeqCst);
+    let value = fixture.run(&provider);
+    assert_eq!(value["decision"], "ranked", "{value}");
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(value["usage"]["http_attempts"], 2);
+}
+
+#[test]
+fn changed_disclosure_or_invalid_config_stops_a_prepared_request() {
+    for (mutation, kind) in [
+        (Mutation::NoTools, "superseded"),
+        (Mutation::InvalidConfig, "invalid-configuration"),
+    ] {
+        let fixture = Fixture::new();
+        let provider = Provider::new(&fixture, mutation, usize::MAX, false);
+        provider.during_preparation.store(true, Ordering::SeqCst);
+        let value = fixture.run(&provider);
+        assert_eq!(value["decision"], "unavailable", "{value}");
+        assert_eq!(value["error"]["kind"], kind, "{value}");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(value["usage"]["http_attempts"], 0);
+        assert_eq!(value["usage"]["unknown_usage_attempts"], 0);
+    }
+}
+
+#[test]
+fn admission_refresh_cannot_rebase_the_policy_used_for_final_scoring() {
+    for mutation in [Mutation::RaiseFits, Mutation::RaiseGate] {
+        let fixture = Fixture::new();
+        // The wide answer has already been requested with the original policy.
+        // Rerank admission does not depend on the local fit/gate thresholds;
+        // it must not replace the scoring snapshot with the newer file values.
+        let provider = Provider::new(&fixture, mutation, 0, false);
+        let value = fixture.run(&provider);
+        superseded(&value);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(value["usage"]["http_attempts"], 2);
+        assert_eq!(value["usage"]["input_tokens"], 200);
+        assert_eq!(value["usage"]["unknown_usage_attempts"], 0);
     }
 }
