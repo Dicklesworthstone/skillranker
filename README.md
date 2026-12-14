@@ -2655,8 +2655,14 @@ sr uninstall-hook claude --apply        # Remove only the managed entry
 Installation uses a trusted absolute executable path, escaped arguments, and a
 harness timeout above the ranker's deadline. Repeated installation is idempotent;
 unrelated settings are preserved, and concurrent or malformed edits are reported.
-Backups stay in owner-only private state. Cooperating installers serialize their
-edits, but simultaneous edits by another program are unsupported: atomic rename
+Backups use an owned `0700` directory under `XDG_STATE_HOME/sr/backups`,
+or `HOME/.local/state/sr/backups` when no state override is set. Installation
+refuses unsafe backup paths or permissions before replacing settings; it does
+not silently repair existing directories or fall back to shared temporary state.
+Backup writes use the verified directory descriptor. Companion lock files must
+be owned regular files without shared write permission; symlinks, FIFOs, and
+hard-link aliases are refused. Cooperating installers serialize their edits,
+but simultaneous edits by another program are unsupported: atomic rename
 alone cannot prevent every lost update. Raising the internal deadline beyond the
 installed outer timeout requires reinstalling the hook.
 

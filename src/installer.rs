@@ -15,17 +15,19 @@
 use crate::config::HookMode;
 use crate::identity::ContentHash;
 use crate::limits::{CONFIG_FILE_BYTES, CONFIG_FILE_DEPTH};
-use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
+
+mod filesystem;
+use filesystem::{BackupDirectory, SettingsLockGuard};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -281,22 +283,9 @@ pub fn resolve_binary_path(override_path: Option<PathBuf>) -> Result<PathBuf, In
     Ok(path)
 }
 
-/// Resolves the private state directory used for owner-only backups.
+/// Resolves and verifies the private state directory used for owner-only backups.
 pub fn resolve_backup_dir() -> Result<PathBuf, InstallerError> {
-    let base = if let Some(state) = std::env::var_os("XDG_STATE_HOME").filter(|p| !p.is_empty()) {
-        PathBuf::from(state).join("sr/backups")
-    } else if let Some(home) = std::env::var_os("HOME").filter(|p| !p.is_empty()) {
-        PathBuf::from(home).join(".local/state/sr/backups")
-    } else {
-        PathBuf::from("/tmp/sr-backups")
-    };
-
-    fs::create_dir_all(&base)?;
-    #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700));
-    }
-    Ok(base)
+    Ok(BackupDirectory::from_process()?.path)
 }
 
 /// Writes an owner-only backup of original settings bytes before publication.
@@ -304,7 +293,12 @@ pub fn write_backup(
     settings_file: &Path,
     original_bytes: &[u8],
 ) -> Result<PathBuf, InstallerError> {
-    let backup_dir = resolve_backup_dir()?;
+    if original_bytes.len() > CONFIG_FILE_BYTES.max() {
+        return Err(InstallerError::MalformedSettings(
+            "settings backup exceeds the configuration size bound".into(),
+        ));
+    }
+    let directory = BackupDirectory::from_process()?;
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
@@ -318,17 +312,7 @@ pub fn write_backup(
         now.subsec_nanos(),
         TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     );
-    let backup_path = backup_dir.join(filename);
-
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(&backup_path)?;
-
-    file.write_all(original_bytes)?;
-    file.sync_all()?;
-    Ok(backup_path)
+    directory.write_original(std::ffi::OsStr::new(&filename), original_bytes)
 }
 
 /// Formats the managed hook command invocation string.
@@ -550,35 +534,6 @@ fn encode_settings(settings: &Value) -> Result<Vec<u8>, InstallerError> {
     serde_json::to_writer_pretty(&mut buffer, settings).map_err(|_| oversized())?;
     buffer.write_all(b"\n").map_err(|_| oversized())?;
     Ok(buffer.0)
-}
-
-/// RAII lock guard that serializes cooperating installers using `flock`.
-struct SettingsLockGuard {
-    _flock: Flock<File>,
-}
-
-impl SettingsLockGuard {
-    fn acquire(settings_path: &Path) -> Result<Self, InstallerError> {
-        let lock_path = settings_path.with_extension("json.sr-lock");
-        if let Some(parent) = lock_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?;
-
-        let flock = Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|_| {
-            InstallerError::LockBusy(format!(
-                "concurrent installer holds lock on {}",
-                lock_path.display()
-            ))
-        })?;
-
-        Ok(Self { _flock: flock })
-    }
 }
 
 fn check_settings_unchanged(

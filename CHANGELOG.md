@@ -132,6 +132,11 @@
 
 ### Fixed
 
+- Hook installation and removal verify private backup paths and keep writes
+  bound to the admitted directory descriptor. Unsafe ownership, permissions,
+  symlink components, and absent backup roots fail before settings replacement.
+  Lock acquisition is nonblocking and rejects nonregular, symlinked, hardlinked,
+  or shared-writable files while preserving safe older locks.
 - Independent Fits questions now receive the same bounded, redacted skill body
   or selected passage as the detailed comparison. Body-only capabilities and
   restrictions reach the eligibility gate; request-budget trimming keeps both
