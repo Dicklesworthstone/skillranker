@@ -134,7 +134,10 @@ pub fn parse_prompt_directives(prompt: &str) -> Vec<ParsedDirective> {
     let sanitized = strip_quotes_and_code_blocks(prompt);
 
     for segment in directive_segments(&sanitized) {
-        let mut trimmed = segment.trim();
+        // A tab or an extra space inside "do not use skill" must not let
+        // the shorter "do not use" form consume "skill" as its target.
+        let normalized = segment.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut trimmed = normalized.as_str();
         if trimmed.is_empty() {
             continue;
         }
@@ -151,7 +154,7 @@ pub fn parse_prompt_directives(prompt: &str) -> Vec<ParsedDirective> {
                 _ => continue,
             };
             let args = args.trim_start();
-            let (name, suffix) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+            let (name, suffix) = directive_target(args);
             let target = clean_target_name(name);
             if target.is_empty() {
                 continue;
@@ -184,6 +187,47 @@ const DIRECTIVE_PREFIXES: &[&str] = &[
     "execute skill ",
     "use ", // Only the narrow "do not use X" / "don't use X" shorthand.
 ];
+
+/// A comma may join two directives without a space. Only separate a
+/// recognized next clause: never shorten an exact name like "alpha,beta"
+/// into a different, potentially installed skill.
+fn directive_target(args: &str) -> (&str, &str) {
+    let (name, suffix) = args.split_once(' ').unwrap_or((args, ""));
+    if let Some((target, next)) = name.rsplit_once(',')
+        && !next.is_empty()
+    {
+        let clause = &args[target.len() + 1..];
+        // Only the joining word and negation can precede an action.
+        // Bound lookahead even in a long chain of directives.
+        let mut rest = clause;
+        let mut before = String::new();
+        for _ in 0..=3 {
+            if DIRECTIVE_PREFIXES.iter().any(|prefix| {
+                rest.as_bytes()
+                    .get(..prefix.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
+                    && directive_kind(&before, prefix).is_some()
+            }) {
+                return (target, &args[target.len()..]);
+            }
+            let Some((word, tail)) = rest.split_once(' ') else {
+                break;
+            };
+            let word = word.to_ascii_lowercase().replace('\u{2019}', "'");
+            if !matches!(
+                word.as_str(),
+                "and" | "but" | "do" | "must" | "should" | "not" | "don't" | "dont" | "never"
+                    | "shouldn't" | "mustn't"
+            ) {
+                break;
+            }
+            before.push_str(&word);
+            before.push(' ');
+            rest = tail;
+        }
+    }
+    (name, suffix)
+}
 
 /// A prohibition on running a skill excludes it from advisory ranking too.
 /// A negated requirement ("don't require skill X") does not forbid using it.
@@ -259,9 +303,7 @@ fn natural_directives(original: &str) -> impl Iterator<Item = ParsedDirective> {
             // ASCII case folding preserves byte offsets, but only the
             // directive vocabulary is case-insensitive. Targets are exact.
             let after = &original[pos + prefix.len()..];
-            let Some(first_word) = after.split_whitespace().next() else {
-                continue;
-            };
+            let (first_word, _) = directive_target(after);
             let target = clean_target_name(first_word);
             if !target.is_empty() && !(prefix == "use " && target.eq_ignore_ascii_case("skill")) {
                 found.insert(pos, ParsedDirective { target, kind });

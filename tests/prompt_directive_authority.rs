@@ -153,6 +153,29 @@ fn prohibitions_cover_action_verbs_without_creating_spurious_authority() {
     );
 }
 
+#[test]
+fn compact_clauses_preserve_exact_targets_and_conflicts() {
+    for prompt in [
+        "/skill Review.Tools,do not run skill Review.Tools",
+        "Use   skill Review.Tools,NEVER\tinvoke skill Review.Tools",
+        "Use skill Review.Tools,but must not execute   skill Review.Tools",
+        "Use skill Review.Tools,don’t use Review.Tools",
+    ] {
+        assert_eq!(
+            parse_prompt_directives(prompt),
+            vec![required("Review.Tools"), excluded("Review.Tools")],
+            "{prompt:?}"
+        );
+    }
+    assert_eq!(
+        parse_prompt_directives("Don't use  skill alpha,use skill beta,exclude skill gamma"),
+        vec![excluded("alpha"), required("beta"), excluded("gamma")]
+    );
+    for prompt in ["Use skill alpha,beta", "/skill alpha,beta"] {
+        assert_eq!(parse_prompt_directives(prompt), vec![required("alpha,beta")]);
+    }
+}
+
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture(PathBuf);
@@ -254,6 +277,7 @@ fn cli_prohibitions_filter_before_ranking_and_survive_continuation() {
     ];
     for output in [
         fixture.run(prompt, &args),
+        fixture.run("Don't use alpha,never invoke skill beta", &args),
         fixture.run_with_events("continue", &events, &args),
     ] {
         let doc = success(output);
@@ -280,6 +304,7 @@ fn cli_slash_commands_preserve_following_prohibitions_and_conflicts() {
     let args = ["--offline", "--no-persist", "--timeout-ms", "10000"];
     for prompt in [
         "/skill alpha, do not use skill alpha",
+        "/skill alpha,do not use skill alpha",
         "/use-skill alpha but don't run skill alpha",
         "/exclude-skill alpha and invoke skill alpha",
     ] {
