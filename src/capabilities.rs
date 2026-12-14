@@ -351,6 +351,16 @@ pub fn registry() -> Value {
                 "read_only": true,
                 "provider_calls": false,
                 "retains_text": false,
+                "replay_cases": {
+                    "implemented": true,
+                    "flag": "--replay-case FILE",
+                    "repeatable": true,
+                    "case_limit": crate::experiments::gaps::replay::MAX_REPLAY_CASES,
+                    "input_bytes": crate::experiments::gaps::replay::MAX_REPLAY_INPUT_BYTES,
+                    "owner_only_files": true,
+                    "expiry_basis": "original-local-evidence-as-of",
+                    "synthetic_cases": "counted-and-excluded",
+                },
             },
             "description_diagnostics": {
                 "implemented": true,

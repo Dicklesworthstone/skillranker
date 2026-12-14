@@ -615,11 +615,25 @@ impl ReplayCase {
 
     /// Load and validate a replay case from an owner-only file path.
     pub fn load_from_file(path: &Path) -> Result<Self, ReplayError> {
-        let bytes =
-            read_private_replay_file(path, "replay case", DEFAULT_MAX_CASE_BYTES, |len, max| {
-                ReplayError::OversizedCase { len, max }
-            })?;
-        Self::from_json_bytes(&bytes)
+        Self::load_from_file_with_budget(path, DEFAULT_MAX_CASE_BYTES).map(|(case, _)| case)
+    }
+
+    /// Load one case within a caller's remaining aggregate byte allowance.
+    /// The returned count and privacy/type checks concern the same opened
+    /// descriptor; a batch never relies on a separate, racy path-size lookup.
+    /// The ordinary per-case limit still applies even with a larger allowance.
+    pub fn load_from_file_with_budget(
+        path: &Path,
+        remaining_bytes: usize,
+    ) -> Result<(Self, usize), ReplayError> {
+        let bytes = read_private_replay_file(
+            path,
+            "replay case",
+            remaining_bytes.min(DEFAULT_MAX_CASE_BYTES),
+            |len, max| ReplayError::OversizedCase { len, max },
+        )?;
+        let size = bytes.len();
+        Self::from_json_bytes(&bytes).map(|case| (case, size))
     }
 }
 

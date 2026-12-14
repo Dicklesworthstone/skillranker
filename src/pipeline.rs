@@ -2818,6 +2818,41 @@ async fn rank_once(
         warnings_omitted,
     });
 
+    // Explicit case capture must retain the admitted request even when local
+    // resolution or overflow retrieval exits before any provider stage exists.
+    // Later stages replace this minimal capture with their actual candidates
+    // and frozen evidence; no response or roster completeness is invented here.
+    if let Some(capture) = progress.capture.as_mut() {
+        capture.manifest = Some(ReplayManifest {
+            evidence_origin: "recorded".into(),
+            adapter: normalized_context.harness.as_str().into(),
+            model: None,
+            stages_recorded: Vec::new(),
+            prompt_summary: None,
+        });
+        capture.captured_request = Some(CapturedRequest {
+            context_text: Some(capture_prose(
+                normalized_context.current_request.text.as_str(),
+            )?),
+            current_constraints: Vec::new(),
+            candidate_options: Vec::new(),
+        });
+        capture.local_evidence = Some(CapturedLocalEvidence {
+            as_of_unix_ms: wall_clock_ms(),
+            active_snoozes: Vec::new(),
+            loaded_references: Vec::new(),
+            scoring_profile: CapturedScoringProfile {
+                gate_threshold: effective.gate(),
+                fit_threshold: effective.fits(),
+                w_fit: effective.w_fit(),
+                w_prior: effective.w_prior(),
+                w_phase: effective.w_phase(),
+                top_k: effective.top() as usize,
+                shortlist_m: Some(effective.shortlist() as usize),
+            },
+        });
+    }
+
     let current_snapshot_id = crate::roster::evidence::snapshot_id(&roster);
     if let Some(cursor) = &args.cursor
         && cursor.snapshot_id != current_snapshot_id

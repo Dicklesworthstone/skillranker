@@ -4,6 +4,8 @@
 //! only through the separate opt-in evidence file, is redacted before indexing,
 //! and is never recovered from event IDs or written to persistent storage.
 
+pub mod replay;
+
 use super::{
     ExperimentError, GapObservationInput, analyze_coverage_gaps, validate_gap_observations,
 };

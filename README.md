@@ -1902,6 +1902,42 @@ session's exclusions, loaded skills, or snoozes. No roster is discovered unless
 `--roster` is explicitly supplied. Both JSON and table reports remain bounded to
 2 MiB. Analysis uses no provider and writes no retained text or skill files.
 
+### Analyze saved ranking cases directly
+
+Private cases already exported with `sr rank --save-case FILE` can supply both
+observations and excerpts, without preparing separate JSON manifests:
+
+```bash
+sr gaps --replay-case case-a.json --replay-case case-b.json --json
+sr gaps --replay-case case-a.json --roster roster.json --table
+```
+
+Use `--replay-case` instead of `--input`, `--examples`, or `--dir`. Each case is
+read through the ordinary replay validator, including schema, distributions,
+frozen evidence digests, and owner-only file permissions (`0600` or `0400`).
+The batch is limited to 32 cases and 32 MiB total, with the usual 16 MiB per-case
+limit. It reads no ledger and makes no provider calls.
+
+Need comes from the recorded wide-stage gate score; fit is the maximum of all
+recorded rerank fit scores. Absent scores, context evidence, and phase remain
+unknown. A short displayed recommendation list cannot substitute for the full
+recorded fit measurements. Only the explicitly captured request text becomes an
+example; missing text is reported without reconstruction from a summary or skill
+body. Newly saved local retrieval failures retain that redacted request before
+the ranking pipeline exits.
+
+The seven-day expiry starts at the original local-evidence timestamp. Exporting
+an old case later does not renew its evidence. Full text is redacted before the
+4,096-scalar analysis bound, and any additional shortening is reported. Declared
+synthetic cases are counted separately and excluded from observed gap topics.
+
+`source.import` records case-to-event identities, declared origins, missing text,
+expiry, redactions, and truncation. A valid failure without an event identity may
+use its explicit case identity, labeled `case_id`; duplicate identities are
+rejected. These are supplied artifacts with consistency checks, not authenticated
+session records. The original files remain under your control; analysis neither
+changes them nor extends their retention.
+
 ## Evaluation, Sampling, And Risk Monitoring
 
 SkillRanker evaluates whether a recommendation helps under the user's current

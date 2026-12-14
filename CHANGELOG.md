@@ -4,6 +4,12 @@
 
 ### Added
 
+- `sr gaps --replay-case FILE` accepts repeated private saved cases and derives
+  gap observations from recorded stage measurements, with original capture-time
+  expiry, provenance, missing-evidence counts, and synthetic-case exclusion.
+  Batch reads preserve replay validation and enforce one aggregate byte budget.
+  Opt-in case capture now keeps the redacted request for local retrieval failures
+  that exit before the provider stages.
 - `sr gaps --examples FILE` connects suspected gap metadata to explicitly supplied,
   expiring request excerpts. Bounded local Quill lookup reports related examples,
   lexical clusters, unclustered cases, and optional current skill neighbors from

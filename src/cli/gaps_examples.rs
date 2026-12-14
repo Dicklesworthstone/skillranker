@@ -4,12 +4,16 @@ use super::{
     ConfigFiles, Failure, finish_invocation, invalid, rank_config_sources, read_bounded_eval_bytes,
     roster_manifest, timely, user_config_root,
 };
+use crate::experiments::gaps::replay::{
+    GapReplayAnalysisInput, GapReplayCollector, MAX_REPLAY_CASES, MAX_REPLAY_INPUT_BYTES,
+};
 use crate::experiments::gaps::{
     GapLexicalReport, GapNeighborSkill, GapTextEvidence, MAX_EVIDENCE_BYTES, analyze_gap_examples,
 };
 use crate::experiments::{ExperimentError, GapObservationInput};
 use crate::runtime::{EntryClock, ProcessInvocation};
 use clap::ArgMatches;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -33,17 +37,100 @@ fn analysis_failure(error: ExperimentError) -> Failure {
     }
 }
 
+fn sample_time() -> Result<u64, Failure> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+        .ok_or_else(|| invalid("The current time cannot validate gap example retention"))
+}
+
+pub(super) struct ReplayCases {
+    pub(super) input: GapReplayAnalysisInput,
+    now_unix_ms: u64,
+    bytes_read: usize,
+}
+
+impl ReplayCases {
+    pub(super) fn source(&self) -> Value {
+        json!({
+            "kind": "replay-cases",
+            "events_truncated": false,
+            "as_of_unix_ms": self.now_unix_ms,
+            "case_limit": MAX_REPLAY_CASES,
+            "input_byte_limit": MAX_REPLAY_INPUT_BYTES,
+            "bytes_read": self.bytes_read,
+            "import": self.input.coverage,
+        })
+    }
+}
+
+/// Stream private cases into bounded metadata and redacted excerpts. No case
+/// paths, skill bodies, frozen prompts, or ambient ledger data enter the report.
+pub(super) fn load_replay_cases(
+    clock: &EntryClock,
+    matches: &ArgMatches,
+) -> Result<Option<ReplayCases>, Failure> {
+    let Some(paths) = matches.get_many::<String>("replay-case") else {
+        return Ok(None);
+    };
+    if paths.len() > MAX_REPLAY_CASES {
+        return Err((
+            7,
+            "malformed-input",
+            "Gap analysis accepts at most 32 replay cases".into(),
+        ));
+    }
+    timely(clock)?;
+    let now_unix_ms = sample_time()?;
+    let mut collector = GapReplayCollector::new(now_unix_ms);
+    let mut bytes_read = 0usize;
+    for path in paths {
+        timely(clock)?;
+        let (case, size) = crate::replay::ReplayCase::load_from_file_with_budget(
+            Path::new(path),
+            MAX_REPLAY_INPUT_BYTES.saturating_sub(bytes_read),
+        )
+        .map_err(|error| {
+            let kind = error.kind();
+            (
+                kind.exit_code() as u8,
+                kind.as_str(),
+                "Cannot import a replay case: require a valid owner-only regular file within the case and aggregate byte limits".into(),
+            )
+        })?;
+        timely(clock)?;
+        bytes_read += size;
+        collector.push(&case).map_err(analysis_failure)?;
+        // Drop the full case before loading another: only projected evidence
+        // remains, including when the case is expired, synthetic, or incomplete.
+    }
+    timely(clock)?;
+    Ok(Some(ReplayCases {
+        input: collector.finish(),
+        now_unix_ms,
+        bytes_read,
+    }))
+}
+
 pub(super) fn analyze(
     clock: &EntryClock,
     matches: &ArgMatches,
     observations: &[GapObservationInput],
+    replay: Option<&ReplayCases>,
 ) -> Result<Option<GapLexicalReport>, Failure> {
-    let Some(path) = matches.get_one::<String>("examples") else {
-        return Ok(None);
+    let file_evidence;
+    let (evidence, now_unix_ms) = if let Some(replay) = replay {
+        (&replay.input.evidence, replay.now_unix_ms)
+    } else {
+        let Some(path) = matches.get_one::<String>("examples") else {
+            return Ok(None);
+        };
+        timely(clock)?;
+        let bytes = read_bounded_eval_bytes(path, "gap examples", MAX_EVIDENCE_BYTES)?;
+        file_evidence = GapTextEvidence::from_json_bytes(&bytes).map_err(analysis_failure)?;
+        (&file_evidence, sample_time()?)
     };
-    timely(clock)?;
-    let bytes = read_bounded_eval_bytes(path, "gap examples", MAX_EVIDENCE_BYTES)?;
-    let evidence = GapTextEvidence::from_json_bytes(&bytes).map_err(analysis_failure)?;
     timely(clock)?;
 
     // Only an explicitly selected manifest enables candidate lookup. Reuse
@@ -79,11 +166,6 @@ pub(super) fn analyze(
         None => Vec::new(),
     };
     timely(clock)?;
-    let now_unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
-        .ok_or_else(|| invalid("The current time cannot validate gap example retention"))?;
     let invocation = ProcessInvocation::from_clock(*clock)
         .map_err(|_| (6, "timeout", "Local analysis runtime unavailable".into()))?;
     let result = invocation
@@ -97,12 +179,39 @@ pub(super) fn analyze(
                     clock,
                     now_unix_ms,
                     observations,
-                    &evidence,
+                    evidence,
                     &skills,
                 ))
                 .map_err(analysis_failure)
         });
     finish_invocation(invocation, result).map(Some)
+}
+
+pub(super) fn append_replay_table(out: &mut String, replay: &ReplayCases) {
+    use crate::output::table::sanitize_terminal_text as safe;
+    let coverage = &replay.input.coverage;
+    out.push_str(&format!(
+        "Saved cases: supplied={} imported={} synthetic_excluded={} missing_text={} expired={} excerpt_truncations={} bytes={}\n",
+        coverage.supplied_cases,
+        coverage.imported_cases,
+        coverage.synthetic_cases_excluded,
+        coverage.missing_text_cases,
+        coverage.expired_cases,
+        coverage.truncated_excerpts,
+        replay.bytes_read,
+    ));
+    for case in &coverage.cases {
+        out.push_str(&format!(
+            "  Case {}: observation={} identity={} origin={} text_present={} text_expired={}\n",
+            safe(&case.case_id),
+            safe(&case.event_id),
+            safe(&case.identity_source),
+            safe(&case.evidence_origin),
+            case.text_present,
+            case.text_expired,
+        ));
+    }
+    out.push_str(&format!("{}\n", safe(&coverage.notice)));
 }
 
 pub(super) fn append_table(out: &mut String, report: &GapLexicalReport) -> Result<(), Failure> {

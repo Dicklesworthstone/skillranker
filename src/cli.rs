@@ -17,7 +17,7 @@ mod eval_rosters;
 mod gaps_examples;
 mod roster_manifest;
 
-const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME [--history-base FILE ...] | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--exclude-skill NAME_OR_ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--harness NAME] [--roster FILE] [--json] [--limit N] [--cursor TOKEN]\n       sr roster [--harness NAME] [--roster FILE] (--snapshot FILE | --diff FILE)\n       sr roster --export-manifest FILE --harness NAME [--include-skill NAME ...]\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S] | --sample-manifest FILE] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--complete-stages] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --compare-policy FILE [--sample-manifest FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--calibration-thresholds-only] [--min-split-cases N] [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME [--history-base FILE ...] | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--examples FILE [--roster FILE]] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr tui --live (--context FILE | --transcript FILE --harness NAME [--history-base FILE ...]) [--offline | --allow-network] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
+const HELP: &str = "SkillRanker — provider-backed skill ranking\n\nUsage: sr [rank] [--context FILE | --transcript FILE --harness NAME [--history-base FILE ...] | --session PATH | --latest]\n                 [--roster FILE] [--require-skill ID] [--exclude-skill NAME_OR_ID] [--dry-run [--shortlist-ids ID,...]]\n                 [--offline | --allow-network] [--json | --table]\n                 [--top N] [--shortlist M] [--gate FLOAT] [--fits FLOAT]\n                 [--explain] [--why-not ID] [--cursor TOKEN] [--no-tools] [--no-cache]\n                 [--save-case FILE]\n       sr doctor [--json | --table] [--offline | --allow-network]\n       sr doctor --config [--json | --table] [--top N] [--shortlist N]\n       sr doctor --descriptions [--roster FILE] [--json | --table]\n       sr roster [--harness NAME] [--roster FILE] [--json] [--limit N] [--cursor TOKEN]\n       sr roster [--harness NAME] [--roster FILE] (--snapshot FILE | --diff FILE)\n       sr roster --export-manifest FILE --harness NAME [--include-skill NAME ...]\n       sr capabilities [--json]\n       sr demo --case <useful|none|explicit|unavailable> [--json | --table]\n       sr replay FILE [--policy FILE] [--compare-policy FILE] [--json | --table]\n       sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S] | --sample-manifest FILE] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--complete-stages] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --compare-policy FILE [--sample-manifest FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--calibration-thresholds-only] [--min-split-cases N] [--json | --table]\n       sr calibrate (--evaluation FILE | --rollback REVISION | --monitor FILE) [--apply] [--dir DIR] [--json | --table]\n       sr feedback <EVENT_ID> --skill ID [--instead ID] [--verdict <useful|not-useful|unknown>] [--reason CODE] [--provenance TEXT] [--expected-version GEN] [--dir DIR] [--json]\n       sr budget [--max-attempts N --window 1h [--apply]] [--json]\n       sr snooze <EVENT_ID> (--skill ID --for DURATION | --all --for DURATION | --clear) [--apply] [--dir DIR] [--json]\n       sr ledger <init|migrate|status|prune|clear> [--before TIME] [--apply] [--json]\n       sr observe [--context FILE | --transcript FILE --harness NAME [--history-base FILE ...] | --session PATH] [--branch NAME] [--roster FILE] [--dir DIR] [--json]\n       sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n       sr gaps [--dir DIR] [--input FILE] [--examples FILE [--roster FILE]] [--json | --table]\n       sr gaps --replay-case FILE [--replay-case FILE ...] [--roster FILE] [--json | --table]\n       sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr tui --live (--context FILE | --transcript FILE --harness NAME [--history-base FILE ...]) [--offline | --allow-network] [--json]\n       sr hook <claude> [--shadow] [--offline | --allow-network] [--dir DIR]\n       sr install-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr uninstall-hook <claude> [--settings-file FILE] [--binary-path PATH] [--timeout-secs N] [--apply]\n       sr --help | --version\n\nRank the next step of an agent session using the configured provider.\nTypeSafe is the default; Cloudflare-hosted TypeSafe Jev can be selected with SR_PROVIDER=cloudflare, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_API_TOKEN. Network consent (--allow-network) is still required.\n";
 
 const EVAL_HELP: &str = "sr eval --dataset FILE [--allow-network] [--max-runtime-ms MS] [--timeout-ms MS] [--policy FILE] [--compare-policy FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE [--sample-size N [--seed S] | --sample-manifest FILE] [--online --allow-network --max-requests N [--max-runtime-ms MS] [--roster FILE] [--complete-stages] [--save-replay-evidence FILE] [--description-overlay FILE | --ranking-experiment multiview|passages] [--robustness [--decoy-roster FILE] [--lookalike-roster FILE] [--hostile-roster FILE]]] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --compare-policy FILE [--sample-manifest FILE] [--explain] [--json | --table]\n       sr eval --dataset FRAME --labels FILE --replay-evidence FILE --calibration-output FILE [--calibration-thresholds-only] [--min-split-cases N] [--json | --table]\n\nEvaluate recorded or synthetic replay batches against local or comparison policies with bounded runtime and explicit accounting.\nWith --labels, score a labeled case frame against independent judgments, optionally over a stratified sample frozen before labels are joined.\nWith --sample-manifest FILE, reuse the ordered sample from an earlier JSON report or its sample_manifest object after checking the frame and seed. A rerun makes no new draw.\nWith --description-overlay FILE, compare digest-bound description edits against untouched files on the same judged cases, using fresh requests and the shared budget. Requires --online --allow-network --max-requests; no source files or production defaults are changed.\nWith --ranking-experiment multiview|passages, pair the default policy with bounded multi-view overflow retrieval or heading-selected rerank body excerpts. Requires --online --allow-network --max-requests. Failed attempts remain in the fixed judged cohort; incomplete pairs have no full-cohort loss delta. This evaluates one intervention without promoting it.\nWith --complete-stages, measure rerank even below the production gate within the same request and runtime caps. Production low-need decisions still abstain; incomplete measurements are reported separately. Requires --labels --online --max-requests and trusted network authorization.\nWith --save-replay-evidence FILE, retain canonical primary live cases as private frozen replay JSONL at a new path. This opt-in export contains redacted request and skill prose; the report identifies missing evidence and the archive digest. Variants are excluded.\nWith --replay-evidence and --calibration-output, join independently judged labels to frozen replay evidence and publish a private schema-4 calibration artifact. The destination must not exist. Preparation uses no provider, applies no policy, and does not evaluate holdout quality; preview the artifact with sr calibrate --evaluation FILE.\nWith --calibration-thresholds-only, prepare only gate and fit threshold tuning from a pre-adjudicated benchmark. Captured weights and existing priors stay fixed; no labels become new prior training. The default export still requires every training judgment to follow its captured case.\nWith --labels, --replay-evidence and --compare-policy, score a local policy against the observed baseline on the original live frame, offline. With --sample-manifest, reproduce the frozen sample on the original frame and compare its selected primary cases. Uncaptured or unmeasurable pairs retain bounds for the selected cohort.\n";
 
@@ -25,7 +25,7 @@ const CALIBRATE_HELP: &str = "sr calibrate --evaluation FILE [--apply] [--dir DI
 
 const STATS_HELP: &str = "sr stats [--since DURATION] [--by-skill] [--dir DIR] [--json | --table]\n\nReport observation and operational metrics across honest cohorts (evaluations, suggestions, abstentions, latency, loads, judgments, tokens, and cost).\n";
 
-const GAPS_HELP: &str = "sr gaps [--dir DIR] [--input FILE] [--examples FILE [--roster FILE]] [--json | --table]\n\nReport suspected coverage or retrieval gaps from retained evidence. High-need/low-fit signals require measured estimates and complete context; unknown context and prospective proposals are reported separately.\nWith --examples FILE, analyze explicitly supplied excerpts with a retention window of at most seven days using local Quill neighbors and lexical clusters. Optional --roster FILE inspects only that authorized inventory for nearby skills. Reports include missing, expired, excluded and unclustered evidence; no provider calls, text retention or skill changes occur.\n";
+const GAPS_HELP: &str = "sr gaps [--dir DIR] [--input FILE] [--examples FILE [--roster FILE]] [--json | --table]\n       sr gaps --replay-case FILE [--replay-case FILE ...] [--roster FILE] [--json | --table]\n\nReport suspected coverage or retrieval gaps from retained evidence. High-need/low-fit signals require measured estimates and complete context; unknown context and prospective proposals are reported separately.\nWith --examples FILE, analyze explicitly supplied excerpts with a retention window of at most seven days using local Quill neighbors and lexical clusters. Optional --roster FILE inspects only that authorized inventory for nearby skills. Reports include missing, expired, excluded and unclustered evidence; no provider calls, text retention or skill changes occur.\nWith --replay-case FILE (repeatable), derive observations and excerpts from private saved cases instead of --input/--examples or the ledger. At most 32 cases and 32 MiB total are read; original capture time controls the seven-day expiry. Missing measurements remain unknown.\n";
 
 const TUI_HELP: &str = "sr tui [--dir DIR] [--event EVENT_ID] [--keys KEYS] [--rows N] [--json]\n       sr tui --live (--context FILE | --transcript FILE --harness NAME [--history-base FILE ...]) [--roster FILE] [--require-skill ID] [--exclude-skill NAME_OR_ID] [--offline | --allow-network] [--no-cache] [--no-ledger] [--no-persist] [--timeout-ms MS] [--rows N] [--json]\n\nInspect retained historical rankings, or explicitly rank one session file with --live. Live mode uses the ordinary provider and trusted network-consent gates, pins the selected session and branch, and requires optional --features tui support with its own controlling terminal. Live r/watch refreshes have fresh bounded deadlines and starts at least five seconds apart. Number keys revalidate the exact current local target without another provider call; no skill is executed. Historical selection remains non-actionable. Keys: 1-5 select, r refresh, w watch, e evidence, q/Escape quit. --keys is historical-only. Terminal output and machine-readable stdout remain separate.\n";
 
@@ -1256,6 +1256,11 @@ fn command() -> Command {
         .subcommand(
             Command::new("gaps")
                 .disable_help_flag(true)
+                .group(
+                    clap::ArgGroup::new("gap-text")
+                        .args(["examples", "replay-case"])
+                        .multiple(false),
+                )
                 .arg(
                     Arg::new("help")
                         .long("help")
@@ -1284,10 +1289,18 @@ fn command() -> Command {
                         .action(ArgAction::Set),
                 )
                 .arg(
+                    Arg::new("replay-case")
+                        .long("replay-case")
+                        .value_name("FILE")
+                        .conflicts_with_all(["input", "dir", "examples"])
+                        .help("Inspect a private saved replay case; repeat for up to 32 cases")
+                        .action(ArgAction::Append),
+                )
+                .arg(
                     Arg::new("roster")
                         .long("roster")
                         .value_name("FILE")
-                        .requires("examples")
+                        .requires("gap-text")
                         .help("Authorized roster manifest for nearby-skill diagnostics")
                         .action(ArgAction::Set),
                 )
@@ -1925,11 +1938,17 @@ fn gaps_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<String
         GapObservationInput, analyze_coverage_gaps, validate_gap_observations,
     };
     timely(clock)?;
+    let replay_cases = gaps_examples::load_replay_cases(clock, matches)?;
     let (events, source, proposals): (Vec<GapObservationInput>, Value, Value) = if let Some(
-        input_str,
-    ) =
-        matches.get_one::<String>("input")
+        replay,
+    ) = &replay_cases
     {
+        (
+            replay.input.observations.clone(),
+            replay.source(),
+            json!([]),
+        )
+    } else if let Some(input_str) = matches.get_one::<String>("input") {
         let bytes = read_bounded_eval_bytes(
             input_str,
             "gap observations",
@@ -2059,7 +2078,7 @@ fn gaps_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<String
         }
     })?;
     let report = analyze_coverage_gaps(&events);
-    let example_analysis = gaps_examples::analyze(clock, matches, &events)?;
+    let example_analysis = gaps_examples::analyze(clock, matches, &events, replay_cases.as_ref())?;
     let json_output =
         matches.get_flag("json") || (!matches.get_flag("table") && !io::stdout().is_terminal());
     if json_output {
@@ -2102,6 +2121,9 @@ fn gaps_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<String
         report.suspected_gap_events,
         report.clusters.len(),
     );
+    if let Some(replay) = &replay_cases {
+        gaps_examples::append_replay_table(&mut out, replay);
+    }
     for cluster in &report.clusters {
         out.push_str(&format!(
             "  {}\tphase={}\tevents={}\tcontext_unknown={}\texamples={:?}\n",
