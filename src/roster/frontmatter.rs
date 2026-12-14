@@ -266,13 +266,14 @@ fn extract_frontmatter(content: &str) -> Result<(Option<&str>, &str), Frontmatte
         ""
     };
 
-    // Find closing delimiter `---` or `...` on its own line
+    // Delimiters start in column zero. An indented marker is scalar content,
+    // and closing there would move later permission fields into the body.
     let mut offset = 0;
     let mut found_end = None;
 
     for line in fm_start.lines() {
         let line_len = line.len();
-        let trimmed = line.trim();
+        let trimmed = line.trim_end();
         if trimmed == "---" || trimmed == "..." {
             found_end = Some(offset);
             break;
@@ -394,7 +395,7 @@ fn uses_anchor_or_alias(yaml: &str) -> bool {
             Some(item) if item.is_empty() || item.starts_with(' ') => item.trim_start(),
             _ => text,
         };
-        let value = body.split_once(':').map_or(body, |(_, value)| value);
+        let value = mapping_entry(body).map_or(body, |(_, value)| value);
         if value_starts_node(value) || node_start(body) {
             return true;
         }
@@ -403,6 +404,34 @@ fn uses_anchor_or_alias(yaml: &str) -> bool {
         }
     }
     false
+}
+
+/// YAML permits a common indentation for the entire root mapping. Establish
+/// it from the first entry, leaving relative indentation intact for multiline
+/// values, sequences and nested metadata. Never silently skip the root keys.
+fn mapping_lines(yaml: &str) -> Result<Vec<&str>, FrontmatterError> {
+    let mut lines: Vec<_> = yaml.lines().collect();
+    let Some(&first) = lines.iter().find(|line| {
+        let text = line.trim_start();
+        !text.is_empty() && !text.starts_with('#')
+    }) else {
+        return Ok(lines);
+    };
+    let indent = &first[..first.len() - first.trim_start_matches(' ').len()];
+    for line in &mut lines {
+        let text = line.trim_start();
+        if let Some(relative) = line.strip_prefix(indent) {
+            *line = relative;
+        } else if text.is_empty() || text.starts_with('#') {
+            *line = text;
+        } else {
+            return Err(FrontmatterError::InvalidYamlSyntax);
+        }
+        if line.starts_with('\t') && !text.is_empty() && !text.starts_with('#') {
+            return Err(FrontmatterError::InvalidYamlSyntax);
+        }
+    }
+    Ok(lines)
 }
 
 fn parse_yaml_frontmatter(yaml: &str) -> Result<FrontmatterFields, FrontmatterError> {
@@ -417,7 +446,7 @@ fn parse_yaml_frontmatter(yaml: &str) -> Result<FrontmatterFields, FrontmatterEr
     // contents carry no metadata, but YAML forbids duplicate keys at every level.
     let mut nested = NestedMappings::default();
 
-    let lines: Vec<&str> = yaml.lines().collect();
+    let lines = mapping_lines(yaml)?;
     let mut idx = 0;
 
     while idx < lines.len() {
@@ -433,14 +462,18 @@ fn parse_yaml_frontmatter(yaml: &str) -> Result<FrontmatterFields, FrontmatterEr
         // Anything indented, or a zero-indented sequence item, belongs to the
         // previous top-level key's value.
         if line.starts_with([' ', '\t']) || is_sequence_item(trimmed) {
+            if seen_keys.is_empty() {
+                return Err(FrontmatterError::InvalidYamlSyntax);
+            }
             nested.track(line.len() - line.trim_start().len(), trimmed)?;
             idx += 1;
             continue;
         }
         nested = NestedMappings::default();
 
-        let colon_pos = line.find(':').ok_or(FrontmatterError::InvalidYamlSyntax)?;
-        let key = line[..colon_pos].trim().to_ascii_lowercase();
+        let (key, value_after_colon) =
+            mapping_entry(line).ok_or(FrontmatterError::InvalidYamlSyntax)?;
+        let key = key.to_ascii_lowercase();
         // Accepted spellings share one field identity. Checking only the raw
         // key would let an alias overwrite an earlier invocation restriction.
         let key = match key.as_str() {
@@ -452,8 +485,6 @@ fn parse_yaml_frontmatter(yaml: &str) -> Result<FrontmatterFields, FrontmatterEr
             "phase" => "phases",
             other => other,
         };
-        let value_after_colon = line[colon_pos + 1..].trim();
-
         if !seen_keys.insert(key.to_owned()) {
             return Err(FrontmatterError::DuplicateKey);
         }
@@ -541,7 +572,7 @@ fn parse_string_field(
             .iter()
             .map(|line| line.trim())
             .find(|text| !text.is_empty() && !text.starts_with('#'));
-        if following.is_some_and(|text| is_sequence_item(text) || mapping_key(text).is_some()) {
+        if following.is_some_and(|text| is_sequence_item(text) || mapping_entry(text).is_some()) {
             return Err(FrontmatterError::InvalidYamlSyntax);
         }
         let (source, next_line_idx) = fold_continuation("", lines, next_line_idx);
@@ -784,23 +815,24 @@ fn is_sequence_item(text: &str) -> bool {
     text == "-" || text.starts_with("- ") || text.starts_with("-\t")
 }
 
-/// The key of a block mapping entry, meaning a key followed by `:` and then
-/// whitespace or the end of the line, decoded if it is quoted.
-fn mapping_key(text: &str) -> Option<String> {
-    if text.starts_with(['#', '[', '{', '|', '>', '&', '*', '!']) {
+/// Decode a block mapping key before checking field aliases or duplicates.
+/// A colon inside a quoted key cannot introduce its value.
+fn mapping_entry(text: &str) -> Option<(String, &str)> {
+    if text.starts_with(['#', '[', '{', '|', '>', '&', '*', '!', '?']) {
         return None;
     }
     let is_separator = |rest: &str| {
         rest.strip_prefix(':')
             .is_some_and(|after| after.is_empty() || after.starts_with([' ', '\t']))
     };
-    if let Some((key, rest)) = split_quoted(text).ok().flatten() {
-        return is_separator(rest.trim_start()).then_some(key);
+    if let Some((key, rest)) = split_quoted(text).ok()? {
+        let rest = rest.trim_start();
+        return is_separator(rest).then(|| (key, rest[1..].trim()));
     }
-    let text = strip_comment(text);
-    text.char_indices()
-        .find(|&(at, c)| c == ':' && is_separator(&text[at..]))
-        .map(|(at, _)| text[..at].trim_end().to_owned())
+    let (at, _) = strip_comment(text)
+        .char_indices()
+        .find(|&(at, c)| c == ':' && is_separator(&text[at..]))?;
+    (at != 0).then(|| (text[..at].trim_end().to_owned(), text[at + 1..].trim()))
 }
 
 /// Duplicate-key tracking for the block mappings beneath one top-level key.
@@ -831,7 +863,7 @@ impl NestedMappings {
             }
             _ => (indent, text),
         };
-        let Some(key) = mapping_key(entry) else {
+        let Some((key, value)) = mapping_entry(entry) else {
             return Ok(());
         };
         self.scopes.retain(|&(scope, _)| scope <= column);
@@ -848,10 +880,6 @@ impl NestedMappings {
                 self.scopes.push((column, HashSet::from([key])));
             }
         }
-        let value = entry
-            .split_once(':')
-            .map_or("", |(_, value)| value)
-            .trim_start();
         if value.starts_with(['|', '>']) {
             self.block_parent = Some(column);
         }

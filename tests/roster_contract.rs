@@ -193,6 +193,82 @@ fn frontmatter(yaml: &str) -> Result<ParsedSkillMetadata, FrontmatterError> {
 }
 
 #[test]
+fn indented_markers_cannot_end_frontmatter_before_restrictions() {
+    for (style, expected) in [
+        ("|", "Deploy\n---\n...\nsafely"),
+        (">", "Deploy --- ... safely"),
+    ] {
+        let yaml = format!(
+            "description: {style}\r\n  Deploy\r\n  ---\r\n  ...\r\n  safely\r\ndisable-model-invocation: true\r\n"
+        );
+        let doc = format!("\u{feff}---\r\n{yaml}...  \r\nOnly body text.\r\n");
+        let parsed = parse_skill_metadata(doc.as_bytes()).unwrap();
+        assert_eq!(parsed.description, expected);
+        assert_eq!(parsed.frontmatter_bytes, yaml.len());
+        assert_eq!(parsed.body_full.as_str(), "Only body text.\r\n");
+        assert!(!parsed.agent_invocable);
+        assert!(parsed.user_invocable);
+    }
+    assert_eq!(
+        parse_skill_metadata(b"---\ndescription: |\n  ---\n").unwrap_err(),
+        FrontmatterError::UnclosedFrontmatter
+    );
+    let large = format!(
+        "description: |\n  ...\n  {}",
+        "x".repeat(MAX_FRONTMATTER_BYTES)
+    );
+    assert!(matches!(
+        frontmatter(&large),
+        Err(FrontmatterError::FrontmatterTooLarge(_))
+    ));
+}
+
+#[test]
+fn quoted_and_indented_root_keys_keep_their_semantic_identity() {
+    let parsed = frontmatter(
+        r#"# root comment
+  'description': "plain
+    user-invocable: true"
+  "custom: key": |
+    *markdown*
+    disable-model-invocation: false
+  metadata:
+    'user-invocable': true
+  "disable\u002dmodel-invocation": true # manual
+  'user_invocable' : false
+  'usage_kind': reference
+  'context': fork"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.description, "plain user-invocable: true");
+    assert!(!parsed.agent_invocable);
+    assert!(!parsed.user_invocable);
+    assert_eq!(parsed.usage_kind, UsageKind::Reference);
+    assert!(parsed.forked_context);
+
+    for yaml in [
+        "disable-model-invocation: false\n'DISABLE_MODEL_INVOCATION': true",
+        "\"user\\u005finvocable\": false\nuser-invocable: true",
+        "  'name': one\n  name: two",
+    ] {
+        assert_eq!(
+            frontmatter(yaml).unwrap_err(),
+            FrontmatterError::DuplicateKey
+        );
+    }
+    for yaml in [
+        "  name: deploy\ndisable-model-invocation: true",
+        "\tuser-invocable: false",
+        "'user-invocable' trailing: false",
+        "\"disable-model-invocation: true",
+    ] {
+        let err = frontmatter(&format!("{yaml}\ncustom: {CANARY}")).unwrap_err();
+        assert_eq!(err, FrontmatterError::InvalidYamlSyntax);
+        assert_canary_not_leaked(&format!("{err:?} {err}"));
+    }
+}
+
+#[test]
 fn scalars_are_decoded_as_yaml_reads_them() {
     // A trailing comment is not part of a quoted or plain value, and must not
     // turn a valid skill into an excluded "unclosed quote".
@@ -411,6 +487,109 @@ fn wide_and_body_excerpt_scalar_truncation() {
     assert_eq!(parsed.description.len(), 300);
     assert_eq!(parsed.description_short.as_str().chars().count(), 160);
     assert_eq!(parsed.body_excerpt.as_str().chars().count(), 700);
+}
+
+#[test]
+fn rank_respects_frontmatter_when_discovering_and_importing_skills() {
+    use serde_json::{Value, json};
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::process::Command;
+
+    let root = fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!(
+            "sr-frontmatter-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let workspace = root.join("workspace");
+    for dir in ["home", "config", "cache", "data"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    let mut records = Vec::new();
+    for (name, yaml) in [
+        (
+            "allowed",
+            "description: Review deployment changes.\n'user-invocable': false",
+        ),
+        (
+            "manual",
+            "description: |\n  Private manual text.\n  ---\n  Review changes.\ndisable-model-invocation: true",
+        ),
+        (
+            "blocked",
+            "  description: Private blocked text.\n  'disable_model_invocation': true\n  \"user-invocable\": false",
+        ),
+    ] {
+        let dir = workspace.join(".claude/skills").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), format!("---\n{yaml}\n---\nBody.\n")).unwrap();
+        records.push(json!({"source": "claude_code.project", "path": format!("{name}/SKILL.md")}));
+    }
+    let context = json!({
+        "schema_version": 1, "harness": "claude_code", "producer_id": "frontmatter-test",
+        "workspace_root": workspace, "session_id": "session-1",
+        "agent_id": null, "branch_id": null, "context_epoch": null,
+        "current_request": {"event_id": "request-1", "text": "Review this deployment.",
+            "attachments_omitted": false, "essential_attachment_missing": false},
+        "events": [], "explicit_skill_references": [], "supplied_loads": []
+    });
+    let roster = json!({
+        "schema": "sr.roster.v1", "harness": "claude_code",
+        "mode": "authorized_files", "skills": records
+    });
+    fs::write(workspace.join("context.json"), context.to_string()).unwrap();
+    fs::write(workspace.join("roster.json"), roster.to_string()).unwrap();
+
+    for source in [&[][..], &["--roster", "roster.json"]] {
+        let run = |args: &[&str], expected: i32| -> Value {
+            let output = Command::new(env!("CARGO_BIN_EXE_sr"))
+                .env_clear()
+                .env("HOME", root.join("home"))
+                .env("XDG_CONFIG_HOME", root.join("config"))
+                .env("XDG_DATA_HOME", root.join("data"))
+                .env("XDG_CACHE_HOME", root.join("cache"))
+                .current_dir(&workspace)
+                .args([
+                    "rank",
+                    "--context",
+                    "context.json",
+                    "--json",
+                    "--timeout-ms",
+                    "10000",
+                ])
+                .args(source)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(expected), "{output:?}");
+            serde_json::from_slice(&output.stdout).unwrap()
+        };
+        let preview = run(&["--dry-run"], 0);
+        let wide = &preview["provider_request"]["stages"][0];
+        assert_eq!(wide["candidates"], 1, "{preview}");
+        let request = wide["request"].as_str().unwrap();
+        assert!(request.contains("Review deployment changes."), "{wide}");
+        assert!(!request.contains("Private"), "{wide}");
+
+        let explicit = |name: &str, code| {
+            run(
+                &["--offline", "--no-persist", "--require-skill", name],
+                code,
+            )
+        };
+        let manual = explicit("manual", 0);
+        assert_eq!(manual["skills"][0]["invocation_kind"], "manual-only");
+        assert!(manual["skills"][0]["path"].is_null());
+        let blocked = explicit("blocked", 5);
+        assert_eq!(blocked["unresolved"][0]["reason"], "restricted");
+        assert_eq!(blocked["usage"]["http_attempts"], 0);
+    }
 }
 
 // -----------------------------------------------------------------------------
