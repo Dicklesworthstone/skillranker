@@ -12,6 +12,7 @@ use super::{
     SkillRecord, Visibility, parse_skill_metadata,
 };
 use crate::authorized_read::{AuthorizedRoots, BoundedRead, FileIdentity};
+use crate::context::PrivateText;
 use crate::identity::{LogicalSkillKey, OptionId, SkillId, SourceId};
 use crate::limits::{
     DISCOVERY_FILES, DISCOVERY_PARSED_BYTES, LimitUnit, ResourceLimit, SKILL_FILE_BYTES,
@@ -118,6 +119,7 @@ impl SkillEntry {
             forked_context: metadata.forked_context,
             dynamic_content: metadata.dynamic_content,
             aliases: Vec::new(),
+            search_aliases: metadata.aliases.into_iter().map(PrivateText::new).collect(),
             description_full: metadata.description_full,
             description_short: metadata.description_short,
             body_excerpt: metadata.body_excerpt,
@@ -290,8 +292,6 @@ impl ResolvedRoster {
         cx: &Cx,
         clock: &EntryClock,
     ) -> Result<Self, ResolutionError> {
-        use crate::context::PrivateText;
-
         let mut roster = Self::resolve(entries, partial, cx, clock)?;
         let settings = plan.claude_settings();
         if settings.is_empty() {
@@ -326,6 +326,7 @@ impl ResolvedRoster {
             record.body_excerpt = PrivateText::new("");
             record.body_window = PrivateText::new("");
             record.body_full = PrivateText::new("");
+            record.search_aliases.clear();
             record.tags.clear();
             record.phases.clear();
             skill.prose_withheld = true;

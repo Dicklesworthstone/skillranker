@@ -64,7 +64,7 @@ pub struct ParsedSkillMetadata {
     pub user_invocable: bool,
     /// Usage kind (Reference, Workflow, Unknown).
     pub usage_kind: UsageKind,
-    /// Callable or legacy aliases.
+    /// Names for lexical retrieval; metadata alone does not establish callability.
     pub aliases: Vec<String>,
     /// Associated topic tags.
     pub tags: Vec<PrivateText>,

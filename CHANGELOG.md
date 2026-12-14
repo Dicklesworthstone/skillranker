@@ -120,6 +120,10 @@
 
 ### Fixed
 
+- Overflow retrieval retains and indexes frontmatter aliases, allowing a skill
+  to enter a large-roster candidate set when the request uses its metadata alias.
+  Search aliases remain separate from authorized callable names and exact skill
+  resolution, stay within the shared indexing bounds, and remain private in debug output.
 - Legacy combined tool messages retain validated diagnostics through overflow
   retrieval. Conflicting call IDs now carry unknown status into provider context,
   including mixed legacy and dedicated records, while raw message copies remain

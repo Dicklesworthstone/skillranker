@@ -131,6 +131,69 @@ fn actual_claude_roots_resolve_personal_winner_and_directory_invocation() {
 }
 
 #[test]
+fn metadata_aliases_preserve_search_text_without_authorizing_explicit_requests() {
+    use skillranker::roster::{
+        ExplicitResolutionRequest, ExplicitResolutionResult, UnresolvedReason,
+        resolve_explicit_requirements,
+    };
+
+    let root = tree();
+    write(
+        &root,
+        "skill.md",
+        "---\nname: Astronomy\ndescription: neutral\naliases: [supernova, 'release train']\n---\nbody",
+    );
+    let (clock, runtime, cx) = invocation();
+    let roster = ResolvedRoster::resolve(
+        vec![entry(
+            &root,
+            "skill.md",
+            "observatory",
+            "fixture",
+            Some(1),
+            ALLOW,
+        )],
+        false,
+        &cx,
+        &clock,
+    )
+    .unwrap();
+    let record = roster.skills()[0].record();
+    assert_eq!(
+        record
+            .search_aliases
+            .iter()
+            .map(|alias| alias.as_str())
+            .collect::<Vec<_>>(),
+        ["supernova", "release train"]
+    );
+    assert!(record.aliases.is_empty());
+    assert_eq!(roster.skills()[0].bindings().len(), 1);
+    assert_eq!(roster.exact_name("supernova"), ExactResolution::Missing);
+    assert_eq!(roster.exact_name("release train"), ExactResolution::Missing);
+    assert!(!format!("{record:?}").contains("supernova"));
+    for request in [
+        ExplicitResolutionRequest {
+            cli_required_skills: vec!["supernova".into()],
+            ..ExplicitResolutionRequest::default()
+        },
+        ExplicitResolutionRequest {
+            user_prompt: Some("Use skill: supernova".into()),
+            ..ExplicitResolutionRequest::default()
+        },
+    ] {
+        let ExplicitResolutionResult::Unavailable { unresolved } =
+            resolve_explicit_requirements(&request, &roster).unwrap()
+        else {
+            panic!("metadata cannot authorize an explicit invocation")
+        };
+        assert_eq!(unresolved.len(), 1);
+        assert_eq!(unresolved[0].reason, UnresolvedReason::Missing);
+    }
+    assert!(runtime.shutdown());
+}
+
+#[test]
 fn exact_file_selection_cannot_substitute_a_same_name_winner_or_display_name() {
     let root = tree();
     let home = tree();

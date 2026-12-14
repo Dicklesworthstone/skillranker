@@ -882,7 +882,7 @@ fn settings_fixture_skill(fixture: &Fixture, name: &str, flags: &str) -> PathBuf
         name,
         &format!(
             "---\nname: display-{name}\ndescription: Detail for {name} work.\n\
-             tags: [tag-{name}]\nphases: [phase-{name}]\n{flags}---\nBody for {name} work.\n"
+             aliases: [alias-{name}]\ntags: [tag-{name}]\nphases: [phase-{name}]\n{flags}---\nBody for {name} work.\n"
         ),
     )
 }
@@ -998,6 +998,7 @@ fn settings_apply_to_discovery_and_import_with_exact_explicit_and_metadata_resul
                         .contains("Detail for ordinary")
                 );
                 assert!(record.body_full.as_str().contains("Body for ordinary"));
+                assert_eq!(record.search_aliases[0].as_str(), "alias-ordinary");
                 assert_eq!(record.tags[0].as_str(), "tag-ordinary");
                 assert_eq!(record.phases[0].as_str(), "phase-ordinary");
             } else if matches!(name, "names-only" | "manual" | "blocked") {
@@ -1011,6 +1012,10 @@ fn settings_apply_to_discovery_and_import_with_exact_explicit_and_metadata_resul
                 ] {
                     assert!(field.as_str().is_empty(), "retained text for {name}");
                 }
+                assert!(
+                    record.search_aliases.is_empty(),
+                    "retained aliases for {name}"
+                );
                 assert!(record.tags.is_empty(), "retained tags for {name}");
                 assert!(record.phases.is_empty(), "retained phases for {name}");
             }
@@ -1053,6 +1058,7 @@ fn a_restriction_on_an_alias_applies_to_every_declared_name_of_the_same_file() {
         let record = roster.skills()[0].record();
         assert!(record.description_full.as_str().is_empty());
         assert!(record.body_full.as_str().is_empty());
+        assert!(record.search_aliases.is_empty());
         assert!(record.tags.is_empty());
     }
     assert!(runtime.shutdown());

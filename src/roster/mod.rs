@@ -205,7 +205,11 @@ pub struct SkillRecord {
     /// Rendered at invocation time, so equal source bytes do not prove equal
     /// rendered content.
     pub dynamic_content: bool,
+    /// Additional callable bindings established by the harness adapter.
     pub aliases: Vec<SkillAlias>,
+    /// Frontmatter names used only for local lexical search. These do not
+    /// establish callable bindings or resolve explicit skill references.
+    pub search_aliases: Vec<PrivateText>,
     pub description_full: PrivateText,
     pub description_short: PrivateText,
     pub body_excerpt: PrivateText,

@@ -1243,7 +1243,9 @@ or proven available references yields a local abstention.
 SkillRanker embeds Quill's in-memory index through `frankensearch-quill`, with
 default features disabled, the required `frankensearch-core` document types,
 bounded indexing/query work, and the caller's Asupersync context. Names and aliases
-are searchable titles; descriptions and tags are searchable content, rather than
+are searchable titles, including the `aliases` in skill frontmatter. Metadata
+aliases help a skill enter the candidate set; they do not create callable names
+or satisfy exact skill directives. Descriptions and tags are searchable content, rather than
 stored-only metadata. Documents enter in stable skill-ID order and are committed
 before querying. Cutoff ties follow the pinned document-ID mapping; re-sorting
 an already-truncated result cannot recover an omitted tied candidate.

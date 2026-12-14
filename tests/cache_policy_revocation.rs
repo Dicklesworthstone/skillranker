@@ -76,6 +76,7 @@ fn mock_skill_record(name: &str) -> SkillRecord {
         forked_context: false,
         dynamic_content: false,
         aliases: Vec::new(),
+        search_aliases: Vec::new(),
         description_full: PrivateText::new(format!("Description for {name}")),
         description_short: PrivateText::new(format!("Short {name}")),
         body_excerpt: PrivateText::new(format!("Body excerpt for {name}")),

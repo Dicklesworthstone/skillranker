@@ -395,8 +395,8 @@ fn preserves_terms(query: &Query, expected: &BTreeSet<&str>) -> bool {
 }
 
 /// Versioned mapping/selection policy, separate from the pinned engine version.
-pub const RETRIEVAL_VERSION: &str = "roster-quill-v1";
-pub const MULTIVIEW_RETRIEVAL_VERSION: &str = "roster-quill-multiview-rrf-v1";
+pub const RETRIEVAL_VERSION: &str = "roster-quill-v2";
+pub const MULTIVIEW_RETRIEVAL_VERSION: &str = "roster-quill-multiview-rrf-v2";
 pub const MULTIVIEW_RRF_K: f64 = 60.0;
 pub const RETRIEVAL_SCHEMA: &str = "quill-default-content-title-v1";
 pub const MAX_CANDIDATES: usize = 254;
@@ -753,6 +753,16 @@ async fn retrieve_with<'a>(
                             .map(|b| b.invocation.as_str()),
                     )
                     .chain(std::iter::once(skill.record.display_name.as_str()))
+                    // Metadata aliases describe search meaning, not invocation
+                    // authority. Keep all trusted callable names ahead of them
+                    // under the same title cap, and return the original binding.
+                    .chain(
+                        skill
+                            .record
+                            .search_aliases
+                            .iter()
+                            .map(|alias| alias.as_str()),
+                    )
                     .filter(|name| unique_names.insert(*name));
                 let (title, title_cut) = bounded_fields(names, TITLE_SCALARS);
                 let (description, description_cut) = bounded_fields(

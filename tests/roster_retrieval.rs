@@ -217,6 +217,184 @@ fn titles_aliases_and_tags_are_searchable_but_manual_only_aliases_are_not() {
     }
     assert!(runtime.shutdown());
 }
+
+#[test]
+fn metadata_aliases_reach_every_lexical_strategy_with_the_trusted_invocation() {
+    let root = tree();
+    let (clock, runtime, cx) = runtime();
+    let mut data = entries(&root, 255);
+    fs::write(
+        root.join("target.md"),
+        "---\nname: Telescope\ndescription: neutral\naliases: [supernova]\n---\nbody",
+    )
+    .unwrap();
+    data.push(entry(&root, "target.md", "observatory", true));
+    let roster = ResolvedRoster::resolve(data, false, &cx, &clock).unwrap();
+    for strategy in ["default", "multiview", "baseline"] {
+        let excluded = BTreeSet::new();
+        let input = query("supernova");
+        let selected = match strategy {
+            "default" => runtime.runtime().block_on(retrieve(
+                &roster,
+                &excluded,
+                input,
+                RetrievalBudget::default(),
+                &cx,
+                &clock,
+            )),
+            "multiview" => runtime.runtime().block_on(retrieve_multiview(
+                &roster,
+                &excluded,
+                input,
+                RetrievalBudget::default(),
+                &cx,
+                &clock,
+            )),
+            _ => runtime.runtime().block_on(retrieve_ranked(
+                &roster,
+                &excluded,
+                input,
+                RetrievalBudget::default(),
+                &cx,
+                &clock,
+            )),
+        }
+        .unwrap();
+        assert_eq!(selected.candidates.len(), 1, "{strategy}");
+        let candidate = selected.candidates[0];
+        assert_eq!(candidate.binding.invocation.as_str(), "observatory");
+        assert_eq!(candidate.record.display_name.as_str(), "Telescope");
+        assert_eq!(selected.diagnostics.eligible_count, Some(256));
+        assert_eq!(selected.diagnostics.truncated_documents, 0);
+        assert_eq!(
+            selected.diagnostics.policy_version,
+            if strategy == "multiview" {
+                MULTIVIEW_RETRIEVAL_VERSION
+            } else {
+                RETRIEVAL_VERSION
+            }
+        );
+        assert_eq!(
+            OptionMap::new(&roster, std::slice::from_ref(&candidate.binding.id))
+                .unwrap()
+                .entries()
+                .len(),
+            1
+        );
+        report("metadata_alias", &selected.diagnostics);
+    }
+    assert!(runtime.shutdown());
+}
+
+#[test]
+fn metadata_aliases_cannot_retrieve_restricted_or_excluded_physical_skills() {
+    let root = tree();
+    let (clock, runtime, cx) = runtime();
+    let mut data = entries(&root, 255);
+    fs::write(
+        root.join("target.md"),
+        "---\ndescription: neutral\naliases: [supernova]\n---\nbody",
+    )
+    .unwrap();
+    data.push(entry(&root, "target.md", "observatory", true));
+    data.push(entry(&root, "target.md", "secondary", true));
+    fs::write(
+        root.join("manual.md"),
+        "---\ndescription: neutral\ndisable-model-invocation: true\naliases: [privatealias]\n---\nbody",
+    )
+    .unwrap();
+    data.push(entry(&root, "manual.md", "manual", true));
+    let roster = ResolvedRoster::resolve(data, false, &cx, &clock).unwrap();
+    let excluded: BTreeSet<_> = roster
+        .skills()
+        .iter()
+        .flat_map(|skill| skill.bindings())
+        .filter(|binding| binding.invocation.as_str() == "secondary")
+        .map(|binding| binding.id.clone())
+        .collect();
+    assert_eq!(excluded.len(), 1);
+    for (text, exclusions) in [("privatealias", BTreeSet::new()), ("supernova", excluded)] {
+        let failure = runtime
+            .runtime()
+            .block_on(retrieve(
+                &roster,
+                &exclusions,
+                query(text),
+                RetrievalBudget::default(),
+                &cx,
+                &clock,
+            ))
+            .unwrap_err();
+        assert_eq!(failure.kind, RetrievalError::RetrievalEmpty);
+        assert_eq!(failure.diagnostics.admitted_count, 0);
+    }
+    assert!(runtime.shutdown());
+}
+
+#[test]
+fn metadata_aliases_share_the_title_bound_and_duplicate_aliases_do_not_hide_later_names() {
+    let root = tree();
+    let (clock, runtime, cx) = runtime();
+    let mut data = entries(&root, 255);
+    fs::write(
+        root.join("deduplicated.md"),
+        format!(
+            "---\nname: Display\ndescription: neutral\naliases: [{}finalmetadata]\n---\nbody",
+            "repeatedalias, ".repeat(500),
+        ),
+    )
+    .unwrap();
+    data.push(entry(&root, "deduplicated.md", "deduplicated", true));
+    fs::write(
+        root.join("bounded.md"),
+        format!(
+            "---\nname: Bounded\ndescription: neutral\naliases: [earlymetadata, '{}', omittedmetadata]\n---\nbody",
+            "界".repeat(TITLE_SCALARS),
+        ),
+    )
+    .unwrap();
+    data.push(entry(&root, "bounded.md", "primaryinvoke", true));
+    let roster = ResolvedRoster::resolve(data, false, &cx, &clock).unwrap();
+    for (term, invocation) in [
+        ("finalmetadata", "deduplicated"),
+        ("primaryinvoke", "primaryinvoke"),
+        ("earlymetadata", "primaryinvoke"),
+    ] {
+        let selected = runtime
+            .runtime()
+            .block_on(retrieve(
+                &roster,
+                &BTreeSet::new(),
+                query(term),
+                RetrievalBudget::default(),
+                &cx,
+                &clock,
+            ))
+            .unwrap();
+        assert_eq!(selected.candidates.len(), 1);
+        assert_eq!(
+            selected.candidates[0].binding.invocation.as_str(),
+            invocation
+        );
+        assert_eq!(selected.diagnostics.truncated_documents, 1);
+        report("bounded_metadata_aliases", &selected.diagnostics);
+    }
+    let failure = runtime
+        .runtime()
+        .block_on(retrieve(
+            &roster,
+            &BTreeSet::new(),
+            query("omittedmetadata"),
+            RetrievalBudget::default(),
+            &cx,
+            &clock,
+        ))
+        .unwrap_err();
+    assert_eq!(failure.kind, RetrievalError::RetrievalEmpty);
+    assert_eq!(failure.diagnostics.truncated_documents, 1);
+    assert!(runtime.shutdown());
+}
+
 #[test]
 fn exclusions_and_restrictions_are_applied_before_overflow_and_cannot_be_bypassed_by_aliases() {
     let root = tree();
