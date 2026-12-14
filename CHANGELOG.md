@@ -132,6 +132,11 @@
 
 ### Fixed
 
+- Independent Fits questions now receive the same bounded, redacted skill body
+  or selected passage as the detailed comparison. Body-only capabilities and
+  restrictions reach the eligibility gate; request-budget trimming keeps both
+  questions consistent. The rerank question policy advances to v2 so earlier
+  cached answers cannot stand in for the expanded evidence.
 - Enabled learned scoring now requires usable, private, current-policy prior
   evidence that predates the invocation. Corrupt, empty, inaccessible, linked,
   or future-dated snapshots cannot revive stale legacy evidence or silently

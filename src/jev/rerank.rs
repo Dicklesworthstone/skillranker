@@ -21,7 +21,7 @@ use crate::roster::{BODY_EXCERPT_MAX_SCALARS, RERANK_DESCRIPTION_MAX_SCALARS};
 use serde_json::json;
 use std::collections::BTreeMap;
 
-pub const RERANK_POLICY_VERSION: &str = "rerank-questions-v1";
+pub const RERANK_POLICY_VERSION: &str = "rerank-questions-v2";
 pub const RERANK: &str = "rerank";
 pub const FIT_PREFIX: &str = "fits::";
 
@@ -145,10 +145,13 @@ fn describe(
     let redactions = name.redaction_count() + description.redaction_count() + body_redactions;
     // JSON quoting keeps untrusted text as data inside a plain string.
     let mut data = json!({"name": name.as_str(), "description": description.as_str()});
-    let fit = format!("{FIT_INSTRUCTIONS}\n\nSkill: {data}");
     if body_cap > 0 {
         data["body_excerpt"] = json!(body);
     }
+    // Questions are independent: Fits cannot see the comparison question's
+    // descriptions. Give both the exact same bounded, redacted evidence so a
+    // capability or restriction in the body also informs the eligibility gate.
+    let fit = format!("{FIT_INSTRUCTIONS}\n\nSkill: {data}");
     Ok(Described {
         choice: data.to_string(),
         fit,

@@ -173,13 +173,21 @@ fn fit_questions_carry_their_own_skill_while_keys_stay_opaque() {
         // Each fit question states its own skill and no other.
         assert!(fit.contains(&format!("skill{i:03}")));
         assert!(fit.contains(&format!("Describes capability {i}.")));
+        assert!(fit.contains(&format!("Body of skill {i}.")));
         for other in (0..3).filter(|j| *j != i) {
             assert!(!fit.contains(&format!("skill{other:03}")));
+            assert!(!fit.contains(&format!("Body of skill {other}.")));
         }
         // The comparison option carries the name, description and body excerpt.
         let data: Value = serde_json::from_str(criteria[*option].as_str().unwrap()).unwrap();
         assert_eq!(data["name"], format!("skill{i:03}"));
         assert_eq!(data["body_excerpt"], format!("Body of skill {i}."));
+        let fit_data: Value =
+            serde_json::from_str(fit.split_once("\n\nSkill: ").unwrap().1).unwrap();
+        assert_eq!(
+            fit_data, data,
+            "Fits must see the same admitted skill evidence"
+        );
     }
     // Opaque keys and handles reveal no skill name or local identity.
     let text = String::from_utf8(rerank.bytes().to_vec()).unwrap();
@@ -246,7 +254,7 @@ fn injected_skill_text_stays_quoted_data_under_fixed_instructions() {
             .unwrap()
             .0
     );
-    assert!(serde_json::from_str::<Value>(quoted).unwrap().is_object());
+    assert_eq!(serde_json::from_str::<Value>(quoted).unwrap(), data);
 
     // An answer naming anything outside the local map is rejected outright.
     let foreign = response_body(
@@ -303,12 +311,82 @@ fn the_body_is_redacted_before_its_excerpt_is_cut() {
     let text = String::from_utf8(rerank.bytes().to_vec()).unwrap();
     assert!(!text.contains("ghp_"));
     assert!(rerank.trimming().redactions >= 1);
+    let value = json_of(&rerank);
+    let fit = value["questions"]["fits::o000"]["instructions"]
+        .as_str()
+        .unwrap();
+    let fit_data: Value =
+        serde_json::from_str(fit.split_once("\n\nSkill: ").unwrap().1).unwrap();
+    let choice_data: Value = serde_json::from_str(
+        value["questions"]["rerank"]["criteria"]["o000"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fit_data, choice_data);
+    assert!(fit_data["body_excerpt"].as_str().unwrap().chars().count() <= 700);
     // A secret in the rendered state is refused rather than sent.
     let leaky = state(Vec::new(), &format!("token {secret}"));
     assert_eq!(
         build(&roster, &ids(&roster), &leaky, "jev-latest").err(),
         Some(WideError::Privacy)
     );
+}
+
+#[test]
+fn passage_overrides_reach_both_questions_without_cross_candidate_leakage() {
+    use skillranker::context::PrivateText;
+    use skillranker::jev::codec::WireVariant;
+    use skillranker::jev::rerank::{BodyExcerpt, build_with_excerpts};
+
+    let roster = roster_with(&tree(), &simple(2));
+    let shortlist = ids(&roster);
+    let selected = roster.advisory().next().unwrap();
+    let passage = "Diagnose database lock contention. Never rewrite the schema.";
+    let excerpts = BTreeMap::from([(
+        selected.binding.id.clone(),
+        BodyExcerpt {
+            source_content: selected.record.source_content.clone(),
+            text: PrivateText::new(passage),
+        },
+    )]);
+    for variant in [
+        WireVariant::Canonical,
+        WireVariant::ReverseOptionOrder,
+        WireVariant::RenameOptionHandles,
+    ] {
+        let request = build_with_excerpts(
+            &roster,
+            &shortlist,
+            &plain_state(),
+            "jev-latest",
+            variant,
+            &excerpts,
+        )
+        .unwrap();
+        let value = json_of(&request);
+        for (option, skill) in request.options().entries() {
+            let choice_data: Value = serde_json::from_str(
+                value["questions"]["rerank"]["criteria"][option.as_str()]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            let fit = value["questions"][format!("{FIT_PREFIX}{}", option.as_str())]["instructions"]
+                .as_str()
+                .unwrap();
+            let fit_data: Value =
+                serde_json::from_str(fit.split_once("\n\nSkill: ").unwrap().1).unwrap();
+            assert_eq!(fit_data, choice_data);
+            if skill.binding.id == selected.binding.id {
+                assert_eq!(fit_data["body_excerpt"], passage);
+                assert!(!fit.contains("Body of skill"));
+            } else {
+                assert!(!fit.contains(passage));
+                assert!(fit.contains("Body of skill"));
+            }
+        }
+    }
 }
 
 #[test]
@@ -359,6 +437,27 @@ fn an_oversized_request_trims_context_then_excerpts_and_never_the_shortlist() {
         "rerank plus 32 fits"
     );
     assert_eq!(value["state"]["latest_user_request"], "Keep this request.");
+    for option in rerank.options().entries().keys() {
+        let fit = value["questions"][format!("{FIT_PREFIX}{}", option.as_str())]["instructions"]
+            .as_str()
+            .unwrap();
+        let fit_data: Value =
+            serde_json::from_str(fit.split_once("\n\nSkill: ").unwrap().1).unwrap();
+        let choice_data: Value = serde_json::from_str(
+            value["questions"]["rerank"]["criteria"][option.as_str()]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            fit_data, choice_data,
+            "budget trimming must keep both questions consistent"
+        );
+        assert_eq!(
+            fit_data.get("body_excerpt").is_some(),
+            trimming.body_cap > 0
+        );
+    }
     assert_eq!(
         value["state"]["task_anchor"],
         big.task_anchor.as_deref().unwrap()

@@ -1295,8 +1295,11 @@ explanation skills; acting on files is not a prerequisite for needing a method.
 When the gate passes, up to eight real candidates proceed to a detailed Choice
 with another none option and one fit Noul per candidate. If none wins the wide
 comparison, the detailed comparison still runs when the need gate passes:
-richer skill excerpts can resolve ambiguity left by short descriptions. The client
-uses the selected provider's Jev transport, preserving typed answers and
+richer skill excerpts can resolve ambiguity left by short descriptions. Each
+independent fit question receives the same redacted description and bounded body
+excerpt used for that candidate in the comparison, including selected passages
+during passage experiments. Request-budget trimming applies to both questions.
+The client uses the selected provider's Jev transport, preserving typed answers and
 validating every requested option before scoring. The TypeSafe adapter uses the
 [TypeSafe HTTP API](https://docs.typesafe.ai/api); the Cloudflare adapter uses
 Cloudflare's native Jev `/ai/run` contract.
