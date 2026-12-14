@@ -20,18 +20,19 @@ pub(super) fn resolve_tool(
         .any(|name| tool_name.eq_ignore_ascii_case(name))
     {
         let arguments = load_arguments(arguments_json)?;
-        let target = unique_target(&arguments, &["skill", "skill_name", "name"])?;
-        let mut matched = resolver.tool_skills.get(target)?.clone();
-        if arguments
-            .get("args")
-            .is_some_and(|args| !args.is_null() && args.as_str() != Some(""))
-        {
-            // Invocation-specific arguments invalidate any reusable rendered
-            // version registered for a parameterless invocation.
-            matched.has_dynamic_arguments = true;
-            matched.rendered_content = None;
-        }
-        return Some(matched);
+        let target_keys = ["skill", "skill_name", "name"];
+        let target = unique_target(&arguments, &target_keys)?;
+        let matched = resolver.tool_skills.get(target)?;
+        // Only the target selectors and an explicitly empty loader "args"
+        // field are known to be independent of invocation parameters.
+        let dynamic = arguments.iter().any(|(key, value)| {
+            if key == "args" {
+                !value.is_null() && value.as_str() != Some("")
+            } else {
+                !target_keys.contains(&key.as_str())
+            }
+        });
+        return Some(invocation_match(matched, dynamic));
     }
 
     if ["read_file", "view_file", "cat", "read"]
@@ -43,8 +44,22 @@ pub(super) fn resolve_tool(
         return resolver.resolve_file_read(target);
     }
 
-    // Adapter-declared direct skill tools retain their existing behavior.
-    resolver.tool_skills.get(tool_name).cloned()
+    // Direct calls identify the skill by name alone. Only absent input or an
+    // empty argument object proves a parameterless call. Malformed, opaque or
+    // over-limit arguments cannot establish reusable rendered content.
+    let matched = resolver.tool_skills.get(tool_name)?;
+    let dynamic = arguments_json.is_some()
+        && load_arguments(arguments_json).is_none_or(|arguments| !arguments.is_empty());
+    Some(invocation_match(matched, dynamic))
+}
+
+fn invocation_match(registered: &SkillMatch, dynamic: bool) -> SkillMatch {
+    let mut matched = registered.clone();
+    if dynamic {
+        matched.has_dynamic_arguments = true;
+        matched.rendered_content = None;
+    }
+    matched
 }
 
 fn load_arguments(raw: Option<&str>) -> Option<Map<String, Value>> {

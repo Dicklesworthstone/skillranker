@@ -197,6 +197,31 @@ impl Fixture {
 }
 
 #[test]
+fn parameterized_tool_loads_stay_observable_without_suppressing_the_reference() {
+    let f = Fixture::new();
+    let bytes = reference("Reference", "Rust testing reference.");
+    f.skill("workspace/.claude/skills", "alpha", &bytes);
+    let id = f.records()[0]["skill_id"].as_str().unwrap().to_owned();
+    f.init_ledger();
+
+    // Even a byte-for-byte source match cannot certify a reusable invocation.
+    f.context("direct", "alpha", json!({"target":"production"}), &bytes);
+    f.assert_eligible(1);
+    assert_eq!(f.observe()["observations_recorded"], 1);
+    assert_eq!(f.observed(), vec![(id, "loaded".into())]);
+    f.context(
+        "wrapped",
+        "Skill",
+        json!({"skill":"alpha","arguments":{"target":"production"}}),
+        &bytes,
+    );
+    f.assert_eligible(1);
+
+    f.context("static", "alpha", json!({}), &bytes);
+    f.assert_loaded();
+}
+
+#[test]
 fn personal_name_winner_controls_reference_suppression_and_observation_identity() {
     let f = Fixture::new();
     let personal = reference("Review", "Personal Rust testing reference.");

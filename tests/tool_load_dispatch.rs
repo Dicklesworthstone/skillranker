@@ -221,6 +221,34 @@ fn parameterized_loads_do_not_reuse_parameterless_rendered_evidence() {
 }
 
 #[test]
+fn invocation_parameters_preserve_identity_without_proving_rendered_reuse() {
+    let resolver = resolver();
+    let registered = matched("alpha-id");
+    for (name, arguments) in [
+        ("alpha", r#"{"target":"production"}"#),
+        ("alpha", r#"{"skill":"beta"}"#),
+        ("alpha", r#"{"key":1,"key":2}"#),
+        ("alpha", r#"{"args":""}"#),
+        ("alpha", "[1]"),
+        ("alpha", "null"),
+        ("alpha", ""),
+        ("alpha", "opaque"),
+        ("Skill", r#"{"skill":"alpha","arguments":{"env":"prod"}}"#),
+        ("run_skill", r#"{"name":"alpha","target":"prod","args":""}"#),
+    ] {
+        let actual = resolver.resolve_tool(name, Some(arguments)).unwrap();
+        assert_eq!(actual.skill_id, registered.skill_id);
+        assert_eq!(actual.source_content, registered.source_content);
+        assert!(actual.has_dynamic_arguments, "{name} {arguments}");
+        assert!(actual.rendered_content.is_none());
+    }
+    // Each decision is local to its own invocation.
+    for arguments in [None, Some("{}"), Some(" \n { \t } ")] {
+        assert_eq!(resolver.resolve_tool("alpha", arguments).unwrap(), registered);
+    }
+}
+
+#[test]
 fn production_extraction_keeps_load_identity_and_unknown_versions() {
     let mut resolver = resolver();
     resolver.register_tool("Read", matched("read-name-id"));
