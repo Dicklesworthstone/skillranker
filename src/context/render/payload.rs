@@ -361,11 +361,48 @@ impl From<RedactionError> for RenderContextError {
     }
 }
 
-fn usable_result(excerpt: &str) -> bool {
-    !matches!(
-        excerpt.trim(),
-        "" | "…" | IMAGE_OMISSION_MARKER | MEDIA_OMISSION_MARKER | "[REDACTED]" | "<omitted>"
-    )
+fn usable_result(mut text: &str) -> bool {
+    // Inspect the full sanitized source too. Cutting "[image omitted]" to
+    // "[imag…" or concatenating markers must not turn them into evidence.
+    const MARKERS: &[&str] = &[
+        IMAGE_OMISSION_MARKER,
+        MEDIA_OMISSION_MARKER,
+        crate::privacy::redaction::REDACTION_MARKER,
+        "<omitted>",
+        "…",
+    ];
+    loop {
+        text = text.trim_start();
+        if text.is_empty() {
+            return false;
+        }
+        let Some(rest) = MARKERS.iter().find_map(|marker| text.strip_prefix(*marker)) else {
+            return true;
+        };
+        text = rest;
+    }
+}
+
+/// Keep the first diagnostic when a normal head/tail excerpt would hide
+/// it between progress lines. All cuts operate on already-redacted text.
+fn tool_excerpt(text: &str, cap: usize) -> String {
+    let (excerpt, errors) = summarize_tool_result(text, cap);
+    let Some(error) = errors
+        .first()
+        .filter(|line| !excerpt.contains(line.as_str()))
+    else {
+        return excerpt;
+    };
+    // A small cap has room for only the diagnostic. Otherwise retain context
+    // from both ends and label the diagnostic as a separate excerpt.
+    const LABEL: &str = "\nDiagnostic: ";
+    if cap < 90 {
+        return head_tail_truncate(error, cap);
+    }
+    let diagnostic = head_tail_truncate(error, cap / 2);
+    let remaining = cap - LABEL.len() - diagnostic.chars().count();
+    let context = head_tail_truncate(text, remaining);
+    format!("{context}{LABEL}{diagnostic}")
 }
 
 /// Renders a bounded, redacted, request-first context payload from normalized input,
@@ -419,30 +456,14 @@ pub fn render_context_and_receipt(
     // 1. Check essential attachments and tool results
     let tool_bodies_omitted =
         options.no_tools || options.context_profile == ContextProfile::Minimal;
-    // "Explain the output above" binds to the latest tool event *before*
-    // that instruction, even if a later continuation has newer tool traffic.
-    // Never substitute an older success for a missing or empty latest result.
-    let reference_end = if is_essential_tool_reference(context.current_request.text.as_str()) {
-        Some(request_position)
-    } else {
-        anchor_index.filter(|_| anchor_text.is_some_and(is_essential_tool_reference))
-    };
-    let tool_event = |e: &crate::context::NormalizedEvent| {
-        matches!(e.kind, EventKind::ToolInvocation | EventKind::ToolResult)
-            || (e.kind == EventKind::Message && e.role == Role::Tool)
-    };
-    let required_tool = reference_end.and_then(|end| {
-        context.events[..end]
-            .iter()
-            .rposition(tool_event)
-            .filter(|i| {
-                !context.events[*i..end].iter().any(|event| {
-                    matches!(event.kind, EventKind::TaskBoundary | EventKind::SessionEnd)
-                })
-            })
-    });
-    let missing_source =
-        reference_end.is_some() && required_tool.is_none() && context.events.iter().any(tool_event);
+    let reference = super::referenced_tool(
+        context.current_request.text.as_str(),
+        &context.events,
+        request_position,
+        anchor_index,
+    );
+    let missing_source = reference.is_err();
+    let required_tool = reference.unwrap_or(None);
     let mut essential_missing = context.current_request.essential_attachment_missing
         || options.essential_tool_missing
         || missing_source
@@ -587,13 +608,16 @@ pub fn render_context_and_receipt(
                             let redacted_res = redactor.redact_field(&sanitized_res)?;
                             tool_redactions += redacted_res.redaction_count();
                             let raw_res_str = redacted_res.into_string();
-                            let (res_summary, _error_lines) =
-                                summarize_tool_result(&raw_res_str, options.tool_excerpt_chars);
+                            let res_summary =
+                                tool_excerpt(&raw_res_str, options.tool_excerpt_chars);
                             if raw_res_str.chars().count() > options.tool_excerpt_chars {
                                 tool_truncations += 1;
                             }
                             if !res_summary.is_empty() {
-                                if Some(index) == required_tool && usable_result(&res_summary) {
+                                if Some(index) == required_tool
+                                    && usable_result(&raw_res_str)
+                                    && usable_result(&res_summary)
+                                {
                                     required_candidate = Some(candidates.len());
                                 }
                                 summary_parts.push(res_summary);
@@ -649,12 +673,12 @@ pub fn render_context_and_receipt(
                     }
                     let mut redacted_str = redacted_text.into_string();
                     if Some(index) == required_tool {
+                        let usable = usable_result(&redacted_str);
                         if redacted_str.chars().count() > options.tool_excerpt_chars {
                             tool_truncations += 1;
-                            redacted_str =
-                                head_tail_truncate(&redacted_str, options.tool_excerpt_chars);
+                            redacted_str = tool_excerpt(&redacted_str, options.tool_excerpt_chars);
                         }
-                        if usable_result(&redacted_str) {
+                        if usable && usable_result(&redacted_str) {
                             required_candidate = Some(candidates.len());
                         }
                     }

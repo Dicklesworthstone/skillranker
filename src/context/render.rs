@@ -32,14 +32,57 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const RECENT_ERROR_SCALARS: usize = 4096;
 const RECENT_ERROR_RESULT_SCALARS: usize = 512;
 
+/// Resolve a tool reference on the selected lineage. Later leaf activity,
+/// another task's result, or an older success must never substitute for the
+/// result immediately preceding the referring user instruction. Without
+/// any tool history a generic discussion of tool output stays prompt-only.
+fn referenced_tool(
+    request: &str,
+    history: &[NormalizedEvent],
+    request_position: usize,
+    anchor: Option<usize>,
+) -> Result<Option<usize>, RenderContextError> {
+    use crate::privacy::is_essential_tool_reference;
+
+    let end = if is_essential_tool_reference(request) {
+        request_position
+    } else if let Some(index) =
+        anchor.filter(|&i| is_essential_tool_reference(history[i].text.as_str()))
+    {
+        index
+    } else {
+        return Ok(None);
+    };
+    let tool_event = |event: &NormalizedEvent| {
+        matches!(
+            event.kind,
+            EventKind::ToolInvocation | EventKind::ToolResult
+        ) || (event.kind == EventKind::Message && event.role == Role::Tool)
+    };
+    if let Some(index) = history[..end].iter().rposition(tool_event) {
+        if !history[index..end]
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::TaskBoundary | EventKind::SessionEnd))
+        {
+            return Ok(Some(index));
+        }
+    } else if !history[end..].iter().any(tool_event) {
+        return Ok(None);
+    }
+    Err(RenderContextError::UnsupportedContext(
+        "no tool result belongs to the referring task".to_owned(),
+    ))
+}
+
 /// Select recent diagnostic text for local retrieval using the same active
 /// history and disclosure policy as provider rendering. It never uses tool
 /// arguments, follows paths, or gives tool text directive authority.
 ///
 /// Only unambiguously associated, completed tool results in the configured
-/// recent window contribute. Lifecycle boundaries discard earlier diagnostics;
-/// sibling agents, future events, orphan results and ambiguous calls cannot
-/// influence candidate admission. Redact complete fields before selecting error
+/// recent window or explicitly referenced by the active task contribute.
+/// Lifecycle boundaries discard earlier diagnostics. Sibling agents, future
+/// events, orphan results and ambiguous calls cannot influence candidate
+/// admission. Redact complete fields before selecting error
 /// lines or truncating, including diagnostics buried in otherwise long output.
 pub fn retrieval_error_context(
     context: &NormalizedContext,
@@ -75,6 +118,15 @@ pub(crate) fn retrieval_error_context_with_branch(
             .iter()
             .position(|event| event.event_id.as_ref() == Some(id))
     });
+    let request = context.current_request.text.as_str();
+    let request_position = current_position.unwrap_or(history.len());
+    let anchor = if super::anchor::is_terse_continuation(request) {
+        super::anchor::task_antecedent(&history[..request_position])
+    } else {
+        None
+    };
+    let required_tool = referenced_tool(request, &history, request_position, anchor)?
+        .filter(|_| options.max_messages > usize::from(anchor.is_some()));
     // The current request participates only as an association barrier. Keep
     // recency positions identical to the provider history that excludes it.
     let history_position =
@@ -92,8 +144,13 @@ pub(crate) fn retrieval_error_context_with_branch(
             )
         })
         .map_or(0, |index| history_position(index) + 1);
-    let recent_start = (history.len() - usize::from(current_position.is_some()))
-        .saturating_sub(options.max_messages);
+    let history_len = history.len() - usize::from(current_position.is_some());
+    let mut recent_start = history_len.saturating_sub(options.max_messages);
+    // If an essential result predates the window it takes one slot from
+    // optional history. It still needs a proved invocation in this task.
+    if required_tool.is_some_and(|index| index < recent_start) {
+        recent_start += 1;
+    }
     // Flat normalized inputs may legitimately omit event IDs. Give every
     // selected clone a unique position-only ID for association; these IDs never
     // escape this local selection or replace the context's actual provenance.
@@ -156,11 +213,12 @@ pub(crate) fn retrieval_error_context_with_branch(
             }
             let result = call.result_event_id.as_ref().unwrap_or(invocation);
             let index = *positions.get(result)?;
-            (*positions.get(invocation)? >= task_start && index >= recent_start)
+            (*positions.get(invocation)? >= task_start
+                && (index >= recent_start || Some(index) == required_tool))
                 .then_some((index, call))
         })
         .collect();
-    completed.sort_by_key(|(index, _)| std::cmp::Reverse(*index));
+    completed.sort_by_key(|(index, _)| (Some(*index) != required_tool, std::cmp::Reverse(*index)));
 
     let mut text = String::new();
     let mut scalars = 0;

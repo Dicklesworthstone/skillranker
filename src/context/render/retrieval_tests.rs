@@ -67,6 +67,11 @@ fn later_leaf_activity_cannot_replace_output_referenced_by_the_current_user() {
     let input = parse_normalized_input(&serde_json::to_vec(&value).unwrap()).unwrap();
     let branch = input.selected_branch.as_ref().unwrap();
     for prepared in [false, true] {
+        assert_eq!(
+            selected(&value, prepared, 1),
+            "error: original parser failure"
+        );
+        assert!(selected(&value, prepared, 0).is_empty());
         let (payload, receipt) = super::render_context_and_receipt_with_branch(
             &input.context,
             &RenderContextOptions {
@@ -84,6 +89,29 @@ fn later_leaf_activity_cannot_replace_output_referenced_by_the_current_user() {
             Some("error: original parser failure")
         );
         receipt.verify_against_payload(&payload).unwrap();
+    }
+}
+
+#[test]
+fn anchored_diagnostic_can_survive_windowing_but_cannot_bypass_association() {
+    let mut value = selected_input(true);
+    value["events"][3]["parent_id"] = json!("invoke");
+    value["events"][2]["parent_id"] = json!("progress");
+    value["events"][2]["text"] = json!("continue");
+    value["current_request"]["text"] = json!("continue");
+    value["active_leaf_event_id"] = json!("current");
+    value["events"].as_array_mut().unwrap().extend([
+        json!({"event_id":"anchor","parent_id":"receipt","agent_id":"agent","branch_id":"main",
+            "role":"user","kind":"message","text":"Fix the error above."}),
+        json!({"event_id":"progress","parent_id":"anchor","agent_id":"agent","branch_id":"main",
+            "role":"assistant","kind":"message","text":"Reviewing changes."}),
+    ]);
+    for prepared in [false, true] {
+        assert_eq!(selected(&value, prepared, 2), "error: selected-diagnostic");
+        assert!(selected(&value, prepared, 1).is_empty());
+        let mut orphan = value.clone();
+        orphan["events"][3]["tool"]["call_id"] = json!("other");
+        assert!(selected(&orphan, prepared, 2).is_empty());
     }
 }
 

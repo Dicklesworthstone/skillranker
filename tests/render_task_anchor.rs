@@ -317,6 +317,50 @@ fn essential_result_keeps_its_place_and_budget_even_before_a_long_continuation()
 }
 
 #[test]
+fn buried_diagnostic_is_visible_in_bounded_redacted_tool_evidence() {
+    let secret = format!("ghp_{}", "x".repeat(36));
+    let log = format!(
+        "start\n{}error: nested parser failed {secret}\n{}finished",
+        "progress\n".repeat(80),
+        "progress\n".repeat(80)
+    );
+    for source in [result_event(Some(&log)), event("output", Role::Tool, &log)] {
+        let input = context(vec![source], "Why did the test fail?");
+        let opts = RenderContextOptions::default();
+        let (payload, receipt) = render_context_and_receipt(&input, &opts).unwrap();
+        let tool = &payload.recent_messages[0];
+        let text = tool.summary.as_ref().or(tool.text.as_ref()).unwrap();
+        assert!(text.contains("error: nested parser failed"), "{text}");
+        assert!(text.contains("[REDACTED]"));
+        assert!(!text.contains(&secret));
+        assert!(text.chars().count() <= opts.tool_excerpt_chars);
+        let category = receipt.category(SourceCategory::ToolEvents).unwrap();
+        assert_eq!(category.truncated_count, 1);
+        assert_eq!(category.redaction_count, 1);
+        receipt.verify_against_payload(&payload).unwrap();
+    }
+}
+
+#[test]
+fn clipping_or_repeating_omission_markers_cannot_manufacture_evidence() {
+    let media = "data:image/png;base64,AAAA\ndata:application/pdf;base64,BBBB";
+    for source in [
+        result_event(Some(media)),
+        event("output", Role::Tool, media),
+    ] {
+        let input = context(vec![source], "Explain the tool output.");
+        for tool_excerpt_chars in [6, 200] {
+            let options = RenderContextOptions {
+                tool_excerpt_chars,
+                ..Default::default()
+            };
+            let (payload, _) = render_context_and_receipt(&input, &options).unwrap();
+            assert!(payload.is_unsupported_context());
+        }
+    }
+}
+
+#[test]
 fn invocation_metadata_or_an_older_result_cannot_substitute_for_missing_output() {
     for raw in [
         None,
