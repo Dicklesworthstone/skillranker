@@ -22,7 +22,7 @@ pub use fingerprint::{
 };
 pub use response::{
     CacheError, CacheLookupQuery, CacheLookupResult, CacheStorageKey, CacheStorageMap,
-    CachedResponseEntry, DEFAULT_CACHE_TTL_SECS, ExecutionAccounting, FreshnessStatus,
-    InspectionView, MemoryResponseCache, PipelineCacheProvenance, ResponseCache, StageProvenance,
-    validate_stage_pair_coherence,
+    CachedEvaluation, CachedResponseEntry, DEFAULT_CACHE_TTL_SECS, ExecutionAccounting,
+    FreshnessStatus, InspectionView, MemoryResponseCache, PipelineCacheProvenance, ResponseCache,
+    StageProvenance, validate_stage_pair_coherence,
 };

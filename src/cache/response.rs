@@ -113,6 +113,15 @@ pub struct CachedResponseEntry {
     pub attempt_id: Option<String>,
 }
 
+/// One storage slot read from a single database snapshot. A missing rerank
+/// remains a partial evaluation until the caller validates the wide decision;
+/// it is never permission to combine this wide answer with a fresh rerank.
+#[derive(Clone, Debug)]
+pub struct CachedEvaluation {
+    pub wide: CachedResponseEntry,
+    pub rerank: Option<CachedResponseEntry>,
+}
+
 impl CachedResponseEntry {
     /// Evaluates freshness against the current wall-clock time and active model revision.
     ///

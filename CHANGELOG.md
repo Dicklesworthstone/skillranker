@@ -114,6 +114,12 @@
 
 ### Fixed
 
+- Ranking reads cached wide and rerank responses from one SQLite snapshot,
+  avoiding unnecessary provider refreshes after unrelated session or lease writes.
+  Cached pairs must agree on requested and returned model identities as well as
+  the exact shortlist fingerprint and freshness. Incompatible pairs produce an
+  offline cache miss or refresh both stages together; generation and clock fences
+  remain in force.
 - Overflow retrieval now associates tool events before filtering diagnostic
   history. Real user turns retire name-only pairs even with missing or reused
   turn labels; active-leaf inputs preserve the current prompt as a local barrier.

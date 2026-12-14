@@ -2204,7 +2204,10 @@ async fn rank_once(
                 &transcript_path,
                 &args.workspace,
                 CursorKind::Ranking,
-                &crate::context::source::history_base_paths(&args.source_options.history_bases, &args.workspace),
+                &crate::context::source::history_base_paths(
+                    &args.source_options.history_bases,
+                    &args.workspace,
+                ),
             )
             .map_err(|error| failure(error.kind(), error.to_string()))?;
             // Only a complete, authorized lineage establishes the scope of
@@ -2216,11 +2219,14 @@ async fn rank_once(
                 ));
             }
             let tip = snapshot.source_version.ok_or_else(|| {
-                failure(ErrorKind::InsufficientContext, "Codex ranking requires a verified source generation")
+                failure(
+                    ErrorKind::InsufficientContext,
+                    "Codex ranking requires a verified source generation",
+                )
             })?;
             progress.source_fence = Some(
                 crate::context::freshness::SourceFence::new(transcript_path, tip, None)
-                    .with_prefixes(snapshot.base_versions)
+                    .with_prefixes(snapshot.base_versions),
             );
             transcript_gaps = snapshot.missing_tool_counterpart;
             selected_leaf = snapshot.cursor.last_event_id;
@@ -3068,7 +3074,10 @@ async fn rank_once(
     // provider renderer runs. Never freeze that local result as a judged
     // abstention if the producer declared the request itself incomplete.
     // Exact user selections above do not need to infer the missing content.
-    if normalized_context.current_request.essential_attachment_missing {
+    if normalized_context
+        .current_request
+        .essential_attachment_missing
+    {
         progress.evaluated.quality.summary = crate::output::ContextQuality::Insufficient;
         return Err(failure(
             ErrorKind::InsufficientContext,
@@ -3248,12 +3257,13 @@ async fn rank_once(
                         redactor,
                         ..Default::default()
                     };
-                    if let Err(error) = crate::context::render::render_context_and_receipt_with_branch(
-                        &normalized_context,
-                        &options,
-                        selected_leaf.as_ref(),
-                        prepared_branch,
-                    )
+                    if let Err(error) =
+                        crate::context::render::render_context_and_receipt_with_branch(
+                            &normalized_context,
+                            &options,
+                            selected_leaf.as_ref(),
+                            prepared_branch,
+                        )
                     {
                         progress.evaluated.quality.summary =
                             crate::output::ContextQuality::Insufficient;
@@ -4180,26 +4190,26 @@ async fn rank_once(
     // answer is never paired with a fresh rerank.
     let mut store = CacheSlot { store, lost: false };
     let lookup_pair = |store: &mut CacheSlot| -> Option<(Response, u64, Option<Response>)> {
-        let now_unix_ms = wall_clock_ms();
         // Older binaries stored one pair in the session namespace. Read either
         // layout until those entries expire, always reading both stages from
-        // the slot that actually supplied the wide response.
-        let (pair_slot, (bytes, age_ms)) = [evaluation_slot, legacy_namespace]
+        // the same SQLite snapshot. Unrelated session/lease writes cannot
+        // invalidate the read between its wide and rerank answers.
+        let (pair, age_ms) = [evaluation_slot, legacy_namespace]
             .into_iter()
             .find_map(|slot| {
-                let wide = persistent::lookup(
+                persistent::lookup_evaluation(
                     store,
                     invocation,
                     cx,
                     slot,
-                    RequestStage::Wide,
                     wide_req_fp,
                     active_model,
-                    now_unix_ms,
-                )?;
-                Some((slot, wide))
+                )
             })?;
-        let response = wide_builder.request().decode_response(&bytes).ok()?;
+        let response = wide_builder
+            .request()
+            .decode_response(&pair.wide.response_bytes)
+            .ok()?;
         let outcome = wide::evaluate(&wide_builder, &response, gate_threshold, sizes).ok()?;
         let mut rerank = None;
         if let WideDecision::Shortlist(list) = &outcome.decision {
@@ -4221,17 +4231,27 @@ async fn rank_once(
                 rerank::RERANK_POLICY_VERSION,
                 Some(&wide_req_fp),
             );
-            let (bytes, _) = persistent::lookup(
-                store,
-                invocation,
-                cx,
-                pair_slot,
-                RequestStage::Rerank,
-                rerank_fp,
-                active_model,
-                now_unix_ms,
-            )?;
-            rerank = Some(builder.request().decode_response(&bytes).ok()?);
+            let entry = pair.rerank?;
+            if entry.request_fingerprint != rerank_fp
+                || !entry
+                    .evaluate_freshness(wall_clock_ms(), active_model, None)
+                    .is_fresh()
+            {
+                return None;
+            }
+            let rerank_response = builder
+                .request()
+                .decode_response(&entry.response_bytes)
+                .ok()?;
+            // Fresh provider stages pass RetrySession's identity check. Cache
+            // reuse must enforce the same rule; matching identifiers still do
+            // not establish an immutable model pin.
+            if response.requested_model != rerank_response.requested_model
+                || response.returned_model != rerank_response.returned_model
+            {
+                return None;
+            }
+            rerank = Some(rerank_response);
         }
         Some((response, age_ms, rerank))
     };
@@ -5612,8 +5632,8 @@ struct CacheSlot {
 mod persistent {
     use super::{EffectGate, ProcessInvocation, wall_clock_ms};
     use crate::cache::{
-        CacheKey, CachedResponseEntry, CoordinationKey, FreshnessStatus, LeaderContext,
-        LeaseAcquisition, PublishOutcome, RequestFingerprint, RequestStage,
+        CacheKey, CachedEvaluation, CachedResponseEntry, CoordinationKey, FreshnessStatus,
+        LeaderContext, LeaseAcquisition, PublishOutcome, RequestFingerprint,
     };
     use crate::runtime::EntryClock;
     use crate::storage::{CacheAccess, CacheLocation, CacheOpen, CacheStore, StoreError};
@@ -5857,28 +5877,29 @@ mod persistent {
         }
     }
 
-    /// A fresh stored answer's bytes and age, or nothing.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn lookup(
+    /// One atomic evaluation snapshot whose wide answer is fresh. The caller
+    /// derives and checks the rerank identity and freshness before using it.
+    pub(super) fn lookup_evaluation(
         slot: &mut super::CacheSlot,
         invocation: &ProcessInvocation,
         cx: &Cx,
         namespace: [u8; 32],
-        stage: RequestStage,
         fingerprint: RequestFingerprint,
         model: &str,
-        now_unix_ms: u64,
-    ) -> Option<(Vec<u8>, u64)> {
+    ) -> Option<(CachedEvaluation, u64)> {
         let Store(store) = slot.store.take()?;
-        let Ok((store, entry)) = store.response(invocation, cx, namespace, stage, fingerprint)
+        let Ok((store, evaluation)) = store.evaluation(invocation, cx, namespace, fingerprint)
         else {
             slot.lost = true;
             return None;
         };
         slot.store = Some(Store(store));
-        let entry = entry?;
-        match entry.evaluate_freshness(now_unix_ms, model, None) {
-            FreshnessStatus::Fresh { age_ms, .. } => Some((entry.response_bytes, age_ms)),
+        let evaluation = evaluation?;
+        match evaluation
+            .wide
+            .evaluate_freshness(wall_clock_ms(), model, None)
+        {
+            FreshnessStatus::Fresh { age_ms, .. } => Some((evaluation, age_ms)),
             _ => None,
         }
     }
@@ -5965,8 +5986,8 @@ mod persistent {
 mod persistent {
     use super::{EffectGate, ProcessInvocation};
     use crate::cache::{
-        CacheKey, CachedResponseEntry, CoordinationKey, LeaderContext, LeaseAcquisition,
-        PublishOutcome, RequestFingerprint, RequestStage,
+        CacheKey, CachedEvaluation, CachedResponseEntry, CoordinationKey, LeaderContext,
+        LeaseAcquisition, PublishOutcome, RequestFingerprint,
     };
     use crate::runtime::EntryClock;
     use asupersync::Cx;
@@ -6038,17 +6059,14 @@ mod persistent {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn lookup(
+    pub(super) fn lookup_evaluation(
         _: &mut super::CacheSlot,
         _: &ProcessInvocation,
         _: &Cx,
         _: [u8; 32],
-        _: RequestStage,
         _: RequestFingerprint,
         _: &str,
-        _: u64,
-    ) -> Option<(Vec<u8>, u64)> {
+    ) -> Option<(CachedEvaluation, u64)> {
         None
     }
 

@@ -52,10 +52,18 @@ directory (`$XDG_CACHE_HOME/sr` or `~/.cache/sr`).
   workspace, session, branch, context epoch, harness and store generation.
   Request fingerprints bind the exact request bytes, candidates, endpoint,
   model alias and policy versions.
-- **Pairing:** a cached wide answer is served only when it needs no rerank (low
-  need) or when the rerank answer for its exact shortlist is cached too.
-  Otherwise the pair is refreshed together, or the run is `cache-miss` when no
-  send is allowed. `--offline` can therefore serve a complete cached pair.
+- **Pairing:** `CacheStore::evaluation` reads the exact wide response and its
+  optional rerank in one bounded SQLite snapshot. Concurrent publication exposes
+  a complete old or new pair; unrelated session and lease writes do not invalidate
+  the lookup. Store incarnation and generation are checked inside the snapshot
+  and again after it ends. Ambiguous slots with multiple reranks are refused.
+  The pipeline serves a wide answer only when it needs no rerank (low need), or
+  when the rerank matches its exact derived shortlist fingerprint, is still fresh,
+  and has the same requested and returned model identities. Matching identities
+  do not establish an immutable model pin. Otherwise both stages are refreshed
+  together, or the run is `cache-miss` when no send is allowed. `--offline` can
+  therefore serve a complete cached pair. The legacy per-stage `response` API
+  retains its conservative read-generation fence.
 - **Accounting:** a served pair reports zero new requests, attempts and tokens.
 - **Recording:** fresh answers are recorded after local evaluation, with receipt
   time as wall-clock milliseconds and the ten-minute TTL.
@@ -67,9 +75,10 @@ directory (`$XDG_CACHE_HOME/sr` or `~/.cache/sr`).
   waits within its remaining budget and can consume the exact recorded pair
   with zero new usage. A missing or partial pair requires reacquiring leadership
   before sending; an active follower cannot bypass its leader near timeout.
-  No transaction spans HTTP. Completion is a later bounded metadata operation;
-  a crash can leave an incomplete lease until expiry. `--no-cache` and
-  `--no-persist` disable cross-process sharing.
+  Both response stages and successful lease completion are committed atomically.
+  A crash before that commit exposes neither a partial evaluation nor a completed
+  lease; an incomplete lease can remain until expiry. No transaction spans HTTP.
+  `--no-cache` and `--no-persist` disable cross-process sharing.
 - **Failure:** an unusable optional store permits uncached ranking. Recording
   failures and unconfirmed lease completion preserve valid answers with bounded
   warnings. Confirmed lease supersession withholds the result. Incompatible
@@ -77,7 +86,8 @@ directory (`$XDG_CACHE_HOME/sr` or `~/.cache/sr`).
 
 ## Verification
 
-The contract is verified in `tests/response_cache_contract.rs` (8 tests, 0 failures):
+The in-memory contract has focused coverage in `tests/response_cache_contract.rs`:
+
 - `per_stage_isolation`: confirms Wide and Rerank responses cannot be cross-retrieved.
 - `shortlist_sensitivity_causes_rerank_miss_when_candidates_change`: verifies that changing candidate set $M$ from 3 to 2 causes a clean Stage 2 cache miss.
 - `truthful_freshness_and_no_ttl_renewal_on_read`: verifies exact elapsed age calculation, absence of read-renewal, and expiration at $t_0 + 601\text{s}$.
@@ -86,3 +96,15 @@ The contract is verified in `tests/response_cache_contract.rs` (8 tests, 0 failu
 - `zero_cost_accounting_for_wholly_cached_executions`: confirms 0 new requests and 0 new tokens for cached runs.
 - `stale_inspection_non_actionable_and_no_hook_fallback`: confirms expired entries yield `None` for live hooks and `is_actionable: false` for inspection views.
 - `namespace_isolation_and_eviction`: verifies multi-session isolation and targeted namespace eviction without cross-session contamination.
+
+Persistent evaluation regressions additionally cover:
+
+- `src/storage/read_view.rs`: a real WAL writer commits between the two row reads;
+  the reader retains one complete snapshot. Unrelated commits, exact keying,
+  ambiguous reranks, wide-only entries, and boot-clock expiration are covered.
+- `tests/cache_pair_read_view.rs`: the atomic API preserves a usable store across
+  unrelated writes and rejects a replaced generation, alongside the legacy
+  per-stage read-fence cases.
+- `tests/real_rank_coordination.rs`: incompatible cached returned models require
+  an offline miss or a full online refresh; a repaired pair is reusable offline
+  with zero new requests.

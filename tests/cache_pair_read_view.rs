@@ -231,3 +231,66 @@ fn standalone_rerank_and_other_namespace_do_not_inherit_a_wide_view() {
     let (_, other) = read(store, [9; 32], RequestStage::Rerank).unwrap();
     assert!(other.is_none());
 }
+
+#[test]
+fn atomic_evaluation_reuses_the_store_after_an_unrelated_peer_commit() {
+    let (path, store) = seed();
+    let (store, _) = read(store, NAMESPACE, RequestStage::Wide).unwrap();
+    let writer = rusqlite::Connection::open(path.join("cache.sqlite3")).unwrap();
+    // A peer's complete, unrelated response changes data_version. The legacy
+    // two-read API must refuse its old view, while an atomic lookup can begin
+    // a fresh view without losing this usable store or paying for a refresh.
+    writer
+        .execute(
+            "INSERT INTO sr_cache_response \
+         SELECT generation,?1,stage,fingerprint,response,received_at_unix_ms,ttl_seconds, \
+                model,model_revision,input_tokens,output_tokens,received_boot_id,received_boot_ms \
+         FROM sr_cache_response WHERE namespace=?2",
+            rusqlite::params![&[9u8; 32][..], &NAMESPACE[..]],
+        )
+        .unwrap();
+    let invocation = ProcessInvocation::enter().unwrap();
+    let cx = invocation.request_cx().unwrap();
+    let (store, pair) = store
+        .evaluation(
+            &invocation,
+            &cx,
+            NAMESPACE,
+            RequestFingerprint::from_bytes([4; 32]),
+        )
+        .unwrap();
+    let pair = pair.unwrap();
+    assert_eq!(pair.wide.response_bytes, b"old-wide");
+    assert_eq!(pair.rerank.unwrap().response_bytes, b"old-rerank");
+    let (_, pair) = store
+        .evaluation(
+            &invocation,
+            &cx,
+            NAMESPACE,
+            RequestFingerprint::from_bytes([4; 32]),
+        )
+        .unwrap();
+    assert!(pair.is_some(), "atomic reads preserve the usable store");
+    assert!(invocation.shutdown());
+}
+
+#[test]
+fn atomic_evaluation_still_rejects_a_replaced_store_generation() {
+    let (path, store) = seed();
+    let writer = rusqlite::Connection::open(path.join("cache.sqlite3")).unwrap();
+    writer
+        .execute("UPDATE sr_cache_meta SET generation=generation+1", [])
+        .unwrap();
+    let invocation = ProcessInvocation::enter().unwrap();
+    let cx = invocation.request_cx().unwrap();
+    let error = store
+        .evaluation(
+            &invocation,
+            &cx,
+            NAMESPACE,
+            RequestFingerprint::from_bytes([4; 32]),
+        )
+        .unwrap_err();
+    assert_eq!(error, StoreError::StaleGeneration);
+    assert!(invocation.shutdown());
+}

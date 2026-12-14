@@ -359,6 +359,75 @@ fn ordinary_two_consumer_success_incurs_one_pair_and_subsequent_exact_offline_re
     assert_eq!(val_c["usage"]["requests"], 0);
 }
 
+#[test]
+fn cached_model_mismatch_refuses_offline_and_refreshes_both_stages() {
+    let f = Fixture::new(CONSENT);
+    f.claude_session("session-cache-model", TASK);
+    let provider = Provider::start(&f, "useful", &[]);
+    let rank = |offline: bool| {
+        let extra = if offline {
+            vec!["--offline", "--timeout-ms", "10000"]
+        } else {
+            vec!["--timeout-ms", "10000"]
+        };
+        let output = f.sr_command(&provider, &extra).output().unwrap();
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), value)
+    };
+    let (status, first) = rank(false);
+    assert_eq!(status, Some(0), "{first}");
+    assert_eq!(first["decision"], "ranked");
+    assert_eq!(first["usage"]["http_attempts"], 2);
+    let (status, cached) = rank(true);
+    assert_eq!(status, Some(0), "{cached}");
+    assert_eq!(cached["cache"]["rerank_hit"], true);
+    assert_eq!(cached["usage"]["http_attempts"], 0);
+
+    let cache = rusqlite::Connection::open(f.cache_dir().join("sr/cache.sqlite3")).unwrap();
+    let bytes: Vec<u8> = cache
+        .query_row(
+            "SELECT response FROM sr_cache_response WHERE stage='rerank'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut response: Value = serde_json::from_slice(&bytes).unwrap();
+    response["model"] = json!("jev-different-revision");
+    assert_eq!(
+        cache
+            .execute(
+                "UPDATE sr_cache_response SET response=?1 WHERE stage='rerank'",
+                [serde_json::to_vec(&response).unwrap()],
+            )
+            .unwrap(),
+        1
+    );
+    drop(cache);
+
+    let (status, refused) = rank(true);
+    assert_eq!(status, Some(11), "{refused}");
+    assert_eq!(refused["decision"], "unavailable");
+    assert_eq!(refused["error"]["kind"], "cache-miss");
+    assert_eq!(refused["usage"]["http_attempts"], 0);
+    let (status, refreshed) = rank(false);
+    assert_eq!(status, Some(0), "{refreshed}");
+    assert_eq!(refreshed["decision"], "ranked");
+    assert_eq!(refreshed["usage"]["http_attempts"], 2);
+    assert_eq!(
+        refreshed["model"]["wide_returned"],
+        refreshed["model"]["rerank_returned"]
+    );
+    let (status, cached) = rank(true);
+    assert_eq!(status, Some(0), "{cached}");
+    assert_eq!(cached["usage"]["http_attempts"], 0);
+    assert_eq!(cached["cache"]["wide_hit"], true);
+    assert_eq!(cached["cache"]["rerank_hit"], true);
+    assert_eq!(
+        stages(&provider.finish()),
+        ["wide", "rerank", "wide", "rerank"]
+    );
+}
+
 /// Whole-invocation budget for the follower.
 ///
 /// 600ms dies in local inspection when the suite runs in parallel, before a

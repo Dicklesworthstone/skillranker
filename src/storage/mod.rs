@@ -44,7 +44,6 @@ pub use ledger::{
 
 use crate::blocking::{BlockingLeafKind, remaining_busy_wait, run_blocking_leaf};
 use crate::cache::{CacheKey, CachedResponseEntry, RequestFingerprint, RequestStage};
-use crate::jev::codec::Usage;
 use crate::runtime::{EntryClock, ProcessInvocation, RuntimeError};
 use crate::sqlite_engine::EngineQualificationError;
 pub use crate::sqlite_engine::{
@@ -664,74 +663,10 @@ impl CacheStore {
                     .transaction_with_behavior(TransactionBehavior::Deferred)?;
                 check_stamp(&tx, expected)?;
                 self.wide_read_view.observe(&tx, namespace, stage)?;
-                let row = tx
-                    .query_row(
-                        "SELECT response, received_at_unix_ms, ttl_seconds, model, \
-                         model_revision, input_tokens, output_tokens, received_boot_id, \
-                         received_boot_ms FROM sr_cache_response \
-                         WHERE generation=?1 AND namespace=?2 AND stage=?3 AND fingerprint=?4",
-                        params![
-                            generation,
-                            &namespace[..],
-                            stage.as_str(),
-                            &fingerprint.as_bytes()[..]
-                        ],
-                        |row| {
-                            Ok((
-                                row.get::<_, Vec<u8>>(0)?,
-                                row.get::<_, i64>(1)?,
-                                row.get::<_, i64>(2)?,
-                                row.get::<_, String>(3)?,
-                                row.get::<_, Option<String>>(4)?,
-                                row.get::<_, i64>(5)?,
-                                row.get::<_, i64>(6)?,
-                                row.get::<_, Option<String>>(7)?,
-                                row.get::<_, Option<i64>>(8)?,
-                            ))
-                        },
-                    )
-                    .optional()?;
+                let entry =
+                    read_view::read_response(&tx, generation, namespace, stage, fingerprint)?;
                 tx.finish()?;
                 check_work(clock, &child)?;
-                // A row whose age on this boot's clock has reached its TTL is
-                // expired whatever the wall clock says, so a clock stepped back
-                // cannot extend it (sr-4t02). Callers still apply wall-clock
-                // freshness; a row is served only while both ages are fresh.
-                let row = row.filter(|(_, _, ttl, _, _, _, _, boot_id, boot_ms)| {
-                    let (Some(boot_id), Some(boot_ms), Some((now_id, now_ms))) =
-                        (boot_id, boot_ms, boot_clock())
-                    else {
-                        return true;
-                    };
-                    let ttl_ms = u64::try_from(*ttl).unwrap_or(0).saturating_mul(1_000);
-                    *boot_id != now_id
-                        || now_ms.saturating_sub(u64::try_from(*boot_ms).unwrap_or(0)) < ttl_ms
-                });
-                let entry = row
-                    .map(
-                        |(response, received, ttl, model, revision, input, output, _, _)| {
-                            let unsigned =
-                                |v: i64| u64::try_from(v).map_err(|_| StoreError::Corrupt);
-                            Ok::<_, StoreError>(CachedResponseEntry {
-                                stage,
-                                request_fingerprint: fingerprint,
-                                response_bytes: response,
-                                received_at_unix_ms: unsigned(received)?,
-                                ttl_seconds: u32::try_from(ttl)
-                                    .ok()
-                                    .filter(|t| (1..=MAX_RESPONSE_TTL_SECONDS).contains(t))
-                                    .ok_or(StoreError::Corrupt)?,
-                                model,
-                                model_revision: revision,
-                                original_usage: Usage {
-                                    input_tokens: unsigned(input)?,
-                                    output_tokens: unsigned(output)?,
-                                },
-                                attempt_id: None,
-                            })
-                        },
-                    )
-                    .transpose()?;
                 Ok((self, entry))
             },
         )
