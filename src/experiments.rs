@@ -9,6 +9,8 @@
 //!    controlling-terminal viewer with explicit live ranking (`p9_frankentui`);
 //! 6. Explicit per-feature P9 gate dispositions (`p9_acceptance_gate`).
 
+pub mod gaps;
+
 use crate::limits::{RERANK_BODY_EXCERPT_SCALARS, RERANK_DESCRIPTION_SCALARS};
 use crate::output::ErrorKind;
 use crate::privacy::redaction::{REDACTION_MARKER, Redactor};
@@ -1630,7 +1632,7 @@ pub fn p9_experiment_dispositions() -> Value {
                 "disposition": "shipped-cli-diagnostics",
                 "default_production_selector_changed": false,
                 "budget_neutral": true,
-                "summary": "`sr doctor --descriptions` and `sr gaps` report duplicate 160-scalar wide prefixes, missing metadata, and suspected coverage gaps."
+                "summary": "`sr doctor --descriptions` reports metadata and recorded rerank corrections. `sr gaps --examples FILE` adds bounded redacted Quill example neighbors and lexical topics, with optional current authorized-roster neighbors; metadata-only reports remain available without retained prose."
             },
             {
                 "id": "p9_frankentui",

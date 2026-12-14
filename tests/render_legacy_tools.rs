@@ -345,8 +345,7 @@ fn mirrored_large_results_cannot_bypass_tool_excerpt_or_disclosure_limits() {
         let mut input = context(role, &format!(" \n{body}\n "), "Explain the parser failure");
         input.events[1].tool.as_mut().unwrap().result = Some(PrivateText::new(body.clone()));
         let original = input.clone();
-        let (payload, receipt) =
-            render_context_and_receipt(&input, &Default::default()).unwrap();
+        let (payload, receipt) = render_context_and_receipt(&input, &Default::default()).unwrap();
         let wire = String::from_utf8(payload.to_json_bytes().unwrap()).unwrap();
         assert!(!wire.contains(secret));
         assert_eq!(wire.matches("BODY_MARKER_BEGIN").count(), 1);
@@ -358,11 +357,17 @@ fn mirrored_large_results_cannot_bypass_tool_excerpt_or_disclosure_limits() {
         );
         assert!(payload.total_message_scalars() < 400);
         assert_eq!(
-            receipt.category(SourceCategory::ToolEvents).unwrap().included_count,
+            receipt
+                .category(SourceCategory::ToolEvents)
+                .unwrap()
+                .included_count,
             1
         );
         assert_eq!(
-            receipt.category(SourceCategory::MessageHistory).unwrap().included_count,
+            receipt
+                .category(SourceCategory::MessageHistory)
+                .unwrap()
+                .included_count,
             1
         );
         assert_eq!(receipt.total_omitted, 0, "mirrors are one logical source");
@@ -397,8 +402,7 @@ fn structured_results_are_authoritative_over_distinct_raw_message_text() {
             &"PRIVATE_RAW_COPY_CANARY ".repeat(400),
             "Why did the command fail?",
         );
-        let (payload, receipt) =
-            render_context_and_receipt(&input, &Default::default()).unwrap();
+        let (payload, receipt) = render_context_and_receipt(&input, &Default::default()).unwrap();
         let wire = String::from_utf8(payload.to_json_bytes().unwrap()).unwrap();
         assert!(!wire.contains("PRIVATE_RAW_COPY_CANARY"));
         assert!(wire.contains("parser rejected the input"));
@@ -437,8 +441,7 @@ fn distinct_legacy_and_dedicated_call_ids_retain_their_known_outcomes() {
         second.tool.as_mut().unwrap().result = Some(PrivateText::new("all tests passed"));
         input.events[2].parent_id = Some(EventId::new("second").unwrap());
         input.events.insert(2, second);
-        let (payload, receipt) =
-            render_context_and_receipt(&input, &Default::default()).unwrap();
+        let (payload, receipt) = render_context_and_receipt(&input, &Default::default()).unwrap();
         let statuses: Vec<_> = payload
             .recent_messages
             .iter()
@@ -450,10 +453,8 @@ fn distinct_legacy_and_dedicated_call_ids_retain_their_known_outcomes() {
 
         // Reusing the first call's exact ID must invalidate both claimed
         // outcomes, whether the second receipt is legacy or dedicated.
-        input.events[2].tool.as_mut().unwrap().call_id =
-            Some(ToolCallId::new("compile").unwrap());
-        let (payload, receipt) =
-            render_context_and_receipt(&input, &Default::default()).unwrap();
+        input.events[2].tool.as_mut().unwrap().call_id = Some(ToolCallId::new("compile").unwrap());
+        let (payload, receipt) = render_context_and_receipt(&input, &Default::default()).unwrap();
         let statuses: Vec<_> = payload
             .recent_messages
             .iter()

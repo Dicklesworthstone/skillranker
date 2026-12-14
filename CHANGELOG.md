@@ -4,6 +4,12 @@
 
 ### Added
 
+- `sr gaps --examples FILE` connects suspected gap metadata to explicitly supplied,
+  expiring request excerpts. Bounded local Quill lookup reports related examples,
+  lexical clusters, unclustered cases, and optional current skill neighbors from
+  an authorized `--roster FILE`. Full-field redaction precedes indexing and
+  excerpts; missing, expired, unmatched and degraded evidence remain visible.
+  The analysis makes no provider calls and retains no text by default.
 - `sr eval --online --complete-stages` collects real rerank evidence below the
   production gate under the existing request and runtime caps. Reports separate
   measurement completeness from the gated decision, retain supplemental costs

@@ -335,6 +335,23 @@ pub fn registry() -> Value {
             "roster_previews": "separate wide request and complete local inventory bindings",
         },
         "features": {
+            "gap_example_analysis": {
+                "implemented": true,
+                "command": "gaps --examples FILE",
+                "evidence_schema_version": crate::experiments::gaps::GAP_TEXT_SCHEMA_VERSION,
+                "example_limit": crate::experiments::gaps::MAX_EXAMPLES,
+                "evidence_bytes": crate::experiments::gaps::MAX_EVIDENCE_BYTES,
+                "max_retention_ms": crate::experiments::gaps::MAX_RETENTION_MS,
+                "excerpt_scalars": crate::experiments::gaps::MAX_EXCERPT_SCALARS,
+                "display_excerpt_scalars": crate::experiments::gaps::MAX_DISPLAY_EXCERPT_SCALARS,
+                "neighbor_limit": crate::experiments::gaps::MAX_NEIGHBORS,
+                "roster": "optional-explicit-authorized-manifest",
+                "search_engine": "frankensearch-quill",
+                "actionable": false,
+                "read_only": true,
+                "provider_calls": false,
+                "retains_text": false,
+            },
             "description_diagnostics": {
                 "implemented": true,
                 "command": "doctor --descriptions",

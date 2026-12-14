@@ -1833,12 +1833,65 @@ where that measurement was not retained. Inspection opens SQLite read-only,
 does not initialize or migrate storage, and makes no provider requests. JSON and
 table reports share the 2 MiB output limit.
 
-Gap reports identify **suspected** missing coverage while
-showing retrieval and context quality. Text clustering requires separately enabled
-retention of redacted excerpts; metadata cannot reconstruct a private request.
-Quill retrieves retained examples and candidate neighbors; optional local
-clustering operates on those examples. Neither command edits skills or invokes a
-skill manager.
+### Inspect recurring gap examples and nearby skills
+
+Gap reports identify **suspected** missing coverage while showing retrieval and
+context quality. Add an explicitly selected example file to see what the signals
+are about:
+
+```bash
+sr gaps --input gap_events.json --examples gap_examples.json --json
+sr gaps --examples gap_examples.json --roster roster.json --table
+```
+
+The first command joins examples to supplied gap observations; the second joins
+them to the ordinary retained ledger evidence and inspects the explicitly selected
+authorized roster. Without `--examples`, the existing metadata report is unchanged.
+Metadata-only history cannot reconstruct a private request.
+
+The example manifest has this shape. Use the actual capture and expiry times in
+UTC epoch milliseconds; the values below illustrate the format:
+
+```json
+{
+  "schema_version": 1,
+  "examples": [
+    {
+      "event_id": "event-a",
+      "excerpt": "Diagnose Rust borrow conflicts in the parser state machine",
+      "captured_at_unix_ms": 1797206400000,
+      "expires_at_unix_ms": 1797292800000
+    }
+  ]
+}
+```
+
+Each example must have a unique event ID, at most 4,096 Unicode scalars, and an
+expiry after capture and within seven days. Future capture times and malformed
+retention intervals are rejected. Expired examples are counted and omitted.
+Expiry controls inclusion in analysis; manage the source file's retention
+separately. The manifest is bounded to 16 MiB and 1,000 examples.
+
+The added `example_analysis` report contains redacted excerpts, nearest examples,
+lexical clusters, unclustered event IDs, and optional nearby skill matches. Quill
+performs local search over the usable examples and selected roster. Clusters use
+mutual neighbor relationships with at least two shared content terms and a token
+Jaccard overlap of at least 0.25. These are lexical similarities, not semantic
+embeddings, measured usefulness, or evidence that a new skill is needed.
+
+Complete fields are redacted before indexing or shortening; displayed request
+excerpts are capped at 512 scalars. Each example has at most five example
+neighbors and five skill neighbors. Reports expose missing, unmatched, expired,
+degraded, empty, and non-gap evidence instead of filling it with guessed text.
+They retain unknown context and absent measurements as unknown.
+
+`--roster` uses the same authorized file imports, invocation restrictions, and
+precedence as roster inspection. Matches carry the inspected skill ID, invocation
+name, content hash, and a bounded description excerpt. They are current inventory
+matches for review, not actionable recommendations or an assessment of a live
+session's exclusions, loaded skills, or snoozes. No roster is discovered unless
+`--roster` is explicitly supplied. Both JSON and table reports remain bounded to
+2 MiB. Analysis uses no provider and writes no retained text or skill files.
 
 ## Evaluation, Sampling, And Risk Monitoring
 
