@@ -440,6 +440,29 @@ struct FailureRecording {
     attempts: Vec<crate::storage::NewProviderAttempt>,
 }
 
+impl FailureRecording {
+    fn new(
+        ledger_dir: Option<&Path>,
+        context: &NormalizedContext,
+        identity: &RankingRecordIdentity,
+        mode_channel: &str,
+    ) -> Self {
+        Self {
+            ledger_dir: ledger_dir.map(Path::to_path_buf),
+            workspace_root: identity.workspace_root.clone(),
+            session_id: identity.session_id.clone(),
+            agent_branch: context
+                .branch_id
+                .as_ref()
+                .map_or_else(|| "main".to_string(), |branch| branch.as_str().to_owned()),
+            mode_channel: mode_channel.to_owned(),
+            policy_version: "ranking-v1",
+            event_id: identity.event_id.clone(),
+            attempts: Vec::new(),
+        }
+    }
+}
+
 impl Progress {
     /// Rebuild the stashed attempt rows from the session as it stands now.
     ///
@@ -1138,7 +1161,7 @@ async fn execute_pipeline_supplied(
     // those runs have finished and must not retain their generated/in-flight row.
     // Recording is optional and best effort; failure to write does not change
     // the error the caller sees. Disabled ledger policy never arms this state.
-    finalize_failed_recording(invocation, &mut progress, result.as_ref().err());
+    finalize_failed_recording(invocation, &mut progress, terminal_failure_kind(&result));
     // Release a led lease on every path. Followers then find the recorded
     // pair, or send themselves when this run recorded nothing.
     let mut completion_superseded = false;
@@ -1304,7 +1327,7 @@ async fn execute_pipeline_supplied(
         progress.pending_ledger = None;
         Ok(doc)
     });
-    finalize_failed_recording(invocation, &mut progress, result.as_ref().err());
+    finalize_failed_recording(invocation, &mut progress, terminal_failure_kind(&result));
     let result = result.or_else(|failure| {
         let Some(admitted) = &progress.admitted else {
             return Err(failure);
@@ -2594,6 +2617,23 @@ async fn rank_once(
     )
     .with_normalized_leaf(normalized_leaf.as_ref())
     .with_channel(mode_channel);
+
+    // A known turn can fail before there is a roster or provider request:
+    // missing task context, exact resolution and lexical misses all belong in
+    // the operational denominator. Arm only metadata here; finalization writes
+    // the actual typed failure once, without inventing stage or roster evidence.
+    // Unknown imports and unattributed native turns keep their existing later
+    // provider-accounting path, rather than guessing a durable early identity.
+    if matches!(gate.ledger(), StoreAccess::Enabled)
+        && attributable_failure_context(&normalized_context, source_selection.target())
+    {
+        progress.failed_recording = Some(FailureRecording::new(
+            args.ledger_dir.as_deref(),
+            &normalized_context,
+            &record_identity,
+            mode_channel,
+        ));
+    }
 
     if normalized_context.current_request.event_id.is_none() {
         let derived = derive_request_event_id(&normalized_context);
@@ -4403,20 +4443,14 @@ async fn rank_once(
     // here, while the context that names it is still in scope.
     // The in-flight and failure paths share this optional recording state. Do
     // not even open an existing ledger when the user's effect policy disables it.
-    progress.failed_recording =
-        matches!(gate.ledger(), StoreAccess::Enabled).then(|| FailureRecording {
-            ledger_dir: args.ledger_dir.clone(),
-            workspace_root: record_identity.workspace_root.clone(),
-            session_id: record_identity.session_id.clone(),
-            agent_branch: normalized_context
-                .branch_id
-                .as_ref()
-                .map_or_else(|| "main".to_string(), |b| b.as_str().to_string()),
-            mode_channel: mode_channel.to_string(),
-            policy_version: "ranking-v1",
-            event_id: record_identity.event_id.clone(),
-            attempts: Vec::new(),
-        });
+    if matches!(gate.ledger(), StoreAccess::Enabled) && progress.failed_recording.is_none() {
+        progress.failed_recording = Some(FailureRecording::new(
+            args.ledger_dir.as_deref(),
+            &normalized_context,
+            &record_identity,
+            mode_channel,
+        ));
+    }
     // Written before the first send, so an invocation killed while waiting on the
     // provider is not simply absent from the ledger. `unavailable` and `generated`
     // are the truth at this moment: work has started, nothing has been decided, and
@@ -6960,6 +6994,33 @@ struct RankingRecordIdentity {
     session_id: String,
 }
 
+/// Early failures have no paid attempt to account for. Require the source's
+/// real turn identity instead of creating a durable record from a fallback
+/// session, a guessed branch or a prompt-text hash. Normalized producers remain
+/// isolated by `RankingRecordIdentity`; their IDs never identify native events.
+fn attributable_failure_context(context: &NormalizedContext, source: &SourceTarget) -> bool {
+    if context.session_id.is_none()
+        || context.current_request.event_id.is_none()
+        || context.branch_id.is_none()
+    {
+        return false;
+    }
+    match source {
+        SourceTarget::NormalizedFile(_) | SourceTarget::NormalizedStdin => {
+            context.producer_id.is_some()
+                && context.agent_id.is_some()
+                && context.context_epoch.is_some()
+        }
+        SourceTarget::ClaudeTranscript(_)
+        | SourceTarget::ClaudeHookStdin
+        | SourceTarget::PiTranscript(_)
+        | SourceTarget::CodexTranscript(_) => true,
+        // Cass exports do not establish the native session's attribution.
+        // Their existing provider-attempt accounting remains separate.
+        SourceTarget::CassSession(_) => false,
+    }
+}
+
 impl RankingRecordIdentity {
     /// A producer can select two different continuations of the same prompt.
     /// Keep their decisions and feedback distinct without changing legacy IDs.
@@ -7219,15 +7280,34 @@ fn record_inflight_ranking(
 const LATE_FAILURE_RECORD_GRACE_MS: u64 = 300;
 const LATE_FAILURE_RECORD_LIMIT_MS: u64 = 600;
 
+/// Some local admission failures already carry a validated output document.
+/// They are operational failures just like an error tuple, not successful
+/// rankings that can disappear from the ledger. Retain only the contract kind,
+/// never the document's diagnostics or other free-form input.
+fn terminal_failure_kind(result: &Result<OutputDocument, PipelineFailure>) -> Option<&str> {
+    match result {
+        Err(error) => Some(error.1),
+        Ok(document)
+            if matches!(
+                document.kind(),
+                OutputKind::Decision(crate::output::Decision::Unavailable)
+            ) =>
+        {
+            document.as_value()["error"]["kind"].as_str()
+        }
+        Ok(_) => None,
+    }
+}
+
 /// Take each failure record once, including local decisions whose deferred
 /// outcome has not yet written an in-flight row. Storage's duplicate-delivery
 /// rules stay intact: a later invocation cannot overwrite a prepared success.
 fn finalize_failed_recording(
     invocation: &ProcessInvocation,
     progress: &mut Progress,
-    error: Option<&PipelineFailure>,
+    error_kind: Option<&str>,
 ) {
-    let Some(error) = error else { return };
+    let Some(error_kind) = error_kind else { return };
     if let Some(pending) = progress.pending_ledger.take() {
         progress.failed_recording = Some(FailureRecording {
             ledger_dir: match pending.location {
@@ -7243,20 +7323,18 @@ fn finalize_failed_recording(
             attempts: pending.attempts,
         });
     }
-    if let Some(recording) = progress.failed_recording.take()
-        && !matches!(
-            record_failed_attempts(
-                invocation,
-                &recording,
-                error.1,
-                invocation.clock().now().as_millis(),
-                &progress.metrics,
-                &progress.evaluated.ranking_evidence(),
-            ),
-            Ok(true)
-        )
-    {
-        progress.ledger_finalization_unconfirmed += 1;
+    if let Some(recording) = progress.failed_recording.take() {
+        match record_failed_attempts(
+            invocation,
+            &recording,
+            error_kind,
+            invocation.clock().now().as_millis(),
+            &progress.metrics,
+            &progress.evaluated.ranking_evidence(),
+        ) {
+            Ok(true) => progress.evaluated.ledger_recorded = true,
+            _ => progress.ledger_finalization_unconfirmed += 1,
+        }
     }
 }
 

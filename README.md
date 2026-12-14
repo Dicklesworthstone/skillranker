@@ -1829,6 +1829,16 @@ last 30 days, cap events at 1,000 and proposals at 200, and identify truncation.
 Missing or unreadable storage produces an error. Supplied JSON is limited to
 16 MiB and 10,000 unique observations; rendered reports are bounded to 2 MiB.
 
+When a ranking has established an attributable session and turn, its terminal
+local failures also enter an initialized ledger. This includes an empty Quill
+overflow search, missing task context, and an unresolved explicit skill request.
+`sr stats` includes them in the availability counts, and `sr gaps` can surface
+retained `retrieval-empty` events without requiring a saved replay case. These
+records contain metadata only: stages that never ran have no need or fit scores,
+and a failure without a captured roster cannot establish historical membership.
+Invalid inputs without an attributable session remain unrecorded. The usual
+`--no-ledger`, `--no-persist`, and `--dry-run` controls still disable recording.
+
 `sr doctor --descriptions` flags missing metadata and duplicate visible prefixes,
 then reads the current workspace's retained ranking history to identify **rerank
 correction candidates**. Use `--dir DIR` to select an initialized ledger, or omit
