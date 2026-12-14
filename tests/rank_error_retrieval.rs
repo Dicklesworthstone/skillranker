@@ -107,6 +107,15 @@ fn event(id: &str, role: &str, kind: &str, text: &str, tool: Value) -> Value {
 }
 
 fn run(fillers: usize, mode: &str, evaluation: bool) -> (Value, StageEvidence, Vec<Request>) {
+    run_with_inline_role(fillers, mode, evaluation, None)
+}
+
+fn run_with_inline_role(
+    fillers: usize,
+    mode: &str,
+    evaluation: bool,
+    inline_role: Option<&str>,
+) -> (Value, StageEvidence, Vec<Request>) {
     let workspace = std::env::temp_dir().join(format!(
         "sr-error-retrieval-{}-{}",
         std::process::id(),
@@ -124,24 +133,56 @@ fn run(fillers: usize, mode: &str, evaluation: bool) -> (Value, StageEvidence, V
             "General housekeeping routines",
         );
     }
+    let mut events = vec![event(
+        "task",
+        "user",
+        "message",
+        "Investigate the failure",
+        Value::Null,
+    )];
+    if let Some(role) = inline_role {
+        events.push(event(
+            "inline",
+            role,
+            "message",
+            "",
+            json!({
+                "call_id": "compile", "name": "Bash", "status": "failed",
+                "arguments": "cargo test", "result": "error: heapbufferuseafterfree"
+            }),
+        ));
+    } else {
+        events.extend([
+            event(
+                "invoke",
+                "assistant",
+                "tool_invocation",
+                "",
+                json!({
+                    "call_id": "compile", "name": "Bash", "status": "attempted",
+                    "arguments": "cargo test", "result": null
+                }),
+            ),
+            event(
+                "result",
+                "tool",
+                "tool_result",
+                "",
+                json!({
+                    "call_id": "compile", "name": "Bash", "status": "failed",
+                    "arguments": null, "result": "error: heapbufferuseafterfree"
+                }),
+            ),
+        ]);
+    }
+    events.push(event("current", "user", "message", "continue", Value::Null));
     let context = serde_json::to_vec(&json!({
         "schema_version": 1, "harness": "claude_code", "producer_id": "error-retrieval-fixture",
         "workspace_root": workspace.to_string_lossy(), "session_id": "session",
         "agent_id": null, "branch_id": null, "context_epoch": null,
         "current_request": {"event_id": "current", "text": "continue",
             "attachments_omitted": false, "essential_attachment_missing": false},
-        "events": [
-            event("task", "user", "message", "Investigate the failure", Value::Null),
-            event("invoke", "assistant", "tool_invocation", "", json!({
-                "call_id": "compile", "name": "Bash", "status": "attempted",
-                "arguments": "cargo test", "result": null
-            })),
-            event("result", "tool", "tool_result", "", json!({
-                "call_id": "compile", "name": "Bash", "status": "failed",
-                "arguments": null, "result": "error: heapbufferuseafterfree"
-            })),
-            event("current", "user", "message", "continue", Value::Null)
-        ],
+        "events": events,
         "explicit_skill_references": [], "supplied_loads": []
     }))
     .unwrap();
@@ -248,6 +289,40 @@ fn diagnostic_only_match_is_admitted_by_live_and_evaluation_overflow() {
             assert!(evidence.quill_ranked);
             assert_eq!(evidence.lexical.as_ref().unwrap().len(), 1);
         }
+    }
+}
+
+#[test]
+fn legacy_inline_diagnostics_reach_production_and_evaluation_candidate_admission() {
+    for role in ["assistant", "tool"] {
+        for evaluation in [false, true] {
+            let (output, evidence, requests) =
+                run_with_inline_role(254, "standard", evaluation, Some(role));
+            assert_eq!(output["reason"], "low-need", "{role}: {output}");
+            assert_eq!(output["roster"]["wide_candidates"], 1, "{output}");
+            assert_eq!(requests.len(), 1);
+            let Question::Choice { criteria, .. } = &requests[0].questions()["which"] else {
+                panic!("expected wide choices");
+            };
+            assert_eq!(criteria.len(), 2, "one diagnostic match plus none");
+            assert!(
+                criteria
+                    .values()
+                    .any(|text| text.contains("heapbufferuseafterfree"))
+            );
+            if evaluation {
+                assert!(evidence.quill_ranked);
+                assert_eq!(evidence.lexical.as_ref().unwrap().len(), 1);
+            }
+        }
+    }
+    for mode in ["no-tools", "minimal"] {
+        let (output, _, requests) = run_with_inline_role(254, mode, true, Some("assistant"));
+        assert_eq!(output["error"]["kind"], "retrieval-empty", "{output}");
+        assert!(
+            requests.is_empty(),
+            "omitted diagnostics cannot authorize a request"
+        );
     }
 }
 

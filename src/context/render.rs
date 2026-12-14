@@ -195,6 +195,15 @@ pub(crate) fn retrieval_error_context_with_branch(
                 // a supplied tool payload cannot turn it into a diagnostic.
                 event.tool = None;
             } else if let Some(tool) = &mut event.tool {
+                // The original legacy message proved that both invocation
+                // and result were present. Preserve that fact before removing
+                // private arguments: the shared associator deliberately
+                // refuses a result-only Message as an orphan. Normalize only
+                // this selected clone so calls still pass through its exact
+                // identity, ambiguity, and turn-boundary checks.
+                if event.kind == EventKind::Message {
+                    event.kind = EventKind::ToolInvocation;
+                }
                 tool.arguments = None;
             }
             Some(event)

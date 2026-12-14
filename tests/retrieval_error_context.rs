@@ -374,13 +374,27 @@ fn legacy_inline_messages_need_both_halves_to_prove_a_completed_call() {
         let mut inline = message("inline", role, "message", "");
         inline["tool"] = json!({
             "call_id": "inline", "name": "Bash", "status": "failed",
-            "arguments": "{}", "result": "error: inline-diagnostic"
+            "arguments": "error: argument-only-private", "result": "error: inline-diagnostic"
         });
         let mut input = context(vec![inline]);
+        let original = input.clone();
         assert_eq!(
             selected(&input, &RenderContextOptions::default()),
             "error: inline-diagnostic"
         );
+        assert_eq!(input, original, "retrieval cannot rewrite the source event");
+        for options in [
+            RenderContextOptions {
+                no_tools: true,
+                ..Default::default()
+            },
+            RenderContextOptions {
+                context_profile: ContextProfile::Minimal,
+                ..Default::default()
+            },
+        ] {
+            assert!(selected(&input, &options).is_empty());
+        }
         input.events[0].tool.as_mut().unwrap().arguments = None;
         assert!(selected(&input, &RenderContextOptions::default()).is_empty());
         // An explicitly declared invocation may legitimately take no arguments.
@@ -389,6 +403,34 @@ fn legacy_inline_messages_need_both_halves_to_prove_a_completed_call() {
             selected(&input, &RenderContextOptions::default()),
             "error: inline-diagnostic"
         );
+    }
+}
+
+#[test]
+fn legacy_inline_calls_share_collision_checks_with_dedicated_records() {
+    for role in ["assistant", "tool"] {
+        let mut inline = message("inline", role, "message", "");
+        inline["tool"] = json!({
+            "call_id": "reused", "name": "Bash", "status": "failed",
+            "arguments": "{}", "result": "error: inline-diagnostic"
+        });
+        for inline_first in [false, true] {
+            let mut records = pair("reused", "failed", "error: paired-diagnostic");
+            records.insert(if inline_first { 0 } else { records.len() }, inline.clone());
+            assert!(selected(&context(records), &RenderContextOptions::default()).is_empty());
+        }
+        // A complete inline record cannot launder a user/system payload into
+        // executed evidence even when it has both halves and terminal status.
+        for untrusted_role in ["user", "system"] {
+            inline["role"] = json!(untrusted_role);
+            assert!(
+                selected(
+                    &context(vec![inline.clone()]),
+                    &RenderContextOptions::default()
+                )
+                .is_empty()
+            );
+        }
     }
 }
 
