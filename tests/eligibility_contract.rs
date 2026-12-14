@@ -418,13 +418,52 @@ fn compaction_invalidates_reference_reuse_through_real_extraction() {
     );
 }
 
+#[test]
+fn only_the_current_branch_suffix_can_prove_a_version_present() {
+    let r = Roster::new();
+    let mut old = evidence(&r, "docs");
+    old.source_content = Some(ContentHash::from_bytes(b"old version"));
+    let (branch, mut records) = Session::new()
+        .load(&r, "docs", evidence(&r, "docs"))
+        .compact()
+        .load(&r, "docs", old)
+        .load(&r, "docs", evidence(&r, "docs"))
+        .state();
+    assert_eq!(records.len(), 3);
+    // Even a mistakenly relabeled stale record cannot authorize suppression.
+    records[0].epoch = branch.current_epoch.clone();
+    let verdict = |records: &[LoadedSkillRecord]| {
+        admit(
+            &r.pick(&["docs"]),
+            &BTreeSet::new(),
+            LoadedState {
+                branch: Some(&branch),
+                records,
+            },
+        )
+        .verdict
+    };
+    assert_eq!(verdict(&records[..2]), None);
+    assert_eq!(
+        verdict(&records),
+        Some(Verdict::Abstain(AbstainReason::AlreadyLoaded))
+    );
+    records.reverse();
+    assert_eq!(
+        verdict(&records),
+        Some(Verdict::Abstain(AbstainReason::AlreadyLoaded))
+    );
+}
+
 /// A label and the change it makes to otherwise-proving load evidence.
 type EvidenceChange = (&'static str, fn(&mut SkillMatch));
 
 #[test]
 fn unknown_or_changed_versions_arguments_and_turn_scope_prove_nothing() {
     let r = Roster::new();
-    let variants: [EvidenceChange; 4] = [
+    let variants: [EvidenceChange; 6] = [
+        ("workflow load", |m| m.usage_kind = SkillUsageKind::Workflow),
+        ("unknown load", |m| m.usage_kind = SkillUsageKind::Unknown),
         ("unknown version", |m| m.source_content = None),
         ("older version", |m| {
             m.source_content = Some(ContentHash::from_bytes(b"old"))

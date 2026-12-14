@@ -297,6 +297,64 @@ impl SkillSuppressionVerdict {
     }
 }
 
+/// A ranking pass may visit thousands of bindings. Establish membership
+/// in the current branch epoch once, then look up just the versions that can
+/// prove a specific reference present. Borrow all identities and hashes.
+#[derive(Default)]
+pub(crate) struct ReusableReferences<'a> {
+    versions: BTreeMap<(&'a SkillId, &'a ContentHash), BTreeSet<Option<&'a ContentHash>>>,
+}
+
+impl<'a> ReusableReferences<'a> {
+    pub(crate) fn collect(branch: Option<&ActiveBranch>, records: &'a [LoadedSkillRecord]) -> Self {
+        let mut index = Self::default();
+        let Some(branch) = branch.filter(|_| !records.is_empty()) else {
+            return index;
+        };
+        // A claimed epoch cannot revive an observation made before the
+        // latest compaction. The marker itself is not a skill invocation.
+        let current_events: BTreeSet<_> = branch
+            .events
+            .iter()
+            .rev()
+            .take_while(|event| event.kind != EventKind::Compaction)
+            .filter_map(|event| event.event_id.as_ref())
+            .collect();
+        for record in records {
+            let (Some(id), Some(source)) = (&record.event_id, &record.source_content) else {
+                continue;
+            };
+            if record.usage_kind != SkillUsageKind::Reference
+                || record.epoch != branch.current_epoch
+                || record.has_dynamic_arguments
+                || record.turn_scoped
+                || !current_events.contains(id)
+            {
+                continue;
+            }
+            index
+                .versions
+                .entry((&record.skill_id, source))
+                .or_default()
+                .insert(record.rendered_content.as_ref());
+        }
+        index
+    }
+
+    pub(crate) fn contains(
+        &self,
+        id: &SkillId,
+        source: &ContentHash,
+        rendered: Option<&ContentHash>,
+    ) -> bool {
+        self.versions.get(&(id, source)).is_some_and(|versions| {
+            // Source is always required. A rendered version only imposes
+            // an additional constraint when both sides supply one.
+            rendered.is_none() || versions.contains(&None) || versions.contains(&rendered)
+        })
+    }
+}
+
 /// Evaluate candidate skill eligibility against prior loaded-state records.
 ///
 /// Embedded invariant:
@@ -337,54 +395,13 @@ pub fn evaluate_loaded_skill_eligibility(
         };
     }
 
-    let active_event_ids = branch.event_id_set();
-
-    // Check if a matching reusable reference is proven present in current epoch
-    for record in loaded_records {
-        if record.skill_id != *candidate_skill_id {
-            continue;
-        }
-
-        // Must be proven on the active branch; an unidentified load proves nothing.
-        if !record
-            .event_id
-            .as_ref()
-            .is_some_and(|event_id| active_event_ids.contains(event_id))
-        {
-            continue; // Loaded on a sibling branch or fork, or unattributed
-        }
-
-        // Must be in the current context epoch (compaction invalidates presence assumption)
-        if record.epoch != branch.current_epoch {
-            continue; // Compaction occurred after this load
-        }
-
-        // Must not have dynamic arguments
-        if record.has_dynamic_arguments {
-            continue; // Dynamic invocation cannot establish reusable reference presence
-        }
-
-        // Must not be turn-scoped
-        if record.turn_scoped {
-            continue; // Turn-scoped permissions/loads do not survive across turns
-        }
-
-        // Source content hash must be known on both sides and match
-        if candidate_source_hash.is_none()
-            || candidate_source_hash != record.source_content.as_ref()
-        {
-            continue; // Unknown or mismatched version
-        }
-
-        // Rendered content hash must match if known
-        if let (Some(cand_rend), Some(rec_rend)) =
-            (candidate_rendered_hash, record.rendered_content.as_ref())
-            && cand_rend != rec_rend
-        {
-            continue; // Rendered output mismatch
-        }
-
-        // All conditions satisfied: proven available reusable reference!
+    if let Some(source) = candidate_source_hash
+        && ReusableReferences::collect(Some(branch), loaded_records).contains(
+            candidate_skill_id,
+            source,
+            candidate_rendered_hash,
+        )
+    {
         return SkillSuppressionVerdict::Suppressed {
             skill_id: candidate_skill_id.clone(),
             reason: "reusable reference is proven available in current epoch with matching version"

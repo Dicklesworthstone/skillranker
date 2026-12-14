@@ -5,9 +5,8 @@
 //! No stage reads priors, phase or blended scores, so none of those can re-admit
 //! a candidate an earlier stage removed. Scoring the survivors is separate.
 
-use crate::context::{
-    ActiveBranch, LoadedSkillRecord, SkillUsageKind, evaluate_loaded_skill_eligibility,
-};
+use crate::context::branch::ReusableReferences;
+use crate::context::{ActiveBranch, LoadedSkillRecord};
 use crate::identity::SkillId;
 use crate::output::ErrorKind;
 use crate::roster::UsageKind;
@@ -133,21 +132,17 @@ pub struct LoadedState<'a> {
 /// Only a reusable reference whose complete content is proven present in the
 /// current epoch at a matching version is suppressed. Workflows, unknown kinds,
 /// forked skills and dynamically rendered skills always stay eligible.
-fn proven_loaded(skill: &AdvisorySkill<'_>, loaded: LoadedState<'_>) -> bool {
+fn proven_loaded(skill: &AdvisorySkill<'_>, loaded: &ReusableReferences<'_>) -> bool {
     let record = skill.record;
     if record.usage_kind != UsageKind::Reference || record.forked_context || record.dynamic_content
     {
         return false;
     }
-    evaluate_loaded_skill_eligibility(
+    loaded.contains(
         &skill.binding.id,
-        SkillUsageKind::Reference,
-        Some(&record.source_content),
+        &record.source_content,
         record.rendered_content.as_ref(),
-        loaded.branch,
-        loaded.records,
     )
-    .is_suppressed()
 }
 
 /// Candidates surviving the policy stages, plus what each stage removed.
@@ -193,9 +188,10 @@ pub fn admit<'a>(
             verdict: Some(Verdict::Abstain(AbstainReason::Excluded)),
         };
     }
+    let reusable = ReusableReferences::collect(loaded.branch, loaded.records);
     let mut admitted = Vec::with_capacity(policy.len());
     for skill in policy {
-        if proven_loaded(&skill, loaded) {
+        if proven_loaded(&skill, &reusable) {
             removed.push((skill.binding.id.clone(), Exclusion::AlreadyLoaded));
         } else {
             admitted.push(skill);
