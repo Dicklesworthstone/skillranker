@@ -1710,6 +1710,139 @@ pub struct NewRankingCandidate {
     pub exclusion_reason: Option<String>,
 }
 
+/// The exact outcome whose completed output may be recorded as an emission.
+///
+/// This stays local to the publishing invocation. An event ID or a successful
+/// duplicate ranking write alone is not evidence that the row still describes
+/// the decision and candidates that were actually written to stdout.
+#[derive(Clone, Debug)]
+pub struct PreparedEmission {
+    event: NewRankingEvent,
+    candidates: Vec<NewRankingCandidate>,
+}
+
+impl PreparedEmission {
+    pub fn new(event: &NewRankingEvent, candidates: &[NewRankingCandidate]) -> Self {
+        let mut candidates = candidates.to_vec();
+        candidates.sort_by(|left, right| {
+            (left.stage.as_str(), &left.skill_id).cmp(&(right.stage.as_str(), &right.skill_id))
+        });
+        Self {
+            event: event.clone(),
+            candidates,
+        }
+    }
+
+    pub fn event_id(&self) -> &str {
+        &self.event.event_id
+    }
+
+    pub fn decision(&self) -> DecisionKind {
+        self.event.decision
+    }
+
+    fn matches_recorded(&self, tx: &rusqlite::Transaction<'_>) -> Result<bool, StoreError> {
+        let event = &self.event;
+        let matches: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ranking_events
+             WHERE event_id = ?1 AND workspace_root = ?2 AND session_id = ?3
+               AND agent_branch = ?4 AND mode_channel = ?5 AND policy_version = ?6
+               AND schema_version = ?7 AND decision = ?8 AND reason = ?9
+               AND snapshot_id IS ?10)",
+            params![
+                event.event_id,
+                event.workspace_root,
+                event.session_id,
+                event.agent_branch,
+                event.mode_channel,
+                event.policy_version,
+                event.schema_version,
+                event.decision.as_str(),
+                event.reason,
+                event.snapshot_id,
+            ],
+            |row| row.get(0),
+        )?;
+        if !matches {
+            return Ok(false);
+        }
+        let mut statement = tx.prepare(
+            "SELECT event_id, stage, skill_id, skill_version, raw_probability,
+                    normalized_probability, fit_score, rank_score, rank_position,
+                    excluded, exclusion_reason FROM ranking_candidates
+             WHERE event_id = ?1 ORDER BY stage, skill_id",
+        )?;
+        let rows = statement.query_map([&event.event_id], |row| {
+            let stage: String = row.get(1)?;
+            let stage = CandidateStage::parse_str(&stage).ok_or_else(|| {
+                rusqlite::Error::InvalidColumnType(
+                    1,
+                    "stage".to_owned(),
+                    rusqlite::types::Type::Text,
+                )
+            })?;
+            Ok(NewRankingCandidate {
+                event_id: row.get(0)?,
+                stage,
+                skill_id: row.get(2)?,
+                skill_version: row.get(3)?,
+                raw_probability: row.get(4)?,
+                normalized_probability: row.get(5)?,
+                fit_score: row.get(6)?,
+                rank_score: row.get(7)?,
+                rank_position: row.get(8)?,
+                excluded: row.get(9)?,
+                exclusion_reason: row.get(10)?,
+            })
+        })?;
+        // Compare as a stream: even a modified database cannot make this
+        // publication check allocate an unbounded candidate collection.
+        let mut expected = self.candidates.iter();
+        for row in rows {
+            if expected.next() != Some(&row?) {
+                return Ok(false);
+            }
+        }
+        Ok(expected.next().is_none())
+    }
+}
+
+/// Separate publication outcomes for one source event without changing the
+/// source's identity used by native transcript ordering and observations.
+pub fn channel_event_id(source_event_id: &str, channel: &str) -> String {
+    // The CLI's existing IDs are its namespace. Preserve feedback handles and
+    // same-channel retries recorded by earlier releases.
+    if channel == "cli" {
+        return source_event_id.to_owned();
+    }
+    // Keep the already-separated live TUI namespace stable as well.
+    if channel == "tui" {
+        let mut digest = blake3::Hasher::new();
+        digest.update(b"skillranker.live-tui-event.v1\n");
+        digest.update(source_event_id.as_bytes());
+        return format!("tui-event-v1-{}", digest.finalize().to_hex());
+    }
+    let identity = serde_json::to_vec(&serde_json::json!([
+        "skillranker.channel-ranking-event.v1",
+        channel,
+        source_event_id,
+    ]))
+    .expect("fixed channel identity encoding");
+    format!("channel-event-v1-{}", blake3::hash(&identity).to_hex())
+}
+
+/// Delivery proofs belong to a publication channel, just as ranking events do.
+/// Keep the provider's raw token out of the database uniqueness namespace.
+fn scoped_delivery_key(channel: &str, raw: &str) -> String {
+    let identity = serde_json::to_vec(&serde_json::json!([
+        "skillranker.channel-delivery.v1",
+        channel,
+        raw,
+    ]))
+    .expect("fixed delivery identity encoding");
+    format!("delivery-v1-{}", blake3::hash(&identity).to_hex())
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum AttemptStatus {
     #[default]
@@ -4888,7 +5021,15 @@ impl LedgerStore {
         expected_stamp: LedgerStamp,
     ) -> Result<(), StoreError> {
         self.record_ranking_event_with_source(
-            clock, cx, event, candidates, snapshot, attempts, evidence, expected_stamp, None,
+            clock,
+            cx,
+            event,
+            candidates,
+            snapshot,
+            attempts,
+            evidence,
+            expected_stamp,
+            None,
         )
     }
 
@@ -4952,6 +5093,25 @@ impl LedgerStore {
             validated_snapshot(&stored)?;
         }
 
+        let delivery_key = event
+            .verified_delivery_key
+            .as_deref()
+            .map(|key| scoped_delivery_key(&event.mode_channel, key));
+        if let (Some(raw), Some(scoped)) = (&event.verified_delivery_key, &delivery_key) {
+            // Historical ledgers stored the raw proof. Respect those same-
+            // channel uniqueness claims while new writes use scoped tokens.
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT event_id FROM ranking_events
+                     WHERE mode_channel = ?1 AND verified_delivery_key IN (?2, ?3)",
+                    params![event.mode_channel, raw, scoped],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing.is_some_and(|id| id != event.event_id) {
+                return Err(StoreError::RecordConflict);
+            }
+        }
         let inserted = tx.execute(
             "INSERT INTO ranking_events (
                 event_id, verified_delivery_key, workspace_root, session_id,
@@ -4962,7 +5122,7 @@ impl LedgerStore {
             ON CONFLICT(event_id) DO NOTHING",
             params![
                 event.event_id,
-                event.verified_delivery_key,
+                delivery_key,
                 event.workspace_root,
                 event.session_id,
                 event.agent_branch,
@@ -4986,8 +5146,8 @@ impl LedgerStore {
             // derivation is supposed to produce; failing here would roll the whole
             // transaction back and take this delivery's attempt rows with it, which is
             // how a repeat that really paid ended up recorded nowhere (sr-qqlk).
-            let stored: (String, String, String, String, String) = tx.query_row(
-                "SELECT workspace_root, session_id, agent_branch, exposure_state, decision
+            let stored: (String, String, String, String, String, String) = tx.query_row(
+                "SELECT workspace_root, session_id, agent_branch, exposure_state, decision, mode_channel
                  FROM ranking_events WHERE event_id = ?1",
                 params![event.event_id],
                 |row| {
@@ -4997,16 +5157,18 @@ impl LedgerStore {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
                     ))
                 },
             )?;
-            // An id reused for a different session or workspace is a collision, not a
-            // repeat, and is still refused.
-            if (&stored.0, &stored.1, &stored.2)
+            // Reusing an ID across scopes or publication channels is a
+            // collision, never permission to relabel an earlier exposure.
+            if (&stored.0, &stored.1, &stored.2, &stored.5)
                 != (
                     &event.workspace_root,
                     &event.session_id,
                     &event.agent_branch,
+                    &event.mode_channel,
                 )
             {
                 return Err(StoreError::RecordConflict);
@@ -6616,7 +6778,7 @@ impl LedgerStore {
         &mut self,
         clock: EntryClock,
         cx: &Cx,
-        event_id: &str,
+        prepared: &PreparedEmission,
         bytes_written: usize,
         expected_stamp: LedgerStamp,
     ) -> Result<(bool, LedgerStamp), StoreError> {
@@ -6633,6 +6795,7 @@ impl LedgerStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_stamp(&tx, expected_stamp)?;
 
+        let event_id = prepared.event_id();
         let row: Option<(String, String)> = tx
             .query_row(
                 "SELECT mode_channel, exposure_state FROM ranking_events WHERE event_id = ?1",
@@ -6646,9 +6809,9 @@ impl LedgerStore {
             None => return Err(StoreError::InvalidRecord),
         };
 
-        // Shadow evaluations with zero bytes written are not exposure:
-        // never transition to emitted.
-        if mode_channel == "shadow" && bytes_written == 0 {
+        // Shadow evaluations never inject advice. An accidentally nonempty
+        // wrapper response cannot turn their predictions into exposure.
+        if mode_channel == "shadow" {
             return Ok((false, self.stamp));
         }
 
@@ -6657,8 +6820,21 @@ impl LedgerStore {
             return Ok((false, self.stamp));
         }
 
+        if !prepared.matches_recorded(&tx)? {
+            return Err(StoreError::RecordConflict);
+        }
+
         let current_state =
             ExposureState::parse_str(&current_state_str).unwrap_or(ExposureState::Unknown);
+        if !matches!(
+            current_state,
+            ExposureState::Prepared | ExposureState::Emitted | ExposureState::Acknowledged
+        ) || !matches!(
+            prepared.decision(),
+            DecisionKind::Ranked | DecisionKind::Explicit | DecisionKind::Abstain
+        ) {
+            return Err(StoreError::RecordConflict);
+        }
         if current_state == ExposureState::Emitted || current_state == ExposureState::Acknowledged {
             return Ok((true, self.stamp));
         }
@@ -6710,11 +6886,24 @@ impl LedgerStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_stamp(&tx, expected_stamp)?;
 
-        // Check for duplicate verified_delivery_key across different events
+        let channel: Option<String> = tx
+            .query_row(
+                "SELECT mode_channel FROM ranking_events WHERE event_id = ?1",
+                [event_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let channel = channel.ok_or(StoreError::InvalidRecord)?;
+        let raw_delivery_key = verified_delivery_key;
+        let verified_delivery_key = scoped_delivery_key(&channel, raw_delivery_key);
+
+        // A repeated proof in this channel is idempotent only for this event.
+        // Include legacy raw proofs so upgrading cannot bypass their claim.
         let existing_key: Option<String> = tx
             .query_row(
-                "SELECT event_id FROM ranking_events WHERE verified_delivery_key = ?1",
-                [verified_delivery_key],
+                "SELECT event_id FROM ranking_events
+                 WHERE mode_channel = ?1 AND verified_delivery_key IN (?2, ?3)",
+                params![channel, verified_delivery_key, raw_delivery_key],
                 |r| r.get(0),
             )
             .optional()?;
@@ -6912,7 +7101,8 @@ pub fn record_ranking_with_evidence(
     evidence: Option<&RankingEvidence>,
 ) -> Result<bool, StoreError> {
     record_ranking_with_source(
-        invocation, clock, cx, access, location, event, candidates, snapshot, attempts, evidence, None,
+        invocation, clock, cx, access, location, event, candidates, snapshot, attempts, evidence,
+        None,
     )
 }
 
@@ -6964,6 +7154,26 @@ pub(crate) fn record_ranking_with_source(
                 stamp,
                 source.as_ref(),
             )?;
+            if event.exposure_state == ExposureState::Prepared
+                && matches!(
+                    event.decision,
+                    DecisionKind::Ranked | DecisionKind::Explicit | DecisionKind::Abstain
+                )
+            {
+                // A same-channel retry can incur paid attempts while the first
+                // completed outcome remains authoritative. Those attempts have
+                // committed above; only an exact retained outcome authorizes
+                // claiming this decision was recorded or recording emission.
+                let expected = PreparedEmission::new(&event, &candidates);
+                let tx = store.connection.transaction()?;
+                let matches = expected.matches_recorded(&tx)?;
+                tx.commit()?;
+                store
+                    .directory
+                    .verify_database_file(&store.file, clock, &child)?;
+                check_work(clock, &child)?;
+                return Ok(matches);
+            }
             Ok(true)
         },
     )
@@ -7056,7 +7266,7 @@ pub fn record_emission(
     cx: &Cx,
     access: LedgerAccess,
     location: LedgerLocation,
-    event_id: &str,
+    prepared: &PreparedEmission,
     bytes_written: usize,
 ) -> Result<bool, StoreError> {
     if access == LedgerAccess::Disabled {
@@ -7064,7 +7274,7 @@ pub fn record_emission(
     }
     let clock = invocation.clock();
     let child = cx.clone();
-    let event_id = event_id.to_string();
+    let prepared = prepared.clone();
     let res = run_blocking_leaf(
         invocation,
         cx,
@@ -7079,7 +7289,7 @@ pub fn record_emission(
             };
             let stamp = store.stamp();
             let (recorded, _) =
-                store.record_emission(clock, &child, &event_id, bytes_written, stamp)?;
+                store.record_emission(clock, &child, &prepared, bytes_written, stamp)?;
             Ok(recorded)
         },
     )
@@ -7135,12 +7345,14 @@ fn verify_publication_source(
     cx: &Cx,
 ) -> Result<(), StoreError> {
     if let Some(fence) = source {
-        fence.validate_on_worker(&clock).map_err(|error| match error {
-            crate::context::freshness::FreshnessError::Changed => StoreError::TranscriptChanged,
-            crate::context::freshness::FreshnessError::Deadline => {
-                StoreError::Runtime(crate::runtime::RuntimeError::LateResultSuppressed)
-            }
-        })?;
+        fence
+            .validate_on_worker(&clock)
+            .map_err(|error| match error {
+                crate::context::freshness::FreshnessError::Changed => StoreError::TranscriptChanged,
+                crate::context::freshness::FreshnessError::Deadline => {
+                    StoreError::Runtime(crate::runtime::RuntimeError::LateResultSuppressed)
+                }
+            })?;
         check_work(clock, cx)?;
     }
     Ok(())
@@ -7206,7 +7418,10 @@ pub(crate) fn record_native_observations_with_cursor(
         observations,
         cursor,
         expected_cursor_gen,
-        ObservationAttribution::NativeTimed { windows: native_observation_windows, source },
+        ObservationAttribution::NativeTimed {
+            windows: native_observation_windows,
+            source,
+        },
     )
 }
 

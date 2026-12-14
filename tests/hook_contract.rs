@@ -807,8 +807,8 @@ fn shadow_hook_unique_events_across_turns_and_unix_timestamps() {
         .expect("query turn 1 event");
 
     assert!(
-        ev1_id.starts_with("ev-"),
-        "derived event_id should start with ev-, got {ev1_id}"
+        ev1_id.starts_with("channel-event-v1-"),
+        "derived event_id should be channel scoped, got {ev1_id}"
     );
     assert_ne!(ev1_id, "event-0", "event_id must not fall back to event-0");
 
@@ -1022,7 +1022,12 @@ fn hook_invocations_are_counted_at_entry_even_when_no_row_is_recorded() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert!(
-        rows.iter().any(|id| id == "pre-context-prompt-recorded"),
+        rows.iter().any(|id| {
+            id == &skillranker::storage::ledger::channel_event_id(
+                "pre-context-prompt-recorded",
+                "shadow",
+            )
+        }),
         "{rows:?}"
     );
     assert!(
@@ -1212,7 +1217,7 @@ fn pre_context_hook_failures_are_recorded_once_per_turn() {
     assert_eq!(
         recorded,
         [(
-            "pre-context-prompt-mismatch".to_string(),
+            skillranker::storage::ledger::channel_event_id("pre-context-prompt-mismatch", "shadow",),
             "unavailable".to_string(),
             "missing-session".to_string(),
             "unresolved".to_string()
@@ -1226,7 +1231,7 @@ fn pre_context_hook_failures_are_recorded_once_per_turn() {
     let recorded = rows();
     assert_eq!(recorded.len(), 2, "{recorded:?}");
     assert!(
-        recorded[1].0.starts_with("pre-context-invocation-"),
+        recorded[1].0.starts_with("channel-event-v1-"),
         "{recorded:?}"
     );
     assert_eq!(recorded[1].2, "missing-session");
@@ -1309,14 +1314,14 @@ fn advisory_delivery_honors_ledger_opt_outs_without_losing_explicit_advice() {
         "{out:?}"
     );
     let db = rusqlite::Connection::open(dir.join(skillranker::storage::LEDGER_FILE)).unwrap();
-    let state = || {
+    let state = |channel: &str| {
         db.query_row(
         "SELECT decision, exposure_state, (SELECT data_generation FROM store_meta WHERE singleton = 1) FROM ranking_events WHERE event_id = ?1",
-        ["advisory-delivery-turn"],
+        [skillranker::storage::ledger::channel_event_id("advisory-delivery-turn", channel)],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
     ).unwrap()
     };
-    let prepared = state();
+    let prepared = state("shadow");
     assert_eq!((&*prepared.0, &*prepared.1), ("explicit", "prepared"));
     let entries_path = dir.join(skillranker::storage::hook_entries::HOOK_ENTRIES_FILE);
     let counter_before = fs::read(&entries_path).unwrap();
@@ -1328,7 +1333,7 @@ fn advisory_delivery_honors_ledger_opt_outs_without_losing_explicit_advice() {
             .as_str()
             .unwrap();
         assert!(advice.contains("test-repair"), "{envelope}");
-        assert_eq!(state(), prepared, "{flag}");
+        assert_eq!(state("shadow"), prepared, "{flag}");
         assert_eq!(fs::read(&entries_path).unwrap(), counter_before, "{flag}");
     }
     // The authorized positive counterpart still publishes and records delivery.
@@ -1341,8 +1346,14 @@ fn advisory_delivery_honors_ledger_opt_outs_without_losing_explicit_advice() {
             .unwrap()
             .contains("test-repair")
     );
-    let delivered = state();
+    let delivered = state("advisory-hook");
     assert_eq!((&*delivered.0, &*delivered.1), ("explicit", "emitted"));
+    let shadow = state("shadow");
+    assert_eq!((&*shadow.0, &*shadow.1), ("explicit", "prepared"));
+    let rows: i64 = db
+        .query_row("SELECT count(*) FROM ranking_events", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 2, "each publication channel retains its own outcome");
     assert_eq!(delivered.2, prepared.2 + 1);
     assert_eq!(
         fs::read(&entries_path).unwrap().len(),

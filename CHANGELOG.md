@@ -132,6 +132,12 @@
 
 ### Fixed
 
+- Shadow and advisory-hook outcomes now have distinct stable identities for
+  the same source turn, preserving existing CLI feedback IDs and TUI identities.
+  Emission recording verifies the exact retained decision and every candidate's
+  revision, scores, rank, and exclusion evidence; conflicting retries retain
+  paid attempts but report the new outcome as unrecorded. Delivery proof
+  uniqueness is scoped by channel, with conservative legacy-proof checks.
 - Calibration promotion now checks the effective managed policy across user,
   project, and environment precedence. Masked selected values and incompatible
   effective baselines are refused before policy or prior publication; previews

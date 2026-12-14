@@ -292,6 +292,8 @@ struct Progress {
     failed_recording: Option<FailureRecording>,
     /// Prepared outcome, committed after fallible publication/capture work.
     pending_ledger: Option<PendingLedgerRecording>,
+    /// Exact locally prepared result; storage rechecks it after stdout succeeds.
+    prepared_emission: Option<crate::storage::PreparedEmission>,
     /// Normalized context bytes supplied in memory instead of the named file.
     supplied_context: Option<Vec<u8>>,
     /// Per-stage answers captured for an evaluation run; `None` otherwise.
@@ -517,6 +519,7 @@ pub async fn execute_pipeline(
 pub(crate) struct PipelineOutcome {
     pub(crate) document: OutputDocument,
     pub(crate) ledger_recorded: bool,
+    pub(crate) prepared_emission: Option<crate::storage::PreparedEmission>,
     pub(crate) completed_at: crate::limits::MonotonicMillis,
     #[cfg_attr(not(all(feature = "tui", unix)), allow(dead_code))]
     pub(crate) tui_scope: Option<TuiScope>,
@@ -1304,6 +1307,10 @@ async fn execute_pipeline_supplied(
             }
             progress.evaluated.ledger_recorded = recorded.unwrap_or(false);
             if progress.evaluated.ledger_recorded {
+                progress.prepared_emission = Some(crate::storage::PreparedEmission::new(
+                    &recording.event,
+                    &recording.candidates,
+                ));
                 doc = recorded_doc;
             } else {
                 // Warnings were assembled before this final optional write.
@@ -1322,6 +1329,7 @@ async fn execute_pipeline_supplied(
             validate_decision_source(invocation, cx, progress.source_fence.as_ref(), &doc)
         {
             progress.evaluated.ledger_recorded = false;
+            progress.prepared_emission = None;
             return Err(error);
         }
         progress.pending_ledger = None;
@@ -1379,6 +1387,7 @@ async fn execute_pipeline_supplied(
     result.map(|document| PipelineOutcome {
         document,
         ledger_recorded: progress.evaluated.ledger_recorded,
+        prepared_emission: progress.prepared_emission,
         tui_scope: progress.tui_scope,
         // All pipeline work, including optional persistence, must finish before
         // the work cutoff. The caller may resume later in the cleanup reserve.
@@ -2460,9 +2469,12 @@ async fn rank_once(
                     agent_branch: "unresolved".to_string(),
                     mode_channel: mode_channel.to_string(),
                     policy_version: "ranking-v1",
-                    event_id: hook_input.prompt_id.as_ref().map_or_else(
-                        || format!("pre-context-invocation-{}", clock.invocation_row_mark()),
-                        |id| format!("pre-context-{}", id.as_str()),
+                    event_id: crate::storage::ledger::channel_event_id(
+                        &hook_input.prompt_id.as_ref().map_or_else(
+                            || format!("pre-context-invocation-{}", clock.invocation_row_mark()),
+                            |id| format!("pre-context-{}", id.as_str()),
+                        ),
+                        mode_channel,
                     ),
                     attempts: Vec::new(),
                 });
@@ -7055,16 +7067,12 @@ impl RankingRecordIdentity {
     }
 
     fn with_channel(mut self, channel: &str) -> Self {
-        if channel == "tui" {
-            // The ledger preserves a completed turn's first channel. A live
-            // terminal must not reuse a CLI/hook row and relabel its evidence.
-            // Keep this turn's existing stability (or deliberate invocation
-            // locality for incomplete imports), session and branch unchanged.
-            let mut digest = blake3::Hasher::new();
-            digest.update(b"skillranker.live-tui-event.v1\n");
-            digest.update(self.event_id.as_bytes());
-            self.event_id = format!("tui-event-v1-{}", digest.finalize().to_hex());
-        }
+        // A shadow evaluation, interactive display and injected advisory are
+        // different publication outcomes even when they describe one source
+        // turn. Keep same-channel retries stable without relabeling another
+        // channel's decision or exposure. The source context/event IDs remain
+        // unchanged for transcript ordering and observation attribution.
+        self.event_id = crate::storage::ledger::channel_event_id(&self.event_id, channel);
         self
     }
 
@@ -8549,28 +8557,34 @@ mod live_tui_scope_tests {
     use super::*;
 
     #[test]
-    fn tui_event_namespace_is_stable_and_preserves_ordinary_identity() {
+    fn publication_channels_have_distinct_stable_event_identities() {
         let identity = || RankingRecordIdentity {
             workspace_root: "/synthetic/workspace".into(),
             event_id: "original-source-event".into(),
             session_id: "existing-session-namespace".into(),
         };
-        for channel in ["cli", "shadow", "advisory-hook"] {
-            let ordinary = identity().with_channel(channel);
-            assert_eq!(ordinary.event_id, "original-source-event");
-            assert_eq!(ordinary.workspace_root, "/synthetic/workspace");
-            assert_eq!(ordinary.session_id, "existing-session-namespace");
+        let mut distinct = BTreeSet::new();
+        for channel in ["cli", "shadow", "advisory-hook", "tui"] {
+            let first = identity().with_channel(channel);
+            let repeated = identity().with_channel(channel);
+            assert_eq!(first.event_id, repeated.event_id);
+            if channel == "cli" {
+                assert_eq!(first.event_id, identity().event_id);
+            } else {
+                assert_ne!(first.event_id, identity().event_id);
+            }
+            if channel == "tui" {
+                assert!(first.event_id.starts_with("tui-event-v1-"));
+            } else if channel != "cli" {
+                assert!(first.event_id.starts_with("channel-event-v1-"));
+            }
+            assert_eq!(first.workspace_root, identity().workspace_root);
+            assert_eq!(first.session_id, identity().session_id);
+            let mut different = identity();
+            different.event_id = "another-source-event".into();
+            assert_ne!(first.event_id, different.with_channel(channel).event_id);
+            assert!(distinct.insert(first.event_id));
         }
-        let first = identity().with_channel("tui");
-        let repeated = identity().with_channel("tui");
-        assert_eq!(first.event_id, repeated.event_id);
-        assert_ne!(first.event_id, identity().event_id);
-        assert!(first.event_id.starts_with("tui-event-v1-"));
-        assert_eq!(first.workspace_root, identity().workspace_root);
-        assert_eq!(first.session_id, identity().session_id);
-        let mut different = identity();
-        different.event_id = "another-source-event".into();
-        assert_ne!(first.event_id, different.with_channel("tui").event_id);
     }
 
     fn context_value() -> Value {

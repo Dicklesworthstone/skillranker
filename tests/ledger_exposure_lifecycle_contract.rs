@@ -89,6 +89,7 @@ fn make_test_candidate(event_id: &str, skill_id: &str) -> NewRankingCandidate {
 struct CliDeliveryFixture {
     root: PathBuf,
     event_id: String,
+    source_event_id: String,
 }
 
 impl CliDeliveryFixture {
@@ -129,8 +130,13 @@ impl CliDeliveryFixture {
             null
         ]))
         .unwrap();
-        let event_id = format!("ranking-event-v2-{}", blake3::hash(&bytes).to_hex());
-        Self { root, event_id }
+        let source_event_id = format!("ranking-event-v2-{}", blake3::hash(&bytes).to_hex());
+        let event_id = channel_event_id(&source_event_id, "cli");
+        Self {
+            root,
+            event_id,
+            source_event_id,
+        }
     }
 
     fn run(&self, args: &[&str]) -> std::process::Output {
@@ -146,6 +152,34 @@ impl CliDeliveryFixture {
             .stdin(std::process::Stdio::null())
             .output()
             .unwrap()
+    }
+
+    fn hook(&self, payload: &serde_json::Value, flags: &[&str]) -> std::process::Output {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_sr"))
+            .env_clear()
+            .env("HOME", self.root.join("home"))
+            .env("XDG_CONFIG_HOME", self.root.join("home/.config"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .env("TERM", "dumb")
+            .current_dir(self.root.join("workspace"))
+            .args(["hook", "claude", "--offline", "--no-cache"])
+            .args(flags)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(payload).unwrap())
+            .unwrap();
+        child.wait_with_output().unwrap()
     }
 
     fn rank(&self, bare: bool, flags: &[&str]) -> std::process::Output {
@@ -261,7 +295,10 @@ fn actual_cli_persistence_opt_outs_and_previews_leave_existing_ledger_unchanged(
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         let preview: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(preview["local_decision"]["decision"], "explicit");
-        assert_eq!(preview["local_decision"]["event_id"], fixture.event_id);
+        assert_eq!(
+            preview["local_decision"]["event_id"],
+            channel_event_id(&fixture.source_event_id, "shadow")
+        );
         assert_eq!(fixture.contents(), before, "bare={bare}, dry-run");
     }
 }
@@ -322,7 +359,7 @@ fn prepare_before_stdout_and_emit_after_successful_write() {
         LedgerAccess::ExistingOnly,
         LedgerLocation::Directory(dir.clone()),
         &event,
-        &[cand],
+        std::slice::from_ref(&cand),
         None,
     )
     .expect("record prepared ranking");
@@ -355,7 +392,7 @@ fn prepare_before_stdout_and_emit_after_successful_write() {
         &cx,
         LedgerAccess::ExistingOnly,
         LedgerLocation::Directory(dir.clone()),
-        event_id,
+        &PreparedEmission::new(&event, std::slice::from_ref(&cand)),
         256,
     )
     .expect("record emission");
@@ -385,7 +422,7 @@ fn prepare_before_stdout_and_emit_after_successful_write() {
         &cx,
         LedgerAccess::ExistingOnly,
         LedgerLocation::Directory(dir.clone()),
-        event_id,
+        &PreparedEmission::new(&event, std::slice::from_ref(&cand)),
         256,
     )
     .expect("record emission idempotent");
@@ -411,7 +448,7 @@ fn crash_or_failure_between_prepare_and_stdout_leaves_delivery_unknown() {
         LedgerAccess::ExistingOnly,
         LedgerLocation::Directory(dir.clone()),
         &event,
-        &[cand],
+        std::slice::from_ref(&cand),
         None,
     )
     .expect("record prepared ranking");
@@ -451,7 +488,7 @@ fn empty_shadow_output_never_emits() {
         LedgerAccess::ExistingOnly,
         LedgerLocation::Directory(dir.clone()),
         &event,
-        &[cand],
+        std::slice::from_ref(&cand),
         None,
     )
     .expect("record prepared ranking");
@@ -462,11 +499,23 @@ fn empty_shadow_output_never_emits() {
         &cx,
         LedgerAccess::ExistingOnly,
         LedgerLocation::Directory(dir.clone()),
-        event_id,
+        &PreparedEmission::new(&event, std::slice::from_ref(&cand)),
         0,
     )
     .expect("record emission on shadow with 0 bytes");
     assert!(!emitted, "0 bytes written in shadow mode must return false");
+    assert!(
+        !record_emission(
+            &inv,
+            &cx,
+            LedgerAccess::ExistingOnly,
+            LedgerLocation::Directory(dir.clone()),
+            &PreparedEmission::new(&event, std::slice::from_ref(&cand)),
+            100,
+        )
+        .unwrap(),
+        "nonempty wrapper bytes cannot turn a shadow prediction into exposure"
+    );
 
     // Database check: state MUST remain 'prepared', never 'emitted'
     let db_path = dir.join(LEDGER_FILE);
@@ -493,7 +542,7 @@ fn empty_shadow_output_never_emits() {
         LedgerAccess::ExistingOnly,
         LedgerLocation::Directory(dir.clone()),
         &event_cli,
-        &[cand_cli],
+        std::slice::from_ref(&cand_cli),
         None,
     )
     .expect("record prepared ranking");
@@ -503,7 +552,7 @@ fn empty_shadow_output_never_emits() {
         &cx,
         LedgerAccess::ExistingOnly,
         LedgerLocation::Directory(dir.clone()),
-        event_id_cli,
+        &PreparedEmission::new(&event_cli, std::slice::from_ref(&cand_cli)),
         0,
     )
     .expect("record emission on cli with 0 bytes");
@@ -537,7 +586,7 @@ fn verified_acknowledgment_lifecycle_and_idempotency() {
         LedgerAccess::ExistingOnly,
         LedgerLocation::Directory(dir.clone()),
         &event,
-        &[cand],
+        std::slice::from_ref(&cand),
         None,
     )
     .expect("record prepared");
@@ -548,7 +597,7 @@ fn verified_acknowledgment_lifecycle_and_idempotency() {
         &cx,
         LedgerAccess::ExistingOnly,
         LedgerLocation::Directory(dir.clone()),
-        event_id,
+        &PreparedEmission::new(&event, std::slice::from_ref(&cand)),
         512,
     )
     .expect("record emission");
@@ -585,7 +634,12 @@ fn verified_acknowledgment_lifecycle_and_idempotency() {
         )
         .expect("query event after ack");
     assert_eq!(state_db, "acknowledged");
-    assert_eq!(key_db.as_deref(), Some(delivery_key));
+    assert!(
+        key_db
+            .as_deref()
+            .is_some_and(|key| key.starts_with("delivery-v1-"))
+    );
+    assert_ne!(key_db.as_deref(), Some(delivery_key));
     assert_eq!(
         gen_after,
         gen_before + 1,
@@ -707,7 +761,7 @@ fn distinct_modes_and_channels_recorded() {
             LedgerAccess::ExistingOnly,
             LedgerLocation::Directory(dir.clone()),
             &event,
-            &[cand],
+            std::slice::from_ref(&cand),
             None,
         )
         .expect("record channel event");
@@ -743,7 +797,10 @@ fn disabled_or_missing_ledger_degrades_gracefully() {
         &cx,
         LedgerAccess::Disabled,
         LedgerLocation::Platform,
-        "any-id",
+        &PreparedEmission::new(
+            &make_test_event("any-id", "cli", ExposureState::Prepared),
+            &[],
+        ),
         100,
     )
     .expect("disabled emission must not error");
@@ -767,7 +824,10 @@ fn disabled_or_missing_ledger_degrades_gracefully() {
         &cx,
         LedgerAccess::ExistingOnly,
         LedgerLocation::Directory(non_existent.clone()),
-        "any-id",
+        &PreparedEmission::new(
+            &make_test_event("any-id", "cli", ExposureState::Prepared),
+            &[],
+        ),
         100,
     )
     .expect("missing emission must not error");
@@ -812,7 +872,10 @@ fn invalid_records_rejected() {
         &cx,
         LedgerAccess::ExistingOnly,
         LedgerLocation::Directory(dir.clone()),
-        "does-not-exist",
+        &PreparedEmission::new(
+            &make_test_event("does-not-exist", "cli", ExposureState::Prepared),
+            &[],
+        ),
         100,
     )
     .expect_err("emission for non-existent event must fail");
@@ -845,7 +908,7 @@ fn cli_emission_lifecycle_e2e() {
         LedgerAccess::ExistingOnly,
         LedgerLocation::Directory(dir.clone()),
         &event,
-        &[cand],
+        std::slice::from_ref(&cand),
         None,
     )
     .expect("record ranking");
@@ -867,7 +930,7 @@ fn cli_emission_lifecycle_e2e() {
         &cx,
         LedgerAccess::ExistingOnly,
         LedgerLocation::Directory(dir.clone()),
-        event_id,
+        &PreparedEmission::new(&event, std::slice::from_ref(&cand)),
         120,
     )
     .expect("record emission");
@@ -902,5 +965,428 @@ fn cli_emission_lifecycle_e2e() {
         )
         .expect("query state 3");
     assert_eq!(state_3, "acknowledged");
-    assert_eq!(key_3.as_deref(), Some("harness-proof-token-12345"));
+    assert!(
+        key_3
+            .as_deref()
+            .is_some_and(|key| key.starts_with("delivery-v1-"))
+    );
+    assert_ne!(key_3.as_deref(), Some("harness-proof-token-12345"));
+}
+
+#[test]
+fn cli_and_shadow_turns_keep_separate_advisory_outcomes_and_emissions() {
+    for first_channel in ["cli", "shadow"] {
+        let fixture = CliDeliveryFixture::new();
+        let initialized = fixture.run(&["ledger", "init", "--json"]);
+        assert!(initialized.status.success(), "{initialized:?}");
+        let workspace = fixture.root.join("workspace");
+        let config = fixture.root.join("home/.config/sr");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("config.toml"), "[hook]\nmode = 'advisory'\n").unwrap();
+        let other = workspace.join(".claude/skills/delivery-other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(
+            other.join("SKILL.md"),
+            "---\nname: delivery-other\ndescription: Another review procedure\n---\nOther body.\n",
+        )
+        .unwrap();
+        let prompt = "Please use skill delivery-review to review this code.";
+        let transcript = workspace.join("native.jsonl");
+        fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "user", "uuid": "channel-turn", "sessionId": "delivery-session",
+                    "cwd": workspace, "message": {"role": "user", "content": prompt}
+                })
+            ),
+        )
+        .unwrap();
+        let payload = serde_json::json!({
+            "hook_event_name": "UserPromptSubmit", "prompt": prompt, "prompt_id": "channel-turn",
+            "session_id": "delivery-session", "transcript_path": transcript, "cwd": workspace
+        });
+        let first_id = channel_event_id("channel-turn", first_channel);
+        let advisory_id = channel_event_id("channel-turn", "advisory-hook");
+        assert_ne!(first_id, advisory_id);
+        if first_channel == "cli" {
+            // The CLI additionally requires a second skill. Its candidates must
+            // never become the hook's claimed injected advice.
+            let output = fixture.run(&[
+                "rank",
+                "--transcript",
+                transcript.to_str().unwrap(),
+                "--harness",
+                "claude_code",
+                "--require-skill",
+                "delivery-other",
+                "--offline",
+                "--no-cache",
+                "--json",
+            ]);
+            assert!(output.status.success(), "{output:?}");
+            let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(document["event_id"], first_id);
+            assert_eq!(document["skills"].as_array().unwrap().len(), 2);
+        } else {
+            let output = fixture.hook(&payload, &["--shadow"]);
+            assert!(output.status.success(), "{output:?}");
+            assert!(output.stdout.is_empty());
+        }
+        let database = fixture.database();
+        let before: (String, String, i64) = database
+            .query_row(
+                "SELECT mode_channel, exposure_state,
+                    (SELECT count(*) FROM ranking_candidates WHERE event_id = ?1)
+                 FROM ranking_events WHERE event_id = ?1",
+                [&first_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(before.0, first_channel);
+        assert_eq!(
+            before.1,
+            if first_channel == "shadow" {
+                "prepared"
+            } else {
+                "emitted"
+            }
+        );
+        assert_eq!(before.2, if first_channel == "cli" { 2 } else { 1 });
+        let original_version = skillranker::identity::ContentHash::from_bytes(
+            &fs::read(workspace.join(".claude/skills/delivery-review/SKILL.md")).unwrap(),
+        );
+        let retained_version: i64 = database
+            .query_row(
+                "SELECT count(*) FROM ranking_candidates
+                 WHERE event_id = ?1 AND skill_version = ?2",
+                [first_id.as_str(), original_version.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained_version, 1);
+        // A later channel sees the current skill revision. The earlier
+        // evaluation remains an immutable historical outcome.
+        fs::write(
+            workspace.join(".claude/skills/delivery-review/SKILL.md"),
+            "---\nname: delivery-review\ndescription: Review Rust code\n---\nUpdated review procedure.\n",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let output = fixture.hook(&payload, &[]);
+            assert!(output.status.success(), "{output:?}");
+            let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let advice = envelope["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert!(advice.contains("delivery-review"), "{envelope}");
+            assert!(!advice.contains("delivery-other"), "{envelope}");
+        }
+        let retained: (String, String, i64) = database
+            .query_row(
+                "SELECT mode_channel, exposure_state,
+                    (SELECT count(*) FROM ranking_candidates WHERE event_id = ?1)
+                 FROM ranking_events WHERE event_id = ?1",
+                [&first_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(retained, before);
+        let advisory: (String, String, i64) = database
+            .query_row(
+                "SELECT mode_channel, exposure_state,
+                    (SELECT count(*) FROM ranking_candidates WHERE event_id = ?1)
+                 FROM ranking_events WHERE event_id = ?1",
+                [&advisory_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(advisory, ("advisory-hook".into(), "emitted".into(), 1));
+        let advisory_version: String = database
+            .query_row(
+                "SELECT skill_version FROM ranking_candidates WHERE event_id = ?1",
+                [&advisory_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_ne!(advisory_version, original_version.as_str());
+        let rows: i64 = database
+            .query_row("SELECT count(*) FROM ranking_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 2, "a same-channel redelivery remains idempotent");
+        let observed_source: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(transcript).unwrap()).unwrap();
+        assert_eq!(observed_source["uuid"], "channel-turn");
+    }
+}
+
+#[test]
+fn a_reused_event_id_cannot_change_its_publication_channel() {
+    let dir = temp_private_dir("channel-conflict");
+    let (inv, cx) = test_invocation();
+    init_ledger(&inv, &cx, LedgerLocation::Directory(dir.clone())).unwrap();
+    for original_channel in ["cli", "shadow"] {
+        let event_id = format!("same-event-{original_channel}");
+        let event = make_test_event(&event_id, original_channel, ExposureState::Prepared);
+        let candidate = make_test_candidate(&event_id, "original-skill");
+        record_ranking(
+            &inv,
+            &cx,
+            LedgerAccess::ExistingOnly,
+            LedgerLocation::Directory(dir.clone()),
+            &event,
+            std::slice::from_ref(&candidate),
+            None,
+        )
+        .unwrap();
+        let mut another_channel = event.clone();
+        another_channel.mode_channel = "advisory-hook".into();
+        let conflict = record_ranking(
+            &inv,
+            &cx,
+            LedgerAccess::ExistingOnly,
+            LedgerLocation::Directory(dir.clone()),
+            &another_channel,
+            std::slice::from_ref(&candidate),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(conflict, StoreError::RecordConflict);
+        let stored: (String, String) = Connection::open(dir.join(LEDGER_FILE))
+            .unwrap()
+            .query_row(
+                "SELECT mode_channel, exposure_state FROM ranking_events WHERE event_id = ?1",
+                [&event_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, (original_channel.into(), "prepared".into()));
+    }
+}
+
+#[test]
+fn emission_requires_the_exact_retained_outcome_and_all_candidate_evidence() {
+    let dir = temp_private_dir("exact-emission");
+    let (inv, cx) = test_invocation();
+    init_ledger(&inv, &cx, LedgerLocation::Directory(dir.clone())).unwrap();
+    let event = make_test_event("exact-event", "advisory-hook", ExposureState::Prepared);
+    let first = make_test_candidate(&event.event_id, "first-skill");
+    let mut second = make_test_candidate(&event.event_id, "second-skill");
+    second.rank_position = Some(2);
+    let candidates = vec![first, second];
+    record_ranking(
+        &inv,
+        &cx,
+        LedgerAccess::ExistingOnly,
+        LedgerLocation::Directory(dir.clone()),
+        &event,
+        &candidates,
+        None,
+    )
+    .unwrap();
+    // A duplicate ranking write preserves the original outcome and any new
+    // paid attempts, but reports that it did not record this different result.
+    let mut changed = candidates.clone();
+    changed[0].skill_id = "different-skill".into();
+    assert!(
+        !record_ranking(
+            &inv,
+            &cx,
+            LedgerAccess::ExistingOnly,
+            LedgerLocation::Directory(dir.clone()),
+            &event,
+            &changed,
+            None,
+        )
+        .unwrap()
+    );
+    let mut expectations = vec![PreparedEmission::new(&event, &changed)];
+    for change in 0..8 {
+        let mut changed = candidates.clone();
+        match change {
+            0 => changed[0].skill_version = "another-version".into(),
+            1 => changed[0].raw_probability = Some(0.5),
+            2 => changed[0].normalized_probability = Some(0.5),
+            3 => changed[0].fit_score = Some(0.5),
+            4 => changed[0].rank_score = Some(0.5),
+            5 => changed[0].rank_position = Some(2),
+            6 => {
+                changed[0].excluded = true;
+                changed[0].exclusion_reason = Some("excluded".into());
+            }
+            _ => {
+                changed.pop();
+            }
+        }
+        expectations.push(PreparedEmission::new(&event, &changed));
+    }
+    for change in 0..3 {
+        let mut changed = event.clone();
+        match change {
+            0 => changed.mode_channel = "cli".into(),
+            1 => changed.decision = DecisionKind::Abstain,
+            _ => changed.reason = "another-outcome".into(),
+        }
+        expectations.push(PreparedEmission::new(&changed, &candidates));
+    }
+    for expectation in expectations {
+        let error = record_emission(
+            &inv,
+            &cx,
+            LedgerAccess::ExistingOnly,
+            LedgerLocation::Directory(dir.clone()),
+            &expectation,
+            128,
+        )
+        .unwrap_err();
+        assert_eq!(error, StoreError::RecordConflict);
+    }
+    let database = Connection::open(dir.join(LEDGER_FILE)).unwrap();
+    let state: String = database
+        .query_row(
+            "SELECT exposure_state FROM ranking_events WHERE event_id = ?1",
+            [&event.event_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "prepared");
+    let mut reordered = candidates.clone();
+    reordered.reverse();
+    let expected = PreparedEmission::new(&event, &reordered);
+    for _ in 0..2 {
+        assert!(
+            record_emission(
+                &inv,
+                &cx,
+                LedgerAccess::ExistingOnly,
+                LedgerLocation::Directory(dir.clone()),
+                &expected,
+                128,
+            )
+            .unwrap()
+        );
+    }
+    // Already-emitted rows still require the same candidate evidence; the
+    // idempotent path must not bypass the comparison.
+    assert_eq!(
+        record_emission(
+            &inv,
+            &cx,
+            LedgerAccess::ExistingOnly,
+            LedgerLocation::Directory(dir),
+            &PreparedEmission::new(&event, &changed),
+            128,
+        )
+        .unwrap_err(),
+        StoreError::RecordConflict,
+    );
+}
+
+#[test]
+fn delivery_proof_uniqueness_is_scoped_by_channel_including_legacy_rows() {
+    let dir = temp_private_dir("channel-delivery-proofs");
+    let (inv, cx) = test_invocation();
+    init_ledger(&inv, &cx, LedgerLocation::Directory(dir.clone())).unwrap();
+    let original = make_test_event("legacy-cli", "cli", ExposureState::Emitted);
+    let competing = make_test_event("other-cli", "cli", ExposureState::Emitted);
+    let hook = make_test_event("hook-proof", "advisory-hook", ExposureState::Emitted);
+    for event in [&original, &competing, &hook] {
+        record_ranking(
+            &inv,
+            &cx,
+            LedgerAccess::ExistingOnly,
+            LedgerLocation::Directory(dir.clone()),
+            event,
+            &[],
+            None,
+        )
+        .unwrap();
+    }
+    let database = Connection::open(dir.join(LEDGER_FILE)).unwrap();
+    database
+        .execute(
+            "UPDATE ranking_events SET verified_delivery_key = ?1 WHERE event_id = ?2",
+            ["shared-harness-proof", original.event_id.as_str()],
+        )
+        .unwrap();
+    for _ in 0..2 {
+        assert!(
+            record_acknowledgment(
+                &inv,
+                &cx,
+                LedgerAccess::ExistingOnly,
+                LedgerLocation::Directory(dir.clone()),
+                &original.event_id,
+                "shared-harness-proof",
+            )
+            .unwrap()
+        );
+    }
+    assert_eq!(
+        record_acknowledgment(
+            &inv,
+            &cx,
+            LedgerAccess::ExistingOnly,
+            LedgerLocation::Directory(dir.clone()),
+            &competing.event_id,
+            "shared-harness-proof",
+        )
+        .unwrap_err(),
+        StoreError::RecordConflict,
+    );
+    for _ in 0..2 {
+        assert!(
+            record_acknowledgment(
+                &inv,
+                &cx,
+                LedgerAccess::ExistingOnly,
+                LedgerLocation::Directory(dir.clone()),
+                &hook.event_id,
+                "shared-harness-proof",
+            )
+            .unwrap()
+        );
+    }
+    let mut inserted = make_test_event("tui-proof", "tui", ExposureState::Acknowledged);
+    inserted.verified_delivery_key = Some("shared-harness-proof".into());
+    assert!(
+        record_ranking(
+            &inv,
+            &cx,
+            LedgerAccess::ExistingOnly,
+            LedgerLocation::Directory(dir.clone()),
+            &inserted,
+            &[],
+            None,
+        )
+        .unwrap()
+    );
+    inserted.event_id = "another-cli-proof".into();
+    inserted.mode_channel = "cli".into();
+    assert_eq!(
+        record_ranking(
+            &inv,
+            &cx,
+            LedgerAccess::ExistingOnly,
+            LedgerLocation::Directory(dir.clone()),
+            &inserted,
+            &[],
+            None,
+        )
+        .unwrap_err(),
+        StoreError::RecordConflict,
+    );
+    let unique: i64 = database
+        .query_row(
+            "SELECT count(DISTINCT verified_delivery_key) FROM ranking_events
+             WHERE verified_delivery_key IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        unique, 3,
+        "CLI, hook and TUI proof claims remain independent"
+    );
 }

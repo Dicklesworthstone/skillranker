@@ -1498,6 +1498,15 @@ zero bytes in shadow mode does not count as delivered advice. A successful
 path-only read can establish a load but cannot establish the consumed version
 for suppression or version-specific feedback.
 
+Shadow and advisory-hook rankings use separate stable event identities even
+when they originate from the same native turn. Existing CLI feedback IDs and
+TUI identities remain stable. Emission recording checks the exact stored
+decision, channel, skill revisions, and candidate evidence against the result
+that was prepared for output. A conflicting retry keeps its paid attempts but
+reports the new outcome as unrecorded, rather than crediting an earlier result
+with its delivery. Verified delivery proofs also have channel-specific
+uniqueness; historical rows are preserved without relabeling their exposures.
+
 Observation ingestion has its own cursor, separate from the bounded ranking
 window. Observations, loaded-state evidence, and cursor advancement commit
 together; unread events remain a backlog, not skipped history. Native attribution

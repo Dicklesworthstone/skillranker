@@ -1526,7 +1526,7 @@ fn count_hook_entry(m: &clap::ArgMatches) {
 struct EmissionRecording {
     clock: EntryClock,
     location: crate::storage::LedgerLocation,
-    event_id: String,
+    prepared: crate::storage::PreparedEmission,
 }
 
 impl EmissionRecording {
@@ -1535,10 +1535,12 @@ impl EmissionRecording {
         gate: crate::effects::EffectGate,
         location: crate::storage::LedgerLocation,
         document: &OutputDocument,
-        ledger_recorded: bool,
+        prepared: Option<crate::storage::PreparedEmission>,
     ) -> Option<Self> {
+        let prepared = prepared?;
         if gate.ledger() != crate::privacy::StoreAccess::Enabled
-            || !ledger_recorded
+            || document.as_value().get("event_id")?.as_str()? != prepared.event_id()
+            || document.as_value().get("decision")?.as_str()? != prepared.decision().as_str()
             || !matches!(
                 document.kind(),
                 crate::output::OutputKind::Decision(
@@ -1553,7 +1555,7 @@ impl EmissionRecording {
         Some(Self {
             clock,
             location,
-            event_id: document.as_value().get("event_id")?.as_str()?.to_owned(),
+            prepared,
         })
     }
 }
@@ -1568,7 +1570,7 @@ fn try_record_cli_emission(emission: &EmissionRecording, bytes_written: usize) -
             &cx,
             crate::storage::LedgerAccess::ExistingOnly,
             emission.location.clone(),
-            &emission.event_id,
+            &emission.prepared,
             bytes_written,
         )
         .unwrap_or(false)
@@ -2548,8 +2550,9 @@ fn calibrate_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<S
             }
         };
         if apply {
-            report = apply_calibrated_policy_with_context(report, &config_path, &state_dir, &context)
-                .map_err(map_err)?;
+            report =
+                apply_calibrated_policy_with_context(report, &config_path, &state_dir, &context)
+                    .map_err(map_err)?;
             let location = match matches.get_one::<String>("dir") {
                 Some(dir) => crate::storage::LedgerLocation::Directory(PathBuf::from(dir)),
                 None => crate::storage::LedgerLocation::Platform,
@@ -2607,14 +2610,9 @@ fn calibrate_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<S
 
     if let Some(rev_id) = rollback_rev {
         let context = calibration_apply_context(clock)?;
-        let report = rollback_managed_policy_with_context(
-            rev_id,
-            apply,
-            &config_path,
-            &state_dir,
-            &context,
-        )
-        .map_err(map_err)?;
+        let report =
+            rollback_managed_policy_with_context(rev_id, apply, &config_path, &state_dir, &context)
+                .map_err(map_err)?;
         let val =
             serde_json::to_value(&report).map_err(|e| (9u8, "storage-failure", e.to_string()))?;
         if matches.get_flag("table") {
@@ -2625,11 +2623,13 @@ fn calibrate_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<S
                 report.applied,
                 report.managed_scope,
                 calibration_policy_summary(&report.restored_policy),
-                report.restored_effective_policy
+                report
+                    .restored_effective_policy
                     .as_ref()
                     .map(calibration_policy_summary)
                     .unwrap_or_else(|| "unresolved".to_owned()),
-                report.effective_configuration_error
+                report
+                    .effective_configuration_error
                     .as_deref()
                     .map(|error| format!(" ({error})"))
                     .unwrap_or_default(),
@@ -2670,20 +2670,21 @@ fn calibration_apply_context(
 ) -> Result<crate::learning::CalibrationApplyContext, Failure> {
     let context = crate::learning::CalibrationApplyContext::from_process();
     let workspace = std::env::current_dir().map_err(|_| invalid("Workspace is unavailable"))?;
-    let (project, digest) = read_config_snapshot(
-        clock,
-        &workspace,
-        Path::new(".sr/config.toml"),
-        "project",
-    )?;
+    let (project, digest) =
+        read_config_snapshot(clock, &workspace, Path::new(".sr/config.toml"), "project")?;
     Ok(context.with_project(workspace, project, digest))
 }
 
 fn calibration_policy_summary(policy: &crate::learning::ManagedRankingPolicy) -> String {
     format!(
         "gate={} fits={} top={} shortlist={} w_fit={} w_prior={} w_phase={}",
-        policy.gate_threshold, policy.fit_threshold, policy.top_k, policy.shortlist_m,
-        policy.w_fit, policy.w_prior, policy.w_phase,
+        policy.gate_threshold,
+        policy.fit_threshold,
+        policy.top_k,
+        policy.shortlist_m,
+        policy.w_fit,
+        policy.w_prior,
+        policy.w_phase,
     )
 }
 
@@ -4449,7 +4450,10 @@ fn format_stats_report(report: &crate::storage::StatsValueReport) -> String {
             rate * 100.0
         );
     } else {
-        let _ = writeln!(out, "Cache hit rate:           not estimable (no recorded lookups)");
+        let _ = writeln!(
+            out,
+            "Cache hit rate:           not estimable (no recorded lookups)"
+        );
     }
     let _ = writeln!(
         out,
@@ -6849,6 +6853,10 @@ fn rank_command(
     let ledger_recorded = outcome
         .as_ref()
         .is_ok_and(|outcome| outcome.ledger_recorded);
+    let prepared_emission = outcome
+        .as_ref()
+        .ok()
+        .and_then(|outcome| outcome.prepared_emission.clone());
     // Completion must precede the work cutoff. This continuation and runtime
     // teardown may enter the cleanup reserve after the pipeline has finished.
     let completed_in_time = outcome.as_ref().map_or_else(
@@ -6896,7 +6904,7 @@ fn rank_command(
         gate,
         crate::storage::LedgerLocation::Platform,
         &output_doc,
-        ledger_recorded,
+        prepared_emission,
     );
     if json_output {
         Ok(format!(
@@ -7122,9 +7130,10 @@ fn hook_claude_command(clock: &EntryClock, m: &clap::ArgMatches) -> Result<Strin
                 crate::pipeline::execute_pipeline_with_recording(&invocation, &cx, args, None),
             )
         });
-    let ledger_recorded = outcome
+    let prepared_emission = outcome
         .as_ref()
-        .is_ok_and(|outcome| outcome.ledger_recorded);
+        .ok()
+        .and_then(|outcome| outcome.prepared_emission.clone());
     let outcome = outcome.map(|outcome| outcome.document);
     let completed_in_time = timely(clock);
     let output_doc = finish_invocation(invocation, outcome)?;
@@ -7177,7 +7186,7 @@ fn hook_claude_command(clock: &EntryClock, m: &clap::ArgMatches) -> Result<Strin
                             gate,
                             location,
                             &output_doc,
-                            ledger_recorded,
+                            prepared_emission,
                         ) {
                             let _ = try_record_cli_emission(&emission, total_written);
                         }
@@ -7565,7 +7574,13 @@ fn read_config_snapshot(
     root: &Path,
     path: &Path,
     layer: &str,
-) -> Result<(Vec<(String, RawValue)>, Option<crate::identity::ContentHash>), Failure> {
+) -> Result<
+    (
+        Vec<(String, RawValue)>,
+        Option<crate::identity::ContentHash>,
+    ),
+    Failure,
+> {
     timely(clock)?;
     let authorized = match AuthorizedRoot::open_absolute(root) {
         Ok(root) => root,
@@ -7772,7 +7787,9 @@ fn readiness(
     }
     let mut output = String::from("CHECK\tSTATE\tNEXT STEP\n");
     for (check, entry) in value["checks"].as_object().expect("report checks object") {
-        let state = (check == "claude_profile").then(|| entry["source"].as_str()).flatten()
+        let state = (check == "claude_profile")
+            .then(|| entry["source"].as_str())
+            .flatten()
             .or_else(|| entry["state"].as_str())
             .or_else(|| entry["mode"].as_str())
             .unwrap_or("-");
@@ -8525,13 +8542,32 @@ mod invocation_cleanup_tests {
             .unwrap()
             .with_total(DurationMillis::new("test_total", 10_000, 60_000).unwrap())
             .unwrap();
-        let prepare = |gate, document: &OutputDocument, recorded| {
+        let recorded_event = crate::storage::NewRankingEvent {
+            event_id: document.as_value()["event_id"].as_str().unwrap().to_owned(),
+            verified_delivery_key: None,
+            workspace_root: "/test".into(),
+            session_id: "session".into(),
+            agent_branch: "main".into(),
+            mode_channel: "cli".into(),
+            policy_version: "ranking-v1".into(),
+            schema_version: 1,
+            decision: crate::storage::DecisionKind::Ranked,
+            reason: "eligible-candidates".into(),
+            exposure_state: crate::storage::ExposureState::Prepared,
+            elapsed_ms: 0,
+            created_at_unix_ms: 0,
+            input_tokens: None,
+            output_tokens: None,
+            snapshot_id: None,
+        };
+        let prepared = crate::storage::PreparedEmission::new(&recorded_event, &[]);
+        let prepare = |gate, document: &OutputDocument, recorded: bool| {
             EmissionRecording::prepared(
                 clock,
                 gate,
                 crate::storage::LedgerLocation::Platform,
                 document,
-                recorded,
+                recorded.then(|| prepared.clone()),
             )
         };
         // A cache-backed document has no authority to mutate a historical row.
@@ -8563,6 +8599,18 @@ mod invocation_cleanup_tests {
         assert!(prepare(gate, &preview, true).is_none());
         let superseded = OutputDocument::failure(crate::output::ErrorKind::Superseded, false);
         assert!(prepare(gate, &superseded, true).is_none());
+        let mut other_event = recorded_event.clone();
+        other_event.event_id = "another-event".into();
+        assert!(
+            EmissionRecording::prepared(
+                clock,
+                gate,
+                crate::storage::LedgerLocation::Platform,
+                &document,
+                Some(crate::storage::PreparedEmission::new(&other_event, &[])),
+            )
+            .is_none()
+        );
     }
 
     #[test]
