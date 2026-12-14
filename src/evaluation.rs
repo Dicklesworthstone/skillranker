@@ -256,22 +256,133 @@ impl EvaluationCaseRecord {
 
 /// Ground-truth label independently adjudicated for a case.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "LabelInput")]
 pub struct JudgedLabel {
     pub schema_version: u64,
     pub case_id: String,
     pub revision: u64,
-    #[serde(default)]
     pub acceptable_skills: BTreeSet<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explicit_directive: Option<String>,
-    #[serde(default)]
     pub no_skill_needed: bool,
-    #[serde(default)]
     pub constraints: Vec<String>,
     pub adjudicator: String,
     pub created_at_unix_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+}
+
+/// An omitted verdict cannot authorize a live request or become a negative
+/// training example. Keep absence distinct from an explicitly adjudicated []
+/// and preserve repeated IDs until we have checked their uniqueness.
+#[derive(Deserialize)]
+struct LabelInput {
+    schema_version: u64,
+    case_id: String,
+    revision: u64,
+    #[serde(default, deserialize_with = "declared_skills")]
+    acceptable_skills: Option<Vec<String>>,
+    explicit_directive: Option<String>,
+    #[serde(default)]
+    no_skill_needed: bool,
+    #[serde(default)]
+    constraints: Vec<String>,
+    adjudicator: String,
+    created_at_unix_ms: u64,
+    notes: Option<String>,
+}
+
+// Only omission gets the default. A present null is not an empty set.
+fn declared_skills<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(deserializer).map(Some)
+}
+
+impl TryFrom<LabelInput> for JudgedLabel {
+    type Error = EvaluationError;
+
+    fn try_from(input: LabelInput) -> Result<Self, Self::Error> {
+        if input.acceptable_skills.is_none()
+            && !input.no_skill_needed
+            && input.explicit_directive.is_none()
+        {
+            return Err(EvaluationError::InvalidField(
+                "judgment requires acceptable_skills, no_skill_needed=true or explicit_directive"
+                    .into(),
+            ));
+        }
+        let mut acceptable_skills = BTreeSet::new();
+        for skill in input.acceptable_skills.unwrap_or_default() {
+            if !acceptable_skills.insert(skill) {
+                return Err(EvaluationError::InvalidField(
+                    "duplicate acceptable skill in judgment".into(),
+                ));
+            }
+        }
+        let label = Self {
+            schema_version: input.schema_version,
+            case_id: input.case_id,
+            revision: input.revision,
+            acceptable_skills,
+            explicit_directive: input.explicit_directive,
+            no_skill_needed: input.no_skill_needed,
+            constraints: input.constraints,
+            adjudicator: input.adjudicator,
+            created_at_unix_ms: input.created_at_unix_ms,
+            notes: input.notes,
+        };
+        label.validate()?;
+        Ok(label)
+    }
+}
+
+impl JudgedLabel {
+    fn from_value(value: Value) -> Result<Self, EvaluationError> {
+        if !value.is_object() {
+            return Err(EvaluationError::InvalidField(
+                "expected a judgment object".into(),
+            ));
+        }
+        let input: LabelInput = serde_json::from_value(value)
+            .map_err(|_| EvaluationError::InvalidField("malformed judged label".into()))?;
+        input.try_into()
+    }
+
+    /// Also check typed callers that construct or revise a label in memory.
+    fn validate(&self) -> Result<(), EvaluationError> {
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(EvaluationError::UnsupportedVersion(self.schema_version));
+        }
+        if self.revision == 0 || !bounded_id(&self.case_id) || !bounded_id(&self.adjudicator) {
+            return Err(EvaluationError::InvalidField(
+                "judgments require bounded case and adjudicator identities and a positive revision"
+                    .into(),
+            ));
+        }
+        if self.no_skill_needed
+            && (!self.acceptable_skills.is_empty() || self.explicit_directive.is_some())
+        {
+            return Err(EvaluationError::InvalidField(
+                "no-skill judgment conflicts with declared skills".into(),
+            ));
+        }
+        if self
+            .acceptable_skills
+            .iter()
+            .chain(self.explicit_directive.as_ref())
+            .any(|id| crate::identity::SkillId::new(id).is_err())
+        {
+            return Err(EvaluationError::InvalidField(
+                "invalid skill identity in judgment".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn bounded_id(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
 }
 
 /// Label association status after join.
@@ -512,12 +623,7 @@ pub fn parse_labels_streaming<R: BufRead>(
             });
         }
         let value = parse_bounded_json(line.as_bytes(), EVALUATION_DATASET_DEPTH.max())?;
-        let label: JudgedLabel = serde_json::from_value(value)
-            .map_err(|e| EvaluationError::InvalidField(format!("malformed judged label: {e}")))?;
-        if label.schema_version != SCHEMA_VERSION {
-            return Err(EvaluationError::UnsupportedVersion(label.schema_version));
-        }
-        labels.push(label);
+        labels.push(JudgedLabel::from_value(value)?);
         line.clear();
     }
 
@@ -593,11 +699,7 @@ pub fn resolve_label_revisions(
     let mut revisions_by_case: BTreeMap<String, BTreeMap<u64, JudgedLabel>> = BTreeMap::new();
 
     for label in labels {
-        if label.case_id.trim().is_empty() {
-            return Err(EvaluationError::InvalidField(
-                "label case_id cannot be empty".into(),
-            ));
-        }
+        label.validate()?;
         let case_map = revisions_by_case.entry(label.case_id.clone()).or_default();
         if let Some(existing) = case_map.get(&label.revision) {
             if existing != label {

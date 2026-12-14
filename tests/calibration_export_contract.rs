@@ -603,6 +603,42 @@ fn calibration_export_refuses_missing_foreign_duplicate_and_leaking_evidence() {
 }
 
 #[test]
+fn calibration_never_turns_missing_judgments_into_negative_prior_examples() {
+    let cohort = cohort();
+    let mut labels = cohort
+        .labels
+        .iter()
+        .map(|label| serde_json::to_value(label).unwrap())
+        .collect::<Vec<_>>();
+    assert!(!cohort.labels[0].no_skill_needed);
+    let first = labels[0].as_object_mut().unwrap();
+    first.remove("acceptable_skills");
+    first.remove("no_skill_needed");
+    let prepare = |labels: &[Value]| {
+        prepare_calibration_export(
+            jsonl(&cohort.frame).as_slice(),
+            jsonl(labels).as_slice(),
+            jsonl(&cohort.replays).as_slice(),
+            &clock(),
+        )
+    };
+    assert!(matches!(
+        prepare(&labels),
+        Err(EvaluationError::InvalidField(_))
+    ));
+    labels[0]["acceptable_skills"] = json!(["s_00", "s_00"]);
+    assert!(matches!(
+        prepare(&labels),
+        Err(EvaluationError::InvalidField(_))
+    ));
+    labels[0] = serde_json::to_value(&cohort.labels[0]).unwrap();
+    // A deliberately empty set remains valid without the optional flag.
+    assert!(cohort.labels[1].no_skill_needed);
+    labels[1].as_object_mut().unwrap().remove("no_skill_needed");
+    assert!(prepare(&labels).is_ok());
+}
+
+#[test]
 fn calibration_export_resolves_independent_label_revisions_and_rejects_conflicts() {
     let mut cohort = cohort();
     let mut latest = cohort.labels[0].clone();

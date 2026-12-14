@@ -1468,6 +1468,43 @@ fn a_fatal_authentication_error_stops_the_batch_after_partial_work() {
 }
 
 #[test]
+fn a_missing_verdict_stops_the_whole_live_batch_before_any_disclosure() {
+    let root = live_workspace();
+    let ids = roster_ids(&root);
+    let (cases, labels) = live_inputs(&root, &[("ready", &ids), ("pending", &ids)]);
+    let mut rows: Vec<Value> = fs::read_to_string(labels)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let pending = rows[1].as_object_mut().unwrap();
+    pending.remove("acceptable_skills");
+    pending.remove("no_skill_needed");
+    let labels = write_jsonl(&root, "unfinished-labels.jsonl", &rows);
+    let provider = LiveProvider::start(&root, "useful");
+    let out = run_live(
+        &root,
+        provider.port,
+        &[
+            "eval",
+            "--dataset",
+            &cases,
+            "--labels",
+            &labels,
+            "--online",
+            "--allow-network",
+            "--max-requests",
+            "8",
+            "--json",
+        ],
+    );
+    assert!(provider.finish().is_empty());
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(error["error"]["kind"], "malformed-input");
+}
+
+#[test]
 fn a_label_naming_a_skill_off_the_current_roster_is_never_sent() {
     let root = live_workspace();
     let ids = roster_ids(&root);

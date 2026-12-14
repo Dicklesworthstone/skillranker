@@ -139,6 +139,113 @@ fn streaming_labels_parses_valid_jsonl() {
 }
 
 #[test]
+fn explicit_verdicts_preserve_empty_sets_and_directive_only_labels() {
+    use serde_json::json;
+    for (verdict, expected) in [
+        (
+            json!({"acceptable_skills":[]}),
+            RelevanceClass::NeedlessSuggestion,
+        ),
+        (
+            json!({"no_skill_needed":true}),
+            RelevanceClass::NeedlessSuggestion,
+        ),
+        (
+            json!({"acceptable_skills":["rust-test-triage"]}),
+            RelevanceClass::TruePositive,
+        ),
+        (
+            json!({"explicit_directive":"rust-test-triage"}),
+            RelevanceClass::ExplicitMatch,
+        ),
+    ] {
+        let mut row = json!({"schema_version":1, "case_id":"one", "revision":1,
+            "adjudicator":"expert", "created_at_unix_ms":1});
+        row.as_object_mut()
+            .unwrap()
+            .extend(verdict.as_object().unwrap().clone());
+        let labels = parse_labels_streaming(Cursor::new(row.to_string())).unwrap();
+        assert_eq!(
+            labels[0],
+            serde_json::from_value::<JudgedLabel>(row).unwrap()
+        );
+        let case = sample_case("frame", "family", "one", 0, EvaluationSplit::Train);
+        let (resolved, _) = join_evaluation_frame(&[case], &labels).unwrap();
+        assert_eq!(resolved[0].relevance_class, expected);
+    }
+}
+
+#[test]
+fn an_invalid_label_revision_cannot_trigger_a_live_preview_or_ranking() {
+    use serde_json::json;
+    use skillranker::evaluation::{LiveBatchLimits, execute_live_frame_evaluation};
+    use skillranker::runtime::EntryClock;
+
+    let case = LiveEvaluationCase {
+        schema_version: SCHEMA_VERSION,
+        key: CaseKey::new("frame", "family", "one", 0, "policy"),
+        split: EvaluationSplit::Holdout,
+        context: json!({}),
+        near_miss: None,
+    };
+    let older = serde_json::to_string(&sample_label("one", 1, &["target"])).unwrap();
+    for fields in [
+        json!({}),
+        json!({"no_skill_needed":false}),
+        json!({"acceptable_skills":null, "no_skill_needed":true}),
+        json!({"acceptable_skills":["target","target"]}),
+        json!({"acceptable_skills":["target"], "no_skill_needed":true}),
+        json!({"explicit_directive":"target", "no_skill_needed":true}),
+        json!({"explicit_directive":" "}),
+        json!({"acceptable_skills":["__none__"]}),
+        json!({"acceptable_skills":["private rejected text"]}),
+        json!({"acceptable_skills":[], "revision":0}),
+        json!({"acceptable_skills":[], "adjudicator":"  "}),
+    ] {
+        let mut row = json!({"schema_version":1, "case_id":"one", "revision":2,
+            "adjudicator":"expert", "created_at_unix_ms":2});
+        row.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        assert!(serde_json::from_value::<JudgedLabel>(row.clone()).is_err());
+        let result = execute_live_frame_evaluation(
+            vec![case.clone()],
+            Cursor::new(format!("{older}\n{row}\n")),
+            None,
+            &std::collections::BTreeSet::from(["target".to_owned()]),
+            LiveBatchLimits {
+                max_requests: 8,
+                attempts_per_case: 4,
+                max_runtime_ms: 60_000,
+                fit_threshold: 0.3,
+                gate_threshold: 0.3,
+                robustness_variants: false,
+                complete_stages: false,
+            },
+            &EntryClock::capture().unwrap(),
+            1,
+            |_| panic!("invalid label reached preflight"),
+            |_| panic!("invalid label reached ranking"),
+        );
+        let error = result.unwrap_err();
+        assert!(matches!(error, EvaluationError::InvalidField(_)));
+        assert!(!error.to_string().contains("private rejected text"));
+    }
+}
+
+#[test]
+fn typed_frame_joins_validate_revisions_before_choosing_a_winner() {
+    let first = sample_label("one", 1, &["rust-test-triage"]);
+    let mut latest = sample_label("one", 2, &["rust-tester"]);
+    latest.no_skill_needed = true;
+    let case = sample_case("frame", "family", "one", 0, EvaluationSplit::Train);
+    assert!(join_evaluation_frame(&[case], &[first, latest]).is_err());
+    let mut anonymous = sample_label("two", 1, &[]);
+    anonymous.adjudicator.clear();
+    assert!(resolve_label_revisions(&[anonymous]).is_err());
+}
+
+#[test]
 fn streaming_labels_rejects_non_json_edge_whitespace() {
     let mut label = sample_label("case-1", 1, &["rust-test-triage"]);
     label.notes = Some("Unicode 🚀 and escaped controls \u{000b}\u{000c}".into());

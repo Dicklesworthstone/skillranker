@@ -28,7 +28,8 @@ pub fn calibration_case_from_replay(
     near_miss: bool,
     replay: &ReplayCase,
 ) -> Result<CalibrationCaseInput, EvaluationError> {
-    if record.schema_version != SCHEMA_VERSION || label.schema_version != SCHEMA_VERSION {
+    label.validate()?;
+    if record.schema_version != SCHEMA_VERSION {
         return Err(invalid(
             "calibration requires current evaluation and label schemas",
         ));
@@ -52,10 +53,7 @@ pub fn calibration_case_from_replay(
             ));
         }
     };
-    if label.explicit_directive.is_some()
-        || label.adjudicator.trim().is_empty()
-        || label.no_skill_needed && !label.acceptable_skills.is_empty()
-    {
+    if label.explicit_directive.is_some() {
         return Err(invalid(
             "calibration requires an independent, consistent advisory label",
         ));

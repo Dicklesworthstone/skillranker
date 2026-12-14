@@ -196,12 +196,11 @@ pub fn compare_judged_replays_with_sample(
     });
     let frame = prepare_live_frame(&live, labels, selection, 0)?;
     let frame_ids: BTreeSet<_> = live.iter().map(|c| c.key.case_id.as_str()).collect();
-    if frame.judgments.iter().any(|(id, label)| {
-        !frame_ids.contains(id.as_str())
-            || label.revision == 0
-            || label.adjudicator.trim().is_empty()
-            || label.no_skill_needed && !label.acceptable_skills.is_empty()
-    }) {
+    if frame
+        .judgments
+        .keys()
+        .any(|id| !frame_ids.contains(id.as_str()))
+    {
         return Err(invalid(
             "comparison label is foreign or inconsistent with the declared cohort",
         ));

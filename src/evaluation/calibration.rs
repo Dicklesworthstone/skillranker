@@ -3,8 +3,8 @@
 
 use super::calibration_replay::calibration_case_from_replay;
 use super::{
-    EvaluationCaseRecord, EvaluationError, EvaluationSplit, JudgedLabel, parse_bounded_json,
-    resolve_label_revisions,
+    EvaluationCaseRecord, EvaluationError, EvaluationSplit, JudgedLabel, bounded_id,
+    parse_bounded_json, resolve_label_revisions,
 };
 use crate::learning::{
     CALIBRATION_INPUT_SCHEMA_VERSION, CURRENT_PRIOR_POLICY_VERSION, CalibrationArtifact,
@@ -68,10 +68,6 @@ fn check_clock(clock: &EntryClock) -> Result<(), EvaluationError> {
         .admit_new_work()
         .map(|_| ())
         .map_err(|_| EvaluationError::DeadlineExceeded)
-}
-
-fn bounded_id(value: &str) -> bool {
-    !value.trim().is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
 }
 
 /// Bound allocation before reading, with a clock check around every record.
@@ -230,17 +226,7 @@ fn read_labels<R: BufRead>(
             });
         }
         let value = parse_bounded_json(line.as_bytes(), EVALUATION_DATASET_DEPTH.max())?;
-        let label: JudgedLabel = serde_json::from_value(value)
-            .map_err(|_| invalid("malformed independent calibration label"))?;
-        if label.schema_version != crate::output::SCHEMA_VERSION {
-            return Err(EvaluationError::UnsupportedVersion(label.schema_version));
-        }
-        if !bounded_id(&label.case_id) || !bounded_id(&label.adjudicator) || label.revision == 0 {
-            return Err(invalid(
-                "calibration labels require bounded identities and a positive revision",
-            ));
-        }
-        labels.push(label);
+        labels.push(JudgedLabel::from_value(value)?);
     }
     let resolved = resolve_label_revisions(&labels)?;
     check_clock(clock)?;

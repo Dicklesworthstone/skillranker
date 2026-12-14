@@ -124,7 +124,7 @@ fn calibration_does_not_drop_positive_retrieval_misses() {
 
 #[test]
 fn calibration_refuses_unbound_frame_label_and_output_changes() {
-    for mutation in 0..11 {
+    for mutation in 0..13 {
         let (mut record, mut label, mut replay) = fixture(3, &[0, 1, 2]);
         match mutation {
             0 => record.key.case_id = "different".into(),
@@ -141,6 +141,8 @@ fn calibration_refuses_unbound_frame_label_and_output_changes() {
                 label.acceptable_skills.insert("s_foreign".into());
             }
             9 => record.operational_failure = true,
+            10 => label.revision = 0,
+            11 => label.adjudicator.clear(),
             _ => {
                 replay.historical_decision["skills"][0]["content_hash"] = json!("9".repeat(64));
                 reseal(&mut replay);
