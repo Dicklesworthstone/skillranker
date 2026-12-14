@@ -1853,7 +1853,7 @@ fn saved_learned_case_keeps_the_priors_used_before_inference() {
         skill.record.source_content.as_str(),
     );
     assert!(expected_delta > 0.0);
-    let ledger = support::private_store_dir("learned-capture-ledger");
+    let ledger = fs::canonicalize(support::private_store_dir("learned-capture-ledger")).unwrap();
     save_active_prior_snapshot(&ledger, &snapshot).unwrap();
     let mut updated = snapshot.to_serialized();
     updated.as_of_unix_ms = 2;
@@ -1874,7 +1874,9 @@ fn saved_learned_case_keeps_the_priors_used_before_inference() {
     sources
         .environment
         .push(("TYPESAFE_API_KEY".into(), "test-api-key-xyz".into()));
-    let destination = support::private_store_dir("learned-capture-export").join("case.json");
+    let destination = fs::canonicalize(support::private_store_dir("learned-capture-export"))
+        .unwrap()
+        .join("case.json");
     let gate = EffectGate::new(
         EffectFlags {
             allow_network: true,
@@ -1914,7 +1916,10 @@ fn saved_learned_case_keeps_the_priors_used_before_inference() {
             execute_pipeline(&invocation, &cx, args.clone(), Some(&transport)).await
         })
         .unwrap();
-    assert_eq!(doc.as_value()["decision"], "ranked");
+    // The file changed during inference. Retain the original numeric evidence
+    // in the capture, but never publish it as the current learned policy.
+    assert_eq!(doc.as_value()["decision"], "unavailable");
+    assert_eq!(doc.as_value()["error"]["kind"], "superseded");
     let captured = ReplayCase::from_json_bytes(&fs::read(&destination).unwrap()).unwrap();
     let frozen = captured.frozen_inputs.as_ref().unwrap();
     assert_eq!(captured.local_evidence.scoring_profile.w_prior, 0.5);
@@ -1945,7 +1950,11 @@ fn saved_learned_case_keeps_the_priors_used_before_inference() {
     assert_eq!(reweighted.document.as_value()["run_status"], "complete");
     assert_eq!(
         reweighted.document.as_value()["recomputed"]["decision"],
-        "ranked"
+        "unavailable"
+    );
+    assert_eq!(
+        reweighted.document.as_value()["completeness"]["evidence_compatible"],
+        false
     );
 
     // The same workspace still has live priors, but the ordinary default

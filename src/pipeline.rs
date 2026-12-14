@@ -76,6 +76,7 @@ use crate::scoring::{Input as ScoringInput, Ranking, Weights, rank};
 use std::sync::{Arc, Mutex};
 
 mod cass_source;
+mod priors;
 pub(crate) mod roster;
 
 /// Failure tuple compatible with CLI error formatting: `(exit_code, kind, message)`.
@@ -3341,6 +3342,7 @@ async fn rank_once(
                         return Err(context_failure(error));
                     }
                 }
+                let mut prior_capture_warning = None;
                 if let Some(capture) = &mut progress.capture {
                     // Local policy can finish a judged case before any provider
                     // request. Freeze its complete ineligible roster instead of
@@ -3351,19 +3353,36 @@ async fn rank_once(
                     let mut frozen = FrozenReplayInputs::new("local");
                     frozen.roster_complete = !roster.is_partial();
                     frozen.visible_roster = frozen_members(&roster, &BTreeSet::new());
-                    let prior_snapshot = load_active_priors_for_pipeline(
+                    let captured_at_unix_ms = wall_clock_ms();
+                    let prior_snapshot = match load_active_priors_for_pipeline(
                         &gate,
                         args.ledger_dir.as_deref(),
                         effective.w_prior(),
-                    );
-                    let captured_at_unix_ms = wall_clock_ms();
+                        captured_at_unix_ms,
+                        cx,
+                        clock,
+                    )
+                    .await
+                    {
+                        Ok(snapshot) => snapshot,
+                        Err(ActivePriorError::Evidence(error)) => {
+                            // Local eligibility is independent of learned
+                            // scores. Keep that proved outcome, but expose the
+                            // missing baseline evidence in its optional capture.
+                            prior_capture_warning = Some(error);
+                            None
+                        }
+                        Err(error) => return Err(error.into_failure()),
+                    };
                     // Priors did not participate in local admission. Keep only
                     // real evidence that predates this observation; never move
                     // the clock or invent an empty snapshot for calibration.
                     frozen.prior_snapshot = prior_snapshot
                         .as_ref()
-                        .filter(|snapshot| snapshot.as_of_unix_ms() < captured_at_unix_ms)
-                        .map(crate::learning::PriorSnapshot::to_serialized);
+                        .filter(|snapshot| {
+                            snapshot.snapshot().as_of_unix_ms() < captured_at_unix_ms
+                        })
+                        .map(priors::LoadedPriors::to_serialized);
                     capture.frozen_inputs = Some(frozen);
                     capture.manifest = Some(ReplayManifest {
                         evidence_origin: "recorded".to_string(),
@@ -3438,6 +3457,9 @@ async fn rank_once(
                         ..progress.evaluated.clone()
                     },
                 );
+                if let Some(warning) = prior_capture_warning {
+                    doc = with_prior_capture_warning(doc, warning)?;
+                }
                 if let Some(trace_val) = generate_trace(
                     &args,
                     &roster,
@@ -3841,6 +3863,21 @@ async fn rank_once(
         ));
     }
 
+    // An enabled learned policy needs its actual evidence before cache/key
+    // setup or inference can incur effects. Freeze one snapshot for scoring
+    // and replay instead of rereading mutable evidence after provider work.
+    let prior_cutoff_unix_ms = wall_clock_ms();
+    let active_priors = load_active_priors_for_pipeline(
+        &gate,
+        args.ledger_dir.as_deref(),
+        effective.w_prior(),
+        prior_cutoff_unix_ms,
+        cx,
+        clock,
+    )
+    .await
+    .map_err(ActivePriorError::into_failure)?;
+
     // 10. The exact response cache. Persistent entries need a trusted cache
     // directory, an enabled response-cache effect and a session identity to
     // scope them. Otherwise fingerprints are keyed with fresh randomness and
@@ -3945,11 +3982,6 @@ async fn rank_once(
         })
         .collect();
 
-    // One prior snapshot supplies the entire decision, including a captured
-    // replay. Reloading it after inference could score with different evidence
-    // than the case froze before the first provider request.
-    let active_priors =
-        load_active_priors_for_pipeline(&gate, args.ledger_dir.as_deref(), effective.w_prior());
     let mut numeric_inputs: BTreeMap<SkillId, FrozenScoreInput> = candidate_skills
         .iter()
         .map(|skill| {
@@ -3958,7 +3990,7 @@ async fn rank_once(
                 skill_id: id.as_str().into(),
                 prior_delta: active_priors.as_ref().map_or(0.0, |priors| {
                     crate::learning::current_prior_delta(
-                        priors,
+                        priors.snapshot(),
                         id.as_str(),
                         skill.record.source_content.as_str(),
                     )
@@ -3994,7 +4026,7 @@ async fn rank_once(
         frozen.numeric_inputs = numeric_inputs.values().cloned().collect();
         frozen.prior_snapshot = active_priors
             .as_ref()
-            .map(crate::learning::PriorSnapshot::to_serialized);
+            .map(priors::LoadedPriors::to_serialized);
         capture.frozen_inputs = Some(frozen);
         capture.manifest = Some(ReplayManifest {
             evidence_origin: "recorded".to_string(),
@@ -5351,11 +5383,23 @@ async fn rank_once(
     // Jev runs or the final roster revalidation awaits, without changing the
     // scalar weights. Check after that await so superseded learning evidence
     // cannot pass publication or be silently replaced in the computed result.
-    let current_priors =
-        load_active_priors_for_pipeline(&gate, args.ledger_dir.as_deref(), effective.w_prior());
-    if active_priors.as_ref().map(|prior| prior.to_serialized())
-        != current_priors.as_ref().map(|prior| prior.to_serialized())
-    {
+    let current_priors = load_active_priors_for_pipeline(
+        &gate,
+        args.ledger_dir.as_deref(),
+        effective.w_prior(),
+        prior_cutoff_unix_ms,
+        cx,
+        clock,
+    )
+    .await
+    .map_err(|error| match error {
+        ActivePriorError::Evidence(_) => failure(
+            ErrorKind::Superseded,
+            "The active prior snapshot became unavailable before publication",
+        ),
+        error => error.into_failure(),
+    })?;
+    if active_priors != current_priors {
         return Err(failure(
             ErrorKind::Superseded,
             "The active prior snapshot changed before publication",
@@ -5624,25 +5668,96 @@ fn raw_skill_probabilities(
         .collect()
 }
 
-fn load_active_priors_for_pipeline(
+enum ActivePriorError {
+    Evidence(priors::LoadError),
+    Runtime(crate::runtime::RuntimeError),
+}
+
+impl ActivePriorError {
+    fn into_failure(self) -> PipelineFailure {
+        match self {
+            Self::Evidence(error) => failure(
+                ErrorKind::StorageFailure,
+                format!(
+                    "{}; restore the calibrated snapshot or explicitly disable ranking.w_prior before learned scoring",
+                    error.description()
+                ),
+            ),
+            Self::Runtime(error) => {
+                let kind = match error {
+                    crate::runtime::RuntimeError::Cancelled
+                    | crate::runtime::RuntimeError::Deadline(_)
+                    | crate::runtime::RuntimeError::LateResultSuppressed => ErrorKind::Timeout,
+                    _ => ErrorKind::StorageFailure,
+                };
+                failure(
+                    kind,
+                    "The active prior snapshot could not be read within the invocation work budget",
+                )
+            }
+        }
+    }
+}
+
+async fn load_active_priors_for_pipeline(
     gate: &EffectGate,
     ledger_dir: Option<&Path>,
     w_prior: f64,
-) -> Option<crate::learning::PriorSnapshot> {
+    cutoff_unix_ms: u64,
+    cx: &Cx,
+    clock: &EntryClock,
+) -> Result<Option<priors::LoadedPriors>, ActivePriorError> {
     if w_prior <= 0.0 || matches!(gate.ledger(), crate::privacy::StoreAccess::Disabled(_)) {
-        return None;
+        return Ok(None);
     }
     let dir = match ledger_dir {
         Some(d) => d.to_path_buf(),
-        None => crate::storage::default_ledger_directory().ok()?,
+        None => crate::storage::default_ledger_directory()
+            .map_err(|_| ActivePriorError::Evidence(priors::LoadError::Unavailable))?,
     };
-    if let Ok(Some(snap)) = crate::learning::load_active_prior_snapshot(&dir) {
-        return Some(snap);
+    crate::blocking::run_blocking_leaf_async(
+        *clock,
+        cx,
+        BlockingLeafKind::Filesystem,
+        false,
+        move || priors::load(&dir, cutoff_unix_ms),
+    )
+    .await
+    .map_err(ActivePriorError::Runtime)?
+    .value
+    .map(Some)
+    .map_err(ActivePriorError::Evidence)
+}
+
+/// A local admission outcome does not use learned scores. Its optional replay
+/// still needs to disclose why it lacks the active learned baseline.
+fn with_prior_capture_warning(
+    doc: OutputDocument,
+    warning: priors::LoadError,
+) -> Result<OutputDocument, PipelineFailure> {
+    let mut value = doc.as_value().clone();
+    let warnings = value
+        .get_mut("warnings")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| failure(ErrorKind::OutputLimit, "Missing learning warning field"))?;
+    if warnings.len() < crate::output::MAX_WARNING_DETAILS {
+        warnings.push(json!({
+            "kind":warning.warning_kind(), "count":1,
+            "message":format!(
+                "{}; this local decision did not use priors and its replay cannot establish a learned baseline",
+                warning.description()
+            )
+        }));
+    } else {
+        value["warnings_omitted"] = json!(
+            value["warnings_omitted"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_add(1)
+        );
     }
-    let nested = dir.join("state");
-    crate::learning::load_active_prior_snapshot(&nested)
-        .ok()
-        .flatten()
+    OutputDocument::from_value(value)
+        .map_err(|_| failure(ErrorKind::OutputLimit, "Invalid learning evidence warning"))
 }
 
 /// Claude's exact wrapper for a background task's completion message, as

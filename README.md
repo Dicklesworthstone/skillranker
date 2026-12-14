@@ -1726,6 +1726,18 @@ policy identity when testing a nonzero prior weight. Historical artifacts with
 other policy identities can still tune thresholds with priors disabled.
 A fixed observation count alone never enables learning.
 
+With `ranking.w_prior > 0`, scoring requires a readable, nonempty snapshot for
+the current prior policy that predates the invocation. Missing, corrupt, unsafe,
+or future-dated evidence produces a storage failure before cache setup or
+provider requests; restore the calibrated snapshot or set `ranking.w_prior = 0`.
+The legacy `state/` location is consulted only when the active snapshot is
+genuinely absent. The ranker rechecks the evidence and its source before emitting
+learned advice, so a replacement cannot silently change the policy in flight.
+Explicit requests and local eligibility decisions remain usable without priors;
+optional local replay capture discloses an unavailable learned baseline.
+`--no-ledger` and `--no-persist` continue to disable personalization without
+reading prior files.
+
 Calibration input schemas 2 through 4 bind every training judgment to a declared
 source case with `training_case_bindings`:
 

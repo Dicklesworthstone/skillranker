@@ -292,13 +292,16 @@ fn judgments_cannot_predate_their_source_or_reach_any_evaluation_period() {
         assert_eq!(report.prior_as_of_unix_ms, cutoff);
         assert_eq!(report.prior_snapshot.unwrap().pooled[0].judged, 25);
     }
-    // The earliest evaluation observation controls the freeze even if the
-    // holdout is supplied before validation in time.
+    // Final holdout must follow validation. An earlier holdout is rejected
+    // before any training-judgment cutoff can authorize it.
     let mut value = artifact();
     for index in 6..9 {
         value["cases"][index]["timestamp_unix_ms"] = json!(130);
     }
-    rejects(&value, "judgment must strictly predate validation/holdout");
+    rejects(
+        &value,
+        "validation timestamp cutoff (200) must strictly predate the final holdout (130)",
+    );
 }
 
 #[test]

@@ -132,6 +132,12 @@
 
 ### Fixed
 
+- Enabled learned scoring now requires usable, private, current-policy prior
+  evidence that predates the invocation. Corrupt, empty, inaccessible, linked,
+  or future-dated snapshots cannot revive stale legacy evidence or silently
+  substitute neutral scores. Bounded reads use the invocation's filesystem
+  worker and deadline; final publication rechecks both contents and source.
+  Explicit/local decisions and intentionally stateless modes remain available.
 - Calibration promotion requires complete inference evidence and checks the
   current provider and requested model, including environment overrides, before
   installing policy settings or priors. Missing evidence remains previewable
