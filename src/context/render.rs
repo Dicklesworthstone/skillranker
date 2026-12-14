@@ -32,6 +32,17 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const RECENT_ERROR_SCALARS: usize = 4096;
 const RECENT_ERROR_RESULT_SCALARS: usize = 512;
 
+/// Legacy combined records contain both halves on an assistant/tool message.
+/// A tool-shaped payload on user or system prose confers no execution evidence.
+fn inline_call(event: &NormalizedEvent) -> bool {
+    event.kind == EventKind::Message
+        && matches!(event.role, Role::Assistant | Role::Tool)
+        && event
+            .tool
+            .as_ref()
+            .is_some_and(|tool| tool.arguments.is_some() && tool.result.is_some())
+}
+
 /// Resolve a tool reference on the selected lineage. Later leaf activity,
 /// another task's result, or an older success must never substitute for the
 /// result immediately preceding the referring user instruction. Without
@@ -58,6 +69,7 @@ fn referenced_tool(
             event.kind,
             EventKind::ToolInvocation | EventKind::ToolResult
         ) || (event.kind == EventKind::Message && event.role == Role::Tool)
+            || inline_call(event)
     };
     if let Some(index) = history[..end].iter().rposition(tool_event) {
         if !history[index..end]
@@ -162,14 +174,7 @@ pub(crate) fn retrieval_error_context_with_branch(
             let tool_record = match (event.kind, event.role) {
                 (EventKind::ToolInvocation, Role::Assistant | Role::Tool)
                 | (EventKind::ToolResult, Role::Tool) => true,
-                (EventKind::Message, Role::Assistant | Role::Tool) => {
-                    // Legacy inline calls carry both halves. A result-only
-                    // message must not manufacture its own invocation.
-                    event
-                        .tool
-                        .as_ref()
-                        .is_some_and(|tool| tool.arguments.is_some() && tool.result.is_some())
-                }
+                (EventKind::Message, _) => inline_call(event),
                 _ => false,
             };
             let barrier = (event.kind == EventKind::Message && event.role == Role::User)
@@ -280,7 +285,7 @@ fn category_counts<'a>(events: impl Iterator<Item = &'a NormalizedEvent>) -> [us
     for event in events {
         match event.kind {
             EventKind::ToolInvocation | EventKind::ToolResult => counts[1] += 1,
-            EventKind::Message if event.role == Role::Tool => counts[1] += 1,
+            EventKind::Message if event.role == Role::Tool || inline_call(event) => counts[1] += 1,
             EventKind::Message => counts[0] += 1,
             _ => {}
         }
@@ -331,6 +336,16 @@ fn project_with_branch(
                 event.kind = EventKind::Message;
                 event.role = Role::System;
             }
+        }
+    }
+    // Apply tool disclosure rules before preparing labels or windowing.
+    // Some producers duplicate the raw call in message text. Do not send that
+    // copy as assistant prose, especially with --no-tools. Keep the original
+    // source and the local evidence used for observation untouched.
+    for event in &mut events {
+        if inline_call(event) {
+            event.kind = EventKind::ToolInvocation;
+            event.text = PrivateText::default();
         }
     }
     let selected = category_counts(events.iter());

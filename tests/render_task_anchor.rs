@@ -317,6 +317,86 @@ fn essential_result_keeps_its_place_and_budget_even_before_a_long_continuation()
 }
 
 #[test]
+fn inline_calls_share_tool_privacy_receipts_and_retrieval_even_on_assistant_messages() {
+    use skillranker::context::render::retrieval_error_context;
+
+    for role in [Role::Assistant, Role::Tool] {
+        let mut call = result_event(Some("error: parser failed"));
+        call.kind = EventKind::Message;
+        call.role = role;
+        call.text = PrivateText::new("raw-private-copy");
+        call.tool.as_mut().unwrap().arguments = Some(PrivateText::new(
+            r#"{"command":"cargo test","opaque":"private-input"}"#,
+        ));
+        let input = context(
+            vec![
+                call,
+                event("anchor", Role::User, "Fix the error above."),
+                event("progress", Role::Assistant, "Reviewing."),
+            ],
+            "continue",
+        );
+        let original = input.clone();
+        let options = RenderContextOptions {
+            max_messages: 2,
+            ..Default::default()
+        };
+        let (payload, receipt) = render_context_and_receipt(&input, &options).unwrap();
+        assert!(!payload.is_unsupported_context());
+        assert_eq!(payload.recent_messages.len(), 1);
+        assert_eq!(payload.recent_messages[0].role, "tool");
+        let summary = payload.recent_messages[0].summary.as_deref().unwrap();
+        assert!(summary.contains("error: parser failed"));
+        assert!(summary.contains("cargo test"));
+        assert!(
+            !String::from_utf8(payload.to_json_bytes().unwrap())
+                .unwrap()
+                .contains("private")
+        );
+        assert_eq!(
+            receipt
+                .category(SourceCategory::ToolEvents)
+                .unwrap()
+                .included_count,
+            1
+        );
+        receipt.verify_against_payload(&payload).unwrap();
+        assert_eq!(
+            retrieval_error_context(&input, &options).unwrap().as_str(),
+            "error: parser failed"
+        );
+
+        for reduced in [
+            RenderContextOptions {
+                no_tools: true,
+                ..Default::default()
+            },
+            RenderContextOptions {
+                context_profile: ContextProfile::Minimal,
+                ..Default::default()
+            },
+        ] {
+            let (payload, receipt) = render_context_and_receipt(&input, &reduced).unwrap();
+            assert!(payload.is_unsupported_context());
+            let wire = String::from_utf8(payload.to_json_bytes().unwrap()).unwrap();
+            for forbidden in ["private", "cargo test", "parser failed"] {
+                assert!(!wire.contains(forbidden));
+            }
+            let category = receipt.category(SourceCategory::ToolEvents).unwrap();
+            assert_eq!((category.included_count, category.omitted_count), (0, 1));
+            receipt.verify_against_payload(&payload).unwrap();
+            assert!(
+                retrieval_error_context(&input, &reduced)
+                    .unwrap()
+                    .as_str()
+                    .is_empty()
+            );
+        }
+        assert_eq!(input, original);
+    }
+}
+
+#[test]
 fn buried_diagnostic_is_visible_in_bounded_redacted_tool_evidence() {
     let secret = format!("ghp_{}", "x".repeat(36));
     let log = format!(
