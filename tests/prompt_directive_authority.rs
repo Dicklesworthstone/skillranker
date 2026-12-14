@@ -172,8 +172,46 @@ fn compact_clauses_preserve_exact_targets_and_conflicts() {
         vec![excluded("alpha"), required("beta"), excluded("gamma")]
     );
     for prompt in ["Use skill alpha,beta", "/skill alpha,beta"] {
-        assert_eq!(parse_prompt_directives(prompt), vec![required("alpha,beta")]);
+        assert_eq!(
+            parse_prompt_directives(prompt),
+            vec![required("alpha,beta")]
+        );
     }
+}
+
+#[test]
+fn chained_commands_retain_each_directive_in_input_order() {
+    for join in [",", ", ", " and ", " BUT "] {
+        let text = format!("Use skill alpha{join}/NO-SKILL alpha{join}/skill Beta.Tools");
+        assert_eq!(
+            parse_prompt_directives(&text),
+            vec![required("alpha"), excluded("alpha"), required("Beta.Tools")],
+            "{text:?}"
+        );
+    }
+    assert_eq!(
+        parse_prompt_directives(
+            "/skill Alpha,/exclude-skill Beta,invoke skill Gamma and /require-skill Delta"
+        ),
+        vec![
+            required("Alpha"),
+            excluded("Beta"),
+            required("Gamma"),
+            required("Delta")
+        ]
+    );
+    for example in [
+        "Compare /skill alpha and /skill beta",
+        "/unrelated alpha, /skill beta",
+        "/unrelated alpha and /require-skill beta",
+        "Read /tmp/skill alpha and /tmp/skill beta",
+    ] {
+        assert!(parse_prompt_directives(example).is_empty(), "{example:?}");
+    }
+    assert_eq!(
+        parse_prompt_directives(r#"/skill team/parser, "/no-skill team/parser""#),
+        vec![required("team/parser")]
+    );
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -304,6 +342,8 @@ fn cli_slash_commands_preserve_following_prohibitions_and_conflicts() {
     let args = ["--offline", "--no-persist", "--timeout-ms", "10000"];
     for prompt in [
         "/skill alpha, do not use skill alpha",
+        "/skill alpha,/no-skill alpha",
+        "Use skill alpha and /exclude-skill alpha",
         "/skill alpha,do not use skill alpha",
         "/use-skill alpha but don't run skill alpha",
         "/exclude-skill alpha and invoke skill alpha",

@@ -244,7 +244,10 @@ fn invocation_parameters_preserve_identity_without_proving_rendered_reuse() {
     }
     // Each decision is local to its own invocation.
     for arguments in [None, Some("{}"), Some(" \n { \t } ")] {
-        assert_eq!(resolver.resolve_tool("alpha", arguments).unwrap(), registered);
+        assert_eq!(
+            resolver.resolve_tool("alpha", arguments).unwrap(),
+            registered
+        );
     }
 }
 

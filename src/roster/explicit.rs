@@ -137,44 +137,79 @@ pub fn parse_prompt_directives(prompt: &str) -> Vec<ParsedDirective> {
         // A tab or an extra space inside "do not use skill" must not let
         // the shorter "do not use" form consume "skill" as its target.
         let normalized = segment.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut trimmed = normalized.as_str();
-        if trimmed.is_empty() {
+        let mut remaining = normalized.as_str();
+        while !remaining.is_empty() {
+            let (clause, next) = split_slash_clause(remaining);
+            let before = directives.len();
+            parse_clause(clause, &mut directives);
+            // A slash embedded in an example or an unrelated command's
+            // arguments is not an independent instruction.
+            if directives.len() == before {
+                break;
+            }
+            remaining = next;
+        }
+    }
+    directives
+}
+
+fn slash_kind(command: &str) -> Option<DirectiveKind> {
+    match command.to_ascii_lowercase().as_str() {
+        "/use-skill" | "/require-skill" | "/skill" => Some(DirectiveKind::Require),
+        "/exclude-skill" | "/no-skill" => Some(DirectiveKind::Exclude),
+        _ => None,
+    }
+}
+
+/// Recognize a subsequent named command only after a clause separator.
+/// Never split a filesystem path or an invocation containing a slash.
+fn split_slash_clause(text: &str) -> (&str, &str) {
+    for (start, _) in text.match_indices('/') {
+        let before = &text[..start];
+        let joined = before.strip_suffix(' ').is_some_and(|prefix| {
+            let last = prefix.rsplit(' ').next().unwrap_or_default();
+            last.eq_ignore_ascii_case("and") || last.eq_ignore_ascii_case("but")
+        });
+        if !joined && !before.trim_end().ends_with(',') {
             continue;
         }
-
-        // Only the named slash commands confer authority. A following clause
-        // can still contain a conflict, e.g. "/skill alpha, don't run skill alpha".
-        if let Some(rest) = trimmed.strip_prefix('/') {
-            let Some((command, args)) = rest.split_once(char::is_whitespace) else {
-                continue;
-            };
-            let kind = match command.to_ascii_lowercase().as_str() {
-                "use-skill" | "require-skill" | "skill" => DirectiveKind::Require,
-                "exclude-skill" | "no-skill" => DirectiveKind::Exclude,
-                _ => continue,
-            };
-            let args = args.trim_start();
-            let (name, suffix) = directive_target(args);
-            let target = clean_target_name(name);
-            if target.is_empty() {
-                continue;
-            }
-            directives.push(ParsedDirective { target, kind });
-            trimmed = suffix.trim_start();
-            if !name.ends_with(',')
-                && !trimmed.starts_with(',')
-                && !trimmed.split_whitespace().next().is_some_and(|word| {
-                    word.eq_ignore_ascii_case("and") || word.eq_ignore_ascii_case("but")
-                })
-            {
-                continue;
-            }
+        let next = &text[start..];
+        // The longest supported command is "/require-skill". Bound the
+        // lookahead even for a long token full of commas and slashes.
+        if let Some(end) = next.bytes().take(15).position(|byte| byte == b' ')
+            && slash_kind(&next[..end]).is_some()
+        {
+            return (before.trim_end(), next);
         }
-
-        directives.extend(natural_directives(trimmed));
     }
+    (text, "")
+}
 
-    directives
+fn parse_clause(mut trimmed: &str, directives: &mut Vec<ParsedDirective>) {
+    if trimmed.starts_with('/') {
+        let Some((command, args)) = trimmed.split_once(' ') else {
+            return;
+        };
+        let Some(kind) = slash_kind(command) else {
+            return;
+        };
+        let (name, suffix) = directive_target(args);
+        let target = clean_target_name(name);
+        if target.is_empty() {
+            return;
+        }
+        directives.push(ParsedDirective { target, kind });
+        trimmed = suffix.trim_start();
+        if !name.ends_with(',')
+            && !trimmed.starts_with(',')
+            && !trimmed.split_whitespace().next().is_some_and(|word| {
+                word.eq_ignore_ascii_case("and") || word.eq_ignore_ascii_case("but")
+            })
+        {
+            return;
+        }
+    }
+    directives.extend(natural_directives(trimmed));
 }
 
 /// Longer phrases first: a shorter one at the same offset is the same phrase.
@@ -216,8 +251,17 @@ fn directive_target(args: &str) -> (&str, &str) {
             let word = word.to_ascii_lowercase().replace('\u{2019}', "'");
             if !matches!(
                 word.as_str(),
-                "and" | "but" | "do" | "must" | "should" | "not" | "don't" | "dont" | "never"
-                    | "shouldn't" | "mustn't"
+                "and"
+                    | "but"
+                    | "do"
+                    | "must"
+                    | "should"
+                    | "not"
+                    | "don't"
+                    | "dont"
+                    | "never"
+                    | "shouldn't"
+                    | "mustn't"
             ) {
                 break;
             }
