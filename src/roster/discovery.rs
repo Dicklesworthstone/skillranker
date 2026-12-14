@@ -834,6 +834,7 @@ fn claude_project_directories(
 fn settings_for_projects(
     workspace: &Path,
     user_home: Option<&Path>,
+    profile_directory: Option<&Path>,
     projects: &[PathBuf],
     checkpoint: &mut impl FnMut() -> Result<(), DiscoveryError>,
 ) -> Result<BTreeMap<String, ClaudeSkillSetting>, DiscoveryError> {
@@ -843,6 +844,7 @@ fn settings_for_projects(
     claude_settings::read(
         workspace,
         user_home,
+        profile_directory,
         repository.map(PathBuf::as_path),
         checkpoint,
     )
@@ -853,10 +855,17 @@ fn settings_for_projects(
 pub(crate) fn current_claude_settings(
     workspace: &Path,
     user_home: Option<&Path>,
+    profile_directory: Option<&Path>,
     mut checkpoint: impl FnMut() -> Result<(), DiscoveryError>,
 ) -> Result<BTreeMap<String, ClaudeSkillSetting>, DiscoveryError> {
     let projects = claude_project_directories(workspace, &mut checkpoint)?.unwrap_or_default();
-    settings_for_projects(workspace, user_home, &projects, &mut checkpoint)
+    settings_for_projects(
+        workspace,
+        user_home,
+        profile_directory,
+        &projects,
+        &mut checkpoint,
+    )
 }
 
 /// The production planner checks deadline/cancellation before and after
@@ -866,6 +875,22 @@ pub(crate) fn current_claude_settings(
 pub fn claude_code_plan_with_roots_checkpoint(
     workspace: &Path,
     user_home: Option<&Path>,
+    visibility: Visibility,
+    configured: &[crate::privacy::SkillRoot],
+    checkpoint: impl FnMut() -> Result<(), DiscoveryError>,
+) -> Result<DiscoveryPlan, DiscoveryError> {
+    claude_code_plan_for_profile_checkpoint(
+        workspace, user_home, None, visibility, configured, checkpoint,
+    )
+}
+
+/// The caller has selected one trusted personal profile. Unlike project roots,
+/// this directory already includes the `.claude` default or its explicit
+/// replacement. No environment lookup or fallback occurs during discovery.
+pub(crate) fn claude_code_plan_for_profile_checkpoint(
+    workspace: &Path,
+    user_home: Option<&Path>,
+    profile_directory: Option<&Path>,
     visibility: Visibility,
     configured: &[crate::privacy::SkillRoot],
     mut checkpoint: impl FnMut() -> Result<(), DiscoveryError>,
@@ -887,7 +912,13 @@ pub fn claude_code_plan_with_roots_checkpoint(
             vec![workspace.to_path_buf()]
         }
     };
-    plan.claude_settings = settings_for_projects(workspace, user_home, &projects, &mut checkpoint)?;
+    plan.claude_settings = settings_for_projects(
+        workspace,
+        user_home,
+        profile_directory,
+        &projects,
+        &mut checkpoint,
+    )?;
     let mut declared = Vec::with_capacity(projects.len() + 1);
     for (index, directory) in projects.iter().enumerate() {
         // Preserve the existing meaning of claude_code.project: it always
@@ -913,7 +944,8 @@ pub fn claude_code_plan_with_roots_checkpoint(
         CLAUDE_USER_SOURCE.to_owned(),
         SourceKind::User,
         CLAUDE_USER_PRIORITY,
-        user_home.map(|home| home.join(".claude").join("skills")),
+        profile_directory.map(|directory| directory.join("skills"))
+            .or_else(|| user_home.map(|home| home.join(".claude").join("skills"))),
     ));
     for (id, kind, priority, path) in declared {
         checkpoint()?;

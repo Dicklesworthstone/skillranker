@@ -56,6 +56,11 @@ impl EvaluationRosters {
             )
         };
         let invocation = ProcessInvocation::from_clock(*clock).map_err(unavailable)?;
+        let profile = harnesses
+            .iter()
+            .any(|harness| harness.as_str() == crate::adapter::CLAUDE_CODE_ID)
+            .then(|| super::claude_profile_from_process(home))
+            .transpose()?;
         let outcome = invocation.request_cx().map_err(unavailable).and_then(|cx| {
             let mut result = Self {
                 ids: BTreeMap::new(),
@@ -67,6 +72,7 @@ impl EvaluationRosters {
                     let source = Source {
                         workspace,
                         home,
+                        claude_profile: profile.as_ref().and_then(crate::claude_profile::ClaudeProfile::override_directory),
                         manifest,
                         configured,
                         harness,

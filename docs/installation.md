@@ -129,6 +129,25 @@ Installation does not read `.env`, create or copy credentials, authorize network
 traffic, or enable hooks. Configure your own credential for the selected provider
 and follow [runtime setup](../README.md#runtime-setup).
 
+### Install a hook in the selected Claude profile
+
+`sr install-hook claude` and `sr uninstall-hook claude` use
+`$CLAUDE_CONFIG_DIR/settings.json` when that environment variable is set,
+otherwise `$HOME/.claude/settings.json`. Set the same absolute profile directory
+when running Claude and SkillRanker:
+
+```bash
+CLAUDE_CONFIG_DIR=/home/you/.claude-work sr install-hook claude
+CLAUDE_CONFIG_DIR=/home/you/.claude-work sr install-hook claude --apply
+```
+
+The preview shows the selected settings target. Apply preserves unrelated
+settings, backs up the existing file privately, and changes only the managed
+hook. `--settings-file FILE` remains an explicit target override. Invalid
+`CLAUDE_CONFIG_DIR` values cannot redirect a default installation to another
+profile. Skill discovery, session discovery, and personal skill restrictions
+use that same profile during subsequent ranking and hook invocations.
+
 ## Rollback and removal
 
 The final summary names the installed binary and previous-binary backup. Restore

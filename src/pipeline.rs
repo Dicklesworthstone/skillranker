@@ -168,8 +168,8 @@ impl From<crate::context::pi::PiSkillSelection> for NativeSkillRequirement {
 pub struct RankArgs {
     pub workspace: PathBuf,
     pub user_config_root: Option<PathBuf>,
-    /// The user's home directory: Claude's user skills live in its
-    /// `.claude/skills`, not under the configuration root.
+    /// The user's home directory. Claude uses `.claude` here unless the
+    /// captured environment selects `CLAUDE_CONFIG_DIR` for this invocation.
     pub home: Option<PathBuf>,
     /// Trusted host directory for the persistent response cache. `None`
     /// keeps every response in this invocation only.
@@ -1927,6 +1927,26 @@ async fn rank_once(
         .as_deref()
         .map(crate::allowance::AllowancePaths::for_user);
     let resolved_config = config_files.load(clock, args.sources.clone())?;
+    // Explicit inputs for another harness never consult Claude's profile.
+    // Normalized/Cass harness identity is known only after parsing the source.
+    let selects_claude = args.source_options.claude_hook
+        || args
+            .source_options
+            .harness
+            .as_ref()
+            .is_some_and(|harness| harness.as_str() == crate::adapter::CLAUDE_CODE_ID)
+        || (args.source_options.context.is_none()
+            && args.source_options.transcript.is_none()
+            && args.source_options.cass_session.is_none());
+    let mut claude_profile = selects_claude
+        .then(|| {
+            crate::claude_profile::ClaudeProfile::from_snapshot(
+                args.home.as_deref(),
+                &args.sources.environment,
+            )
+            .map_err(|error| failure(ErrorKind::InvalidConfiguration, error.to_string()))
+        })
+        .transpose()?;
     // Keep the full captured policy fixed. Admission compares only its own
     // dependency projection; accepting that check must not rebase thresholds
     // or weights that the final publication check still needs to validate.
@@ -1971,10 +1991,11 @@ async fn rank_once(
     // Without an explicit source, rank discovers this workspace's Claude
     // sessions under trusted transcript roots: Claude's projects directory
     // and any trusted-user `context.transcript_roots`.
-    let transcript_roots: Vec<PathBuf> = args
-        .home
-        .iter()
-        .map(|home| home.join(".claude").join("projects"))
+    let transcript_roots: Vec<PathBuf> = claude_profile
+        .as_ref()
+        .and_then(crate::claude_profile::ClaudeProfile::directory)
+        .into_iter()
+        .map(|directory| directory.join("projects"))
         .chain(
             effective
                 .transcript_roots()
@@ -2534,6 +2555,18 @@ async fn rank_once(
         }
     };
 
+    if normalized_context.harness.as_str() == crate::adapter::CLAUDE_CODE_ID
+        && claude_profile.is_none()
+    {
+        claude_profile = Some(
+            crate::claude_profile::ClaudeProfile::from_snapshot(
+                args.home.as_deref(),
+                &args.sources.environment,
+            )
+            .map_err(|error| failure(ErrorKind::InvalidConfiguration, error.to_string()))?,
+        );
+    }
+
     let normalized_leaf = normalized_selected_branch
         .as_ref()
         .and_then(|branch| branch.leaf_event_id.clone());
@@ -2752,6 +2785,9 @@ async fn rank_once(
     let roster_source = roster::Source {
         workspace: &args.workspace,
         home: args.home.as_deref(),
+        claude_profile: claude_profile
+            .as_ref()
+            .and_then(crate::claude_profile::ClaudeProfile::override_directory),
         manifest: args.roster_file.as_deref(),
         configured: effective.roster_roots(),
         harness: &normalized_context.harness,

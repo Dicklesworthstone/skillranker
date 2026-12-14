@@ -1090,7 +1090,11 @@ directory and each parent through the nearest repository or worktree boundary.
 The search examines at most 64 directories and stops at a `.git` directory or
 regular file without following a worktree pointer. An unknown or unsafe boundary
 retains the current project root and reports partial ancestor coverage. Personal
-skills remain available from `~/.claude/skills`. Siblings, unvisited descendants,
+skills come from `~/.claude/skills`, or from `$CLAUDE_CONFIG_DIR/skills` when an
+absolute personal profile is selected. The same profile supplies personal
+settings and automatic session discovery. An invalid explicit profile is an
+error; it cannot fall back to another profile's sessions or skills.
+Siblings, unvisited descendants,
 other checkouts and installed plugin caches are outside this discovery scope.
 Distinct same-name project skills remain ambiguous; qualified nested invocations
 are not synthesized. See [root discovery](docs/roster-discovery.md) for the bounds
@@ -2638,6 +2642,13 @@ one-shot `--allow-network` never reaches a hook), and the selected provider's
 credential in the environment Claude Code gives the hook. The report never
 prints the credential or configuration contents. `--settings-file FILE` targets
 a specific settings file.
+
+If you use a separate Claude profile, set `CLAUDE_CONFIG_DIR` to its absolute
+directory before ranking, inspecting the roster, or installing/removing hooks.
+The installer uses that profile's `settings.json`; `--settings-file FILE` still
+selects an exact settings file. Project `.claude` directories keep their project
+scope. `sr doctor --json` identifies the personal profile source without printing
+its directory.
 
 Other harnesses can supply versioned normalized context through
 `sr rank --context FILE`. Native integration support is enumerated by capabilities;

@@ -8,7 +8,7 @@ use crate::output::ErrorKind;
 use crate::privacy::SkillRoot;
 use crate::roster::Visibility;
 use crate::roster::discovery::{
-    DiscoveryError, DiscoveryPlan, claude_code_plan_with_roots_checkpoint, configured_roots_plan,
+    DiscoveryError, DiscoveryPlan, claude_code_plan_for_profile_checkpoint, configured_roots_plan,
 };
 use crate::roster::import::{ImportError, import_authorized, read_roster_file};
 use crate::roster::resolution::{
@@ -23,6 +23,8 @@ use std::path::Path;
 pub(crate) struct Source<'a> {
     pub workspace: &'a Path,
     pub home: Option<&'a Path>,
+    /// Trusted personal Claude override captured at invocation entry.
+    pub claude_profile: Option<&'a Path>,
     pub manifest: Option<&'a Path>,
     /// Effective `roster.roots`, inspected like `sr roster` does.
     pub configured: &'a [SkillRoot],
@@ -42,6 +44,7 @@ impl Source<'_> {
         }
         let workspace = self.workspace.to_owned();
         let home = self.home.map(Path::to_owned);
+        let claude_profile = self.claude_profile.map(Path::to_owned);
         let manifest = self.manifest.map(Path::to_owned);
         let configured = self.configured.to_vec();
         let harness = self.harness.clone();
@@ -56,6 +59,7 @@ impl Source<'_> {
                 let source = Source {
                     workspace: &workspace,
                     home: home.as_deref(),
+                    claude_profile: claude_profile.as_deref(),
                     manifest: manifest.as_deref(),
                     configured: &configured,
                     harness: &harness,
@@ -122,9 +126,10 @@ impl Source<'_> {
                 )
             });
         }
-        claude_code_plan_with_roots_checkpoint(
+        claude_code_plan_for_profile_checkpoint(
             self.workspace,
             self.home,
+            self.claude_profile,
             Visibility::Verified {
                 contract_version: PROVISIONAL_CLAUDE_CONTRACT.into(),
             },
@@ -185,6 +190,7 @@ impl Source<'_> {
         }
         let workspace = self.workspace.to_owned();
         let home = self.home.map(Path::to_owned);
+        let claude_profile = self.claude_profile.map(Path::to_owned);
         let work_cx = cx.clone();
         let work_clock = *clock;
         let current = crate::blocking::run_blocking_leaf_with_clock(
@@ -197,6 +203,7 @@ impl Source<'_> {
                 crate::roster::discovery::current_claude_settings(
                     &workspace,
                     home.as_deref(),
+                    claude_profile.as_deref(),
                     || {
                         if work_cx.is_cancel_requested() {
                             return Err(DiscoveryError::Cancelled);
@@ -355,6 +362,7 @@ mod tests {
             Source {
                 workspace: &self.root,
                 home: None,
+                claude_profile: None,
                 manifest: manifest.then_some(Path::new("roster.json")),
                 configured: &[],
                 harness: &self.harness,
@@ -411,6 +419,42 @@ mod tests {
                     &self.invocation.request_cx().unwrap(),
                     &self.clock,
                 ))
+        }
+    }
+
+    #[test]
+    fn selected_profile_settings_are_rechecked_before_provider_admission() {
+        for manifest in [false, true] {
+            let fixture = Fixture::new();
+            fixture.manifest(&["alpha"]);
+            let home = fixture.root.join("default-home");
+            let profile = fixture.root.join("selected-profile");
+            fs::create_dir_all(home.join(".claude")).unwrap();
+            fs::create_dir(&profile).unwrap();
+            fs::write(
+                home.join(".claude/settings.json"),
+                b"invalid default profile",
+            )
+            .unwrap();
+            let cx = fixture.invocation.request_cx().unwrap();
+            let source = Source {
+                home: Some(&home),
+                claude_profile: Some(&profile),
+                ..fixture.source(manifest)
+            };
+            let roster = source.load(&cx, &fixture.clock).unwrap();
+            let check = || {
+                source.validate_provider_settings(&roster, &fixture.invocation, &cx, &fixture.clock)
+            };
+            assert_eq!(check(), Ok(()));
+            fs::write(
+                profile.join("settings.json"),
+                br#"{"skillOverrides":{"alpha":"off"}}"#,
+            )
+            .unwrap();
+            assert_eq!(check().unwrap_err().1, "roster-changed");
+            fs::write(profile.join("settings.json"), b"invalid selected profile").unwrap();
+            assert_eq!(check().unwrap_err().1, "incomplete-roster");
         }
     }
 

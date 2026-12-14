@@ -154,6 +154,14 @@ pub fn registry() -> Value {
                 "native_discovery": false,
             },
             "claude_code": {
+                "personal_profile": {
+                    "environment": "CLAUDE_CONFIG_DIR",
+                    "default": "HOME/.claude",
+                    "scope": ["personal-skills", "personal-settings", "session-discovery", "hook-installation"],
+                    "path_policy": "bounded-trusted-absolute-directory",
+                    "invalid_explicit_profile": "refuse-claude-operation-without-fallback",
+                    "project_roots": "unchanged",
+                },
                 "project_ancestors": cfg!(unix),
                 "max_ancestor_levels": crate::roster::discovery::MAX_CLAUDE_ANCESTOR_LEVELS,
                 "boundary": "nearest-git-directory-or-regular-file",

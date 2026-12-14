@@ -228,7 +228,7 @@ pub fn report(inputs: &Inputs<'_>) -> Value {
                     "empty",
                     step(
                         "roster",
-                        "Add a skill directory containing SKILL.md under .claude/skills in this workspace or ~/.claude/skills, then run `sr roster --json`.",
+                        "Add a skill directory containing SKILL.md under .claude/skills in this workspace or skills/ in the selected personal Claude directory (CLAUDE_CONFIG_DIR, otherwise ~/.claude), then run `sr roster --json`.",
                     ),
                 )
             } else if counts.advisory == 0 {

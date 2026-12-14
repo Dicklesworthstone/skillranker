@@ -17,6 +17,32 @@ It never adds `.codex/skills`, `./skills`, `/mnt/skills`, sibling projects, or
 unvisited descendants. Each root is opened once into an `AuthorizedRoot`, so
 the descriptor, not the name, anchors the content walk.
 
+The process environment can select one personal profile with
+`CLAUDE_CONFIG_DIR=/absolute/profile-directory`. This replaces the personal
+`.claude` directory: skill discovery uses its `skills/`, automatic session
+selection uses its `projects/`, and skill overrides and managed hook installation
+use its `settings.json`. The profile does not relocate workspace `.claude`
+directories or SkillRanker's own configuration, ledger, cache, and allowance.
+The override follows Claude's documented [personal directory](https://code.claude.com/docs/en/claude-directory)
+and [environment-variable](https://code.claude.com/docs/en/env-vars) contracts.
+
+The override is a trusted process input, captured with the ranking invocation.
+SkillRanker does not evaluate `env` blocks in project files or infer a profile
+from a transcript. It accepts one absolute UTF-8 path up to 4,096 bytes, without
+parent components, controls, or bidirectional characters. An empty or invalid
+explicit value refuses the Claude operation; an absent or unreadable selected
+profile never redirects to `~/.claude`. Other explicitly selected harnesses keep
+their own configured inventories, even when the unused Claude override is invalid.
+
+The existing bounded readers apply to the selected directory. Personal settings
+links must remain within that profile; project settings keep their separate
+workspace containment rules. Provider admission and publication reopen the same
+selected profile, so a new restriction or changed skill invalidates prepared
+work. Roster snapshots keep distinct personal-profile namespaces.
+`sr roster --json`, `sr doctor`, and `sr doctor --config` identify whether the
+personal source is `CLAUDE_CONFIG_DIR` or `HOME/.claude` without printing its path.
+These filesystem checks do not qualify an installed Claude version or plugin inventory.
+
 Ancestor scope is established first with a metadata-only search of at most
 64 directories, including the starting directory. The nearest `.git` directory
 or regular file is the boundary. A `.git` file is never read or followed to
@@ -60,8 +86,8 @@ A partial pass can never support a global "no skill exists" claim.
 ## Claude skill overrides
 
 Claude discovery and authorized file manifests apply `skillOverrides` before
-building the recommendation roster. SkillRanker reads the selected user's
-`~/.claude/settings.json`, the starting workspace's `.claude/settings.json` and
+building the recommendation roster. SkillRanker reads `settings.json` in the
+selected personal profile, the starting workspace's `.claude/settings.json` and
 `.claude/settings.local.json`, and the nearest proven repository root's
 `.claude/settings.local.json`. A malformed or unreadable settings file stops
 resolution. Each file has a 256 KiB read limit.
@@ -79,8 +105,8 @@ its display name, derived from frontmatter or the document heading. This conserv
 when project settings change. `sr roster --json` reports `prose_withheld`, and
 roster snapshot diffs report changes to that restriction even when the skill
 file is unchanged. Support covers the local files listed above. Launch-time
-settings, managed policy, plugin inventories, and alternate `CLAUDE_CONFIG_DIR`
-locations remain outside this adapter's verified scope.
+settings, managed policy, and plugin inventories remain outside this adapter's
+verified scope.
 
 ## Configured roots for normalized contexts
 

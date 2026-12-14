@@ -248,11 +248,13 @@ pub fn resolve_settings_file(
         HookHarness::Claude => {
             let home = std::env::var_os("HOME")
                 .filter(|p| !p.is_empty())
-                .map(PathBuf::from)
-                .ok_or_else(|| {
-                    InstallerError::InvalidUsage("HOME environment variable is not set".into())
-                })?;
-            Ok(home.join(".claude/settings.json"))
+                .map(PathBuf::from);
+            let profile = crate::claude_profile::ClaudeProfile::from_process(home.as_deref())
+                .map_err(|error| InstallerError::InvalidUsage(error.to_string()))?;
+            let directory = profile.directory().ok_or_else(|| {
+                InstallerError::InvalidUsage("Neither HOME nor CLAUDE_CONFIG_DIR is set".into())
+            })?;
+            Ok(directory.join("settings.json"))
         }
     }
 }

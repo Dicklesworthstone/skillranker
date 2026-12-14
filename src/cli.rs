@@ -3662,6 +3662,7 @@ fn observe_owned(
             config.effective().roster_roots(),
         )
     } else {
+        claude_profile_from_process(home.as_deref())?;
         plan_claude_roots_on_worker(
             invocation,
             cx,
@@ -6475,7 +6476,15 @@ fn doctor_command(clock: &EntryClock, doctor: &clap::ArgMatches) -> Result<Strin
     if !doctor.get_flag("config") {
         return readiness(clock, &workspace, &resolved, gate, json_output);
     }
-    let report = config_report(&resolved);
+    let mut report = config_report(&resolved);
+    let home = std::env::var_os("HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    let profile = claude_profile_from_process(home.as_deref())?;
+    report["settings"]["claude.personal_directory"] = json!({
+        "value": {"configured": profile.directory().is_some()},
+        "sources": [profile.source()],
+    });
     if json_output {
         Ok(format!("{report}\n"))
     } else {
@@ -6502,6 +6511,7 @@ fn is_configuration_environment(name: &std::ffi::OsStr) -> bool {
                     | "TYPESAFE_ENDPOINT"
                     | "CLOUDFLARE_API_TOKEN"
                     | "CLOUDFLARE_ACCOUNT_ID"
+                    | "CLAUDE_CONFIG_DIR"
             )
         )
 }
@@ -6517,6 +6527,13 @@ fn environment_sources(sources: &mut ConfigSources) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+fn claude_profile_from_process(
+    home: Option<&Path>,
+) -> Result<crate::claude_profile::ClaudeProfile, Failure> {
+    crate::claude_profile::ClaudeProfile::from_process(home)
+        .map_err(|error| (2, "invalid-configuration", error.to_string()))
 }
 
 fn rank_config_sources(rank_matches: Option<&clap::ArgMatches>) -> Result<ConfigSources, Failure> {
@@ -7562,6 +7579,7 @@ fn readiness(
     let home = std::env::var_os("HOME")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
+    let profile = claude_profile_from_process(home.as_deref())?;
     // Readiness answers whether `sr rank` can work, so it resolves the roster
     // under the same provisional Claude contract rank uses. The report still
     // labels that visibility unverified.
@@ -7631,7 +7649,7 @@ fn readiness(
             crate::readiness::LedgerCheck::NotAvailable
         }
     };
-    let value = report(&Inputs {
+    let mut value = report(&Inputs {
         config,
         gate,
         roster,
@@ -7652,14 +7670,21 @@ fn readiness(
             _ => crate::readiness::SnoozeCheck::NoUserRoot,
         },
     });
+    value["checks"]["claude_profile"] = json!({
+        "state": if profile.directory().is_some() { "selected" } else { "unavailable" },
+        "source": profile.source(),
+        "next_step": if profile.directory().is_some() { None } else {
+            Some("Set HOME or an absolute CLAUDE_CONFIG_DIR before using personal skills or session discovery.")
+        },
+    });
     timely(clock)?;
     if json_output {
         return Ok(format!("{value}\n"));
     }
     let mut output = String::from("CHECK\tSTATE\tNEXT STEP\n");
     for (check, entry) in value["checks"].as_object().expect("report checks object") {
-        let state = entry["state"]
-            .as_str()
+        let state = (check == "claude_profile").then(|| entry["source"].as_str()).flatten()
+            .or_else(|| entry["state"].as_str())
             .or_else(|| entry["mode"].as_str())
             .unwrap_or("-");
         let next = entry["next_step"].as_str().unwrap_or("-");
@@ -7764,14 +7789,7 @@ fn roster_listing(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<Stri
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
     let mut sources = ConfigSources::default();
-    for (name, value) in std::env::vars_os() {
-        if is_configuration_environment(&name) {
-            if sources.environment.len() == MAX_LAYER_ENTRIES {
-                return Err(invalid("Too many environment settings"));
-            }
-            sources.environment.push((name, value));
-        }
-    }
+    environment_sources(&mut sources)?;
     let config = ConfigFiles::new(workspace.clone(), user_config_root()?).load(clock, sources)?;
     if let Some(file) = matches.get_one::<String>("export-manifest") {
         let harness = matches
@@ -7821,14 +7839,14 @@ fn roster_listing(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<Stri
         )?
     };
     if let Some(target) = matches.get_one::<String>("snapshot") {
-        let fresh = workspace_snapshot(&roster, harness.as_str(), &workspace, home.as_deref());
+        let fresh = workspace_snapshot(&roster, harness.as_str(), &workspace, home.as_deref())?;
         timely(clock)?;
         return export_snapshot(&fresh, &workspace.join(target));
     }
     if let Some(saved) = matches.get_one::<String>("diff") {
         let saved = crate::roster::snapshot::read_snapshot_file(&workspace.join(saved))
             .map_err(snapshot_failure)?;
-        let fresh = workspace_snapshot(&roster, harness.as_str(), &workspace, home.as_deref());
+        let fresh = workspace_snapshot(&roster, harness.as_str(), &workspace, home.as_deref())?;
         let diff = crate::roster::snapshot::diff(&saved, &fresh).map_err(snapshot_failure)?;
         timely(clock)?;
         let value = serde_json::to_value(&diff).map_err(|_| {
@@ -7856,6 +7874,10 @@ fn roster_listing(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<Stri
     timely(clock)?;
     let mut value = page.to_json();
     value["harness"] = json!(harness.as_str());
+    if harness.as_str() == crate::adapter::CLAUDE_CODE_ID {
+        value["personal_profile_source"] =
+            json!(claude_profile_from_process(home.as_deref())?.source());
+    }
     value["inventory_source"] = json!(if manifest.is_some() {
         "authorized-files"
     } else if harness.as_str() == crate::adapter::CLAUDE_CODE_ID {
@@ -7876,7 +7898,9 @@ fn plan_claude_roots_on_worker(
     visibility: crate::roster::Visibility,
     configured: &[crate::privacy::SkillRoot],
 ) -> Result<crate::roster::discovery::DiscoveryPlan, crate::roster::discovery::DiscoveryError> {
-    use crate::roster::discovery::{DiscoveryError, claude_code_plan_with_roots_checkpoint};
+    use crate::roster::discovery::{DiscoveryError, claude_code_plan_for_profile_checkpoint};
+    let profile = crate::claude_profile::ClaudeProfile::from_process(home)
+        .map_err(|_| DiscoveryError::InvalidRootPath)?;
     let workspace = workspace.to_owned();
     let home = home.map(Path::to_owned);
     let configured = configured.to_vec();
@@ -7888,9 +7912,10 @@ fn plan_claude_roots_on_worker(
         crate::blocking::BlockingLeafKind::Filesystem,
         false,
         move || {
-            claude_code_plan_with_roots_checkpoint(
+            claude_code_plan_for_profile_checkpoint(
                 &workspace,
                 home.as_deref(),
+                profile.override_directory(),
                 visibility,
                 &configured,
                 || {
@@ -7921,6 +7946,7 @@ fn resolve_workspace_roster(
     configured: &[crate::privacy::SkillRoot],
     visibility: crate::roster::Visibility,
 ) -> Result<crate::roster::resolution::ResolvedRoster, Failure> {
+    claude_profile_from_process(home)?;
     let unusable = |message: &str| (5u8, "unusable-roster", message.to_owned());
     let runtime_failure = |error| {
         if matches!(error, crate::runtime::RuntimeError::Deadline(_)) {
@@ -8066,15 +8092,19 @@ fn workspace_snapshot(
     harness: &str,
     workspace: &Path,
     home: Option<&Path>,
-) -> crate::roster::snapshot::Snapshot {
+) -> Result<crate::roster::snapshot::Snapshot, Failure> {
     let canonical =
         |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let home = home
-        .filter(|_| harness == crate::adapter::CLAUDE_CODE_ID)
+    let profile = (harness == crate::adapter::CLAUDE_CODE_ID)
+        .then(|| claude_profile_from_process(home))
+        .transpose()?;
+    let home = profile
+        .as_ref()
+        .and_then(|profile| profile.snapshot_namespace(home))
         .map(canonical);
     let namespace =
         crate::roster::snapshot::Namespace::new(harness, &canonical(workspace), home.as_deref());
-    crate::roster::snapshot::capture(roster, namespace)
+    Ok(crate::roster::snapshot::capture(roster, namespace))
 }
 
 fn snapshot_failure(error: crate::roster::snapshot::SnapshotError) -> Failure {

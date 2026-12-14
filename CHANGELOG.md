@@ -4,6 +4,12 @@
 
 ### Added
 
+- `CLAUDE_CONFIG_DIR` selects one personal Claude profile consistently across
+  session discovery, personal skill roots and settings, roster inspection,
+  evaluations, and hook installation/removal. Explicit invalid profiles cannot
+  fall back to another account's state. Project roots keep their own scope,
+  diagnostics identify the profile source, and unrelated harness inputs remain
+  independent of Claude profile settings.
 - `sr gaps --replay-case FILE` accepts repeated private saved cases and derives
   gap observations from recorded stage measurements, with original capture-time
   expiry, provenance, missing-evidence counts, and synthetic-case exclusion.

@@ -220,9 +220,12 @@ pub(super) fn for_inspection(
             // still requires that harness's independently authorized roots and
             // validates the full manifest before returning any descriptions.
             let harness = HarnessId::new(name).map_err(|_| unusable("Invalid roster harness"))?;
+            let profile = (harness.as_str() == crate::adapter::CLAUDE_CODE_ID)
+                .then(|| super::claude_profile_from_process(home)).transpose()?;
             let source = crate::pipeline::roster::Source {
                 workspace,
                 home,
+                claude_profile: profile.as_ref().and_then(crate::claude_profile::ClaudeProfile::override_directory),
                 configured: roots,
                 manifest,
                 harness: &harness,

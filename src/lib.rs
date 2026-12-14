@@ -8,6 +8,7 @@ pub mod blocking;
 pub mod breaker;
 pub mod cache;
 pub mod capabilities;
+mod claude_profile;
 pub mod cli;
 pub mod config;
 pub mod context;
