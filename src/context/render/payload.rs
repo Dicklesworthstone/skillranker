@@ -200,6 +200,16 @@ pub struct RenderedMessage {
     pub text: Option<String>,
 }
 
+impl RenderedMessage {
+    fn scalars(&self) -> usize {
+        [&self.text, &self.summary, &self.tool, &self.status]
+            .into_iter()
+            .filter_map(Option::as_deref)
+            .map(|s| s.chars().count())
+            .sum()
+    }
+}
+
 /// The bounded internal state payload sent to Jev.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -221,6 +231,27 @@ pub struct RenderedContextPayload {
 }
 
 impl RenderedContextPayload {
+    /// Both Jev stages trim optional history before shrinking candidate
+    /// excerpts. The referring turn's tool evidence must survive this second
+    /// budget. A turn can predate newer calls, and the wire representation
+    /// intentionally has no private event IDs, so keep its tool history intact.
+    pub(crate) fn drop_oldest_optional_message(&mut self) -> bool {
+        let depends_on_tool = is_essential_tool_reference(&self.latest_user_request)
+            || self
+                .task_anchor
+                .as_deref()
+                .is_some_and(is_essential_tool_reference);
+        let Some(index) = self
+            .recent_messages
+            .iter()
+            .position(|m| !depends_on_tool || m.role != "tool")
+        else {
+            return false;
+        };
+        self.recent_messages.remove(index);
+        true
+    }
+
     /// Serializes payload to compact JSON bytes after final inspection.
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, RenderContextError> {
         let bytes = serde_json::to_vec(self)
@@ -250,12 +281,7 @@ impl RenderedContextPayload {
         let msg_scalars: usize = self
             .recent_messages
             .iter()
-            .map(|m| {
-                m.text.as_deref().unwrap_or("").chars().count()
-                    + m.summary.as_deref().unwrap_or("").chars().count()
-                    + m.tool.as_deref().unwrap_or("").chars().count()
-                    + m.status.as_deref().unwrap_or("").chars().count()
-            })
+            .map(RenderedMessage::scalars)
             .sum();
         req_scalars + self.task_anchor.as_deref().unwrap_or("").chars().count() + msg_scalars
     }
@@ -335,6 +361,13 @@ impl From<RedactionError> for RenderContextError {
     }
 }
 
+fn usable_result(excerpt: &str) -> bool {
+    !matches!(
+        excerpt.trim(),
+        "" | "…" | IMAGE_OMISSION_MARKER | MEDIA_OMISSION_MARKER | "[REDACTED]" | "<omitted>"
+    )
+}
+
 /// Renders a bounded, redacted, request-first context payload from normalized input,
 /// along with a bounded field-level disclosure receipt.
 ///
@@ -360,6 +393,7 @@ impl From<RedactionError> for RenderContextError {
 pub fn render_context_and_receipt(
     context: &NormalizedContext,
     options: &RenderContextOptions<'_>,
+    request_position: usize,
 ) -> Result<(RenderedContextPayload, DisclosureReceipt), RenderContextError> {
     let redactor = options.redactor;
 
@@ -370,11 +404,12 @@ pub fn render_context_and_receipt(
     let anchor_index =
         if crate::context::anchor::is_terse_continuation(context.current_request.text.as_str()) {
             Some(
-                crate::context::anchor::task_antecedent(&context.events).ok_or_else(|| {
-                    RenderContextError::UnsupportedContext(
-                        "terse continuation lacks a recoverable task instruction".to_owned(),
-                    )
-                })?,
+                crate::context::anchor::task_antecedent(&context.events[..request_position])
+                    .ok_or_else(|| {
+                        RenderContextError::UnsupportedContext(
+                            "terse continuation lacks a recoverable task instruction".to_owned(),
+                        )
+                    })?,
             )
         } else {
             None
@@ -384,17 +419,34 @@ pub fn render_context_and_receipt(
     // 1. Check essential attachments and tool results
     let tool_bodies_omitted =
         options.no_tools || options.context_profile == ContextProfile::Minimal;
-    let had_tool_events = context
-        .events
-        .iter()
-        .any(|e| matches!(e.kind, EventKind::ToolInvocation | EventKind::ToolResult));
-    let essential_tool_indicated = options.essential_tool_missing
-        || (had_tool_events
-            && (is_essential_tool_reference(context.current_request.text.as_str())
-                || anchor_text.is_some_and(is_essential_tool_reference)));
-    let essential_tool_omitted = essential_tool_indicated && tool_bodies_omitted;
-    let essential_missing =
-        context.current_request.essential_attachment_missing || essential_tool_omitted;
+    // "Explain the output above" binds to the latest tool event *before*
+    // that instruction, even if a later continuation has newer tool traffic.
+    // Never substitute an older success for a missing or empty latest result.
+    let reference_end = if is_essential_tool_reference(context.current_request.text.as_str()) {
+        Some(request_position)
+    } else {
+        anchor_index.filter(|_| anchor_text.is_some_and(is_essential_tool_reference))
+    };
+    let tool_event = |e: &crate::context::NormalizedEvent| {
+        matches!(e.kind, EventKind::ToolInvocation | EventKind::ToolResult)
+            || (e.kind == EventKind::Message && e.role == Role::Tool)
+    };
+    let required_tool = reference_end.and_then(|end| {
+        context.events[..end]
+            .iter()
+            .rposition(tool_event)
+            .filter(|i| {
+                !context.events[*i..end].iter().any(|event| {
+                    matches!(event.kind, EventKind::TaskBoundary | EventKind::SessionEnd)
+                })
+            })
+    });
+    let missing_source =
+        reference_end.is_some() && required_tool.is_none() && context.events.iter().any(tool_event);
+    let mut essential_missing = context.current_request.essential_attachment_missing
+        || options.essential_tool_missing
+        || missing_source
+        || (required_tool.is_some() && tool_bodies_omitted);
 
     if essential_missing && options.fail_on_unsupported_context {
         let reason = if context.current_request.essential_attachment_missing {
@@ -474,6 +526,7 @@ pub fn render_context_and_receipt(
 
     // 4. Process older events into candidate RenderedMessage items
     let mut candidates: Vec<RenderedMessage> = Vec::new();
+    let mut required_candidate = None;
 
     // In Minimal profile, optional history and tool bodies are omitted entirely
     if options.context_profile != ContextProfile::Minimal {
@@ -540,6 +593,9 @@ pub fn render_context_and_receipt(
                                 tool_truncations += 1;
                             }
                             if !res_summary.is_empty() {
+                                if Some(index) == required_tool && usable_result(&res_summary) {
+                                    required_candidate = Some(candidates.len());
+                                }
                                 summary_parts.push(res_summary);
                             }
                         }
@@ -586,8 +642,22 @@ pub fn render_context_and_receipt(
                     }
 
                     let redacted_text = redactor.redact_field(&media_clean)?;
-                    history_redactions += redacted_text.redaction_count();
-                    let redacted_str = redacted_text.into_string();
+                    if event.role == Role::Tool {
+                        tool_redactions += redacted_text.redaction_count();
+                    } else {
+                        history_redactions += redacted_text.redaction_count();
+                    }
+                    let mut redacted_str = redacted_text.into_string();
+                    if Some(index) == required_tool {
+                        if redacted_str.chars().count() > options.tool_excerpt_chars {
+                            tool_truncations += 1;
+                            redacted_str =
+                                head_tail_truncate(&redacted_str, options.tool_excerpt_chars);
+                        }
+                        if usable_result(&redacted_str) {
+                            required_candidate = Some(candidates.len());
+                        }
+                    }
                     if redacted_str.is_empty() {
                         continue;
                     }
@@ -611,8 +681,27 @@ pub fn render_context_and_receipt(
         }
     }
 
-    // 5. The preserved anchor occupies one logical-message slot.
-    let optional_messages = options.max_messages - usize::from(task_anchor.is_some());
+    // 5. Reserve the *whole* sanitized result excerpt before windowing. A
+    // second cut could leave only the invocation arguments. Track how many
+    // newer messages follow it so the final history stays chronological.
+    let mut optional_messages = options.max_messages - usize::from(task_anchor.is_some());
+    let reserved = required_candidate.and_then(|index| {
+        let size = candidates[index].scalars();
+        if optional_messages == 0 || size > remaining_budget {
+            return None;
+        }
+        optional_messages -= 1;
+        remaining_budget -= size;
+        Some((candidates.len() - index - 1, candidates.remove(index)))
+    });
+    if required_tool.is_some() && reserved.is_none() {
+        essential_missing = true;
+        if options.fail_on_unsupported_context {
+            return Err(RenderContextError::UnsupportedContext(
+                "request depends on a missing or oversized tool result".to_owned(),
+            ));
+        }
+    }
     if candidates.len() > optional_messages {
         let drop_count = candidates.len() - optional_messages;
         candidates.drain(0..drop_count);
@@ -624,10 +713,7 @@ pub fn render_context_and_receipt(
     let mut budget_left = remaining_budget;
 
     for msg in candidates.into_iter().rev() {
-        let msg_len = msg.text.as_deref().unwrap_or("").chars().count()
-            + msg.summary.as_deref().unwrap_or("").chars().count()
-            + msg.tool.as_deref().unwrap_or("").chars().count()
-            + msg.status.as_deref().unwrap_or("").chars().count();
+        let msg_len = msg.scalars();
 
         if msg_len <= budget_left {
             budget_left -= msg_len;
@@ -654,6 +740,9 @@ pub fn render_context_and_receipt(
     }
 
     selected_messages.reverse();
+    if let Some((newer_count, message)) = reserved {
+        selected_messages.insert(selected_messages.len().saturating_sub(newer_count), message);
+    }
 
     // 7. Determine ContextQuality
     let context_quality = if essential_missing {
@@ -840,6 +929,7 @@ pub fn render_context_and_receipt(
 pub fn render_context(
     context: &NormalizedContext,
     options: &RenderContextOptions<'_>,
+    request_position: usize,
 ) -> Result<RenderedContextPayload, RenderContextError> {
-    render_context_and_receipt(context, options).map(|(payload, _)| payload)
+    render_context_and_receipt(context, options, request_position).map(|(payload, _)| payload)
 }

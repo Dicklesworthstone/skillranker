@@ -212,8 +212,7 @@ fn anchors_are_redacted_before_budgeting_and_report_actual_redaction_counts() {
     receipt.verify_against_payload(&payload).unwrap();
 }
 
-#[test]
-fn a_continuation_cannot_hide_its_anchors_essential_tool_dependency() {
+fn result_event(output: Option<&str>) -> NormalizedEvent {
     let mut tool = event("result", Role::Tool, "");
     tool.kind = EventKind::ToolResult;
     tool.tool = Some(ToolEvent {
@@ -221,8 +220,14 @@ fn a_continuation_cannot_hide_its_anchors_essential_tool_dependency() {
         name: PrivateText::new("Bash"),
         status: ToolStatus::Failed,
         arguments: None,
-        result: Some(PrivateText::new("error: parser failed")),
+        result: output.map(PrivateText::new),
     });
+    tool
+}
+
+#[test]
+fn a_continuation_cannot_hide_its_anchors_essential_tool_dependency() {
+    let tool = result_event(Some("error: parser failed"));
     let input = context(
         vec![tool, event("task", Role::User, "Explain the tool output.")],
         "continue",
@@ -235,6 +240,134 @@ fn a_continuation_cannot_hide_its_anchors_essential_tool_dependency() {
     assert_eq!(payload.context_quality, ContextQuality::Insufficient);
     assert!(payload.recent_messages.is_empty());
     receipt.verify_against_payload(&payload).unwrap();
+}
+
+#[test]
+fn essential_result_keeps_its_place_and_budget_even_before_a_long_continuation() {
+    let task = "Explain the tool output.";
+    let result = "error: parser failed 🦀";
+    let mut events = vec![
+        event("earlier", Role::Assistant, "Earlier."),
+        result_event(Some(result)),
+        event("task", Role::User, task),
+    ];
+    for index in 0..18 {
+        events.push(event(
+            &format!("progress-{index}"),
+            Role::Assistant,
+            "Progress.",
+        ));
+    }
+    events.push(event("other", Role::Tool, "Newer, unrelated output."));
+    let input = context(events, "continue");
+    let budget = "continue".len() + task.len() + "Bashfailed".len() + result.chars().count();
+    let options = RenderContextOptions {
+        max_total_scalars: budget,
+        max_messages: 2,
+        ..Default::default()
+    };
+    let (payload, receipt) = render_context_and_receipt(&input, &options).unwrap();
+    assert_eq!(payload.context_quality, ContextQuality::Partial);
+    assert_eq!(payload.total_message_scalars(), budget);
+    assert_eq!(payload.recent_messages.len(), 1);
+    assert_eq!(payload.recent_messages[0].summary.as_deref(), Some(result));
+    let tools = receipt.category(SourceCategory::ToolEvents).unwrap();
+    assert_eq!((tools.included_count, tools.omitted_count), (1, 1));
+    receipt.verify_against_payload(&payload).unwrap();
+
+    let roomy = RenderContextOptions {
+        max_messages: 3,
+        ..Default::default()
+    };
+    let (payload, _) = render_context_and_receipt(&input, &roomy).unwrap();
+    assert_eq!(payload.recent_messages[0].summary.as_deref(), Some(result));
+    assert_eq!(
+        payload.recent_messages[1].text.as_deref(),
+        Some("Newer, unrelated output.")
+    );
+
+    for too_small in [
+        RenderContextOptions {
+            max_total_scalars: budget - 1,
+            ..options.clone()
+        },
+        RenderContextOptions {
+            max_messages: 1,
+            ..options.clone()
+        },
+        RenderContextOptions {
+            tool_excerpt_chars: 0,
+            ..options.clone()
+        },
+    ] {
+        let (payload, receipt) = render_context_and_receipt(&input, &too_small).unwrap();
+        assert!(payload.is_unsupported_context());
+        receipt.verify_against_payload(&payload).unwrap();
+        assert!(matches!(
+            render_context_and_receipt(
+                &input,
+                &RenderContextOptions {
+                    fail_on_unsupported_context: true,
+                    ..too_small
+                }
+            ),
+            Err(RenderContextError::UnsupportedContext(_))
+        ));
+    }
+}
+
+#[test]
+fn invocation_metadata_or_an_older_result_cannot_substitute_for_missing_output() {
+    for raw in [
+        None,
+        Some("  "),
+        Some("<thinking>private</thinking>"),
+        Some("data:image/png;base64,AAAA"),
+    ] {
+        let mut latest = result_event(raw);
+        latest.tool.as_mut().unwrap().arguments =
+            Some(PrivateText::new(r#"{"command":"cargo test"}"#));
+        let input = context(
+            vec![event("old", Role::Tool, "Older success"), latest],
+            "Why did the command fail?",
+        );
+        let (payload, receipt) =
+            render_context_and_receipt(&input, &RenderContextOptions::default()).unwrap();
+        assert!(payload.is_unsupported_context(), "{raw:?}");
+        receipt.verify_against_payload(&payload).unwrap();
+    }
+    let input = context(
+        vec![event("plain", Role::Tool, "error: test failed")],
+        "Fix the error above.",
+    );
+    for opts in [
+        RenderContextOptions {
+            no_tools: true,
+            ..Default::default()
+        },
+        RenderContextOptions {
+            context_profile: ContextProfile::Minimal,
+            ..Default::default()
+        },
+        RenderContextOptions {
+            essential_tool_missing: true,
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            render_context_and_receipt(&input, &opts)
+                .unwrap()
+                .0
+                .is_unsupported_context()
+        );
+    }
+    let (payload, _) =
+        render_context_and_receipt(&input, &RenderContextOptions::default()).unwrap();
+    assert_eq!(payload.context_quality, ContextQuality::Complete);
+    assert_eq!(
+        payload.recent_messages[0].text.as_deref(),
+        Some("error: test failed")
+    );
 }
 
 #[test]
@@ -337,6 +470,40 @@ mod cli {
                 assert!(recent.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn a_missing_result_cannot_send_a_request_or_record_a_local_abstention() {
+        let fixture = Fixture::new();
+        let mut input = context(
+            vec![result_event(Some("error: parser failed"))],
+            "Fix the error above.",
+        );
+        input.workspace_root = PrivateText::new(fixture.0.join("workspace").to_string_lossy());
+        fs::write(
+            fixture.0.join("workspace/context.json"),
+            serde_json::to_vec(&input).unwrap(),
+        )
+        .unwrap();
+        for (profile, args) in [
+            ("standard", &["--no-tools"][..]),
+            ("minimal", &["--exclude-skill", "parser"][..]),
+        ] {
+            let output = fixture.preview(profile, args);
+            let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(output.status.code(), Some(7), "{doc}");
+            assert_eq!(doc["error"]["kind"], "insufficient-context");
+            assert!(doc.get("provider_request").is_none());
+        }
+        let output = fixture.preview("standard", &[]);
+        let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(output.status.success(), "{doc}");
+        assert!(
+            doc["provider_request"]["stages"][0]["request"]
+                .as_str()
+                .unwrap()
+                .contains("error: parser failed")
+        );
     }
 
     #[test]

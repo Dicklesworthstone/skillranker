@@ -56,6 +56,38 @@ fn selected(value: &Value, prepared: bool, max_messages: usize) -> String {
 }
 
 #[test]
+fn later_leaf_activity_cannot_replace_output_referenced_by_the_current_user() {
+    let mut value = selected_input(true);
+    let task = "Fix the error above.";
+    value["current_request"]["text"] = json!(task);
+    value["events"][2]["text"] = json!(task);
+    value["events"][1]["tool"]["status"] = json!("failed");
+    value["events"][1]["tool"]["result"] = json!("error: original parser failure");
+    value["events"][3]["tool"]["call_id"] = json!("later");
+    let input = parse_normalized_input(&serde_json::to_vec(&value).unwrap()).unwrap();
+    let branch = input.selected_branch.as_ref().unwrap();
+    for prepared in [false, true] {
+        let (payload, receipt) = super::render_context_and_receipt_with_branch(
+            &input.context,
+            &RenderContextOptions {
+                max_messages: 1,
+                ..Default::default()
+            },
+            branch.leaf_event_id.as_ref(),
+            prepared.then_some(branch),
+        )
+        .unwrap();
+        assert!(!payload.is_unsupported_context());
+        assert_eq!(payload.recent_messages.len(), 1);
+        assert_eq!(
+            payload.recent_messages[0].summary.as_deref(),
+            Some("error: original parser failure")
+        );
+        receipt.verify_against_payload(&payload).unwrap();
+    }
+}
+
+#[test]
 fn current_request_is_a_barrier_for_prepared_and_resolved_histories() {
     for prepared in [false, true] {
         for identified in [false, true] {
@@ -79,10 +111,7 @@ fn current_request_is_a_barrier_for_prepared_and_resolved_histories() {
                 input["events"][3]["parent_id"] = json!("invoke");
                 input["events"][2]["parent_id"] = json!("receipt");
                 input["active_leaf_event_id"] = json!("current");
-                assert_eq!(
-                    selected(&input, prepared, 1),
-                    "error: selected-diagnostic"
-                );
+                assert_eq!(selected(&input, prepared, 1), "error: selected-diagnostic");
             }
         }
     }

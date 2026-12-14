@@ -301,8 +301,7 @@ pub fn build_with_variant<'a>(
         ResolutionError::Limit => WideError::TooManyCandidates,
         _ => WideError::IneligibleCandidate,
     })?;
-    // Fixed order: drop the oldest messages first; only once all older
-    // context is gone do excerpts shrink. Dropped context is never restored.
+    // Drop oldest optional history first, then shrink candidate excerpts.
     let mut trimmed = state.clone();
     let mut dropped = 0;
     for cap in DESCRIPTION_CAPS {
@@ -337,8 +336,7 @@ pub fn build_with_variant<'a>(
                         },
                     });
                 }
-                Err(CodecError::TooLarge) if !trimmed.recent_messages.is_empty() => {
-                    trimmed.recent_messages.remove(0);
+                Err(CodecError::TooLarge) if trimmed.drop_oldest_optional_message() => {
                     dropped += 1;
                 }
                 Err(CodecError::TooLarge) => break,

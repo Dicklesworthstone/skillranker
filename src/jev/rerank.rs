@@ -300,8 +300,7 @@ pub fn build_with_excerpts<'a>(
                         },
                     });
                 }
-                Err(CodecError::TooLarge) if !trimmed.recent_messages.is_empty() => {
-                    trimmed.recent_messages.remove(0);
+                Err(CodecError::TooLarge) if trimmed.drop_oldest_optional_message() => {
                     dropped += 1;
                 }
                 Err(CodecError::TooLarge) => break,

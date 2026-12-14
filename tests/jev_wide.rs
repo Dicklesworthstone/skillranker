@@ -485,6 +485,32 @@ fn budget_pressure_trims_older_context_then_excerpts_but_never_candidates() {
         WideError::RequestTooLarge.kind().as_str(),
         "oversized-input"
     );
+    // A newer, very large optional message cannot displace the result
+    // referred to by the request or its task anchor.
+    let mut result = message("error: nested parser failed");
+    result.role = "tool".to_owned();
+    let mut required = state(
+        vec![result, message(&"optional".repeat(MAX_REQUEST_BYTES / 8))],
+        "Fix the error above.",
+    );
+    for anchored in [false, true] {
+        if anchored {
+            required.task_anchor = Some("Explain the tool output.".to_owned());
+            required.latest_user_request = "continue".to_owned();
+        }
+        let built = build(&roster, &ids(&roster), &required, "jev-latest", false).unwrap();
+        let sent: serde_json::Value = serde_json::from_slice(built.bytes()).unwrap();
+        let kept = sent["state"]["recent_messages"].as_array().unwrap();
+        assert_eq!(built.trimming().dropped_messages, 1);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["text"], "error: nested parser failed");
+    }
+    required.recent_messages[0].text = Some("x".repeat(MAX_REQUEST_BYTES));
+    assert_eq!(
+        build(&roster, &ids(&roster), &required, "jev-latest", false).err(),
+        Some(WideError::RequestTooLarge)
+    );
+
     let mut huge_anchor = state(Vec::new(), "continue");
     huge_anchor.task_anchor = Some("x".repeat(MAX_REQUEST_BYTES));
     assert_eq!(

@@ -67,8 +67,9 @@ pub(crate) fn retrieval_error_context_with_branch(
     if options.no_tools || options.context_profile == ContextProfile::Minimal {
         return Ok(PrivateText::new(""));
     }
-    let (history, _) = super::anchor::history::select_for_tool_association(context, leaf, branch)
-        .map_err(|reason| RenderContextError::UnsupportedContext(reason.to_owned()))?;
+    let (history, _) =
+        super::anchor::history::select_for_tool_association(context, leaf, branch)
+            .map_err(|reason| RenderContextError::UnsupportedContext(reason.to_owned()))?;
     let current_position = context.current_request.event_id.as_ref().and_then(|id| {
         history
             .iter()
@@ -76,9 +77,8 @@ pub(crate) fn retrieval_error_context_with_branch(
     });
     // The current request participates only as an association barrier. Keep
     // recency positions identical to the provider history that excludes it.
-    let history_position = |index: usize| {
-        index - usize::from(current_position.is_some_and(|current| current < index))
-    };
+    let history_position =
+        |index: usize| index - usize::from(current_position.is_some_and(|current| current < index));
     let task_start = history
         .iter()
         .rposition(|event| {
@@ -225,14 +225,14 @@ fn category_counts<'a>(events: impl Iterator<Item = &'a NormalizedEvent>) -> [us
 /// into a replacement envelope before overwriting its events field.
 fn project(
     context: &NormalizedContext,
-) -> Result<(NormalizedContext, bool, [usize; 2]), RenderContextError> {
+) -> Result<(NormalizedContext, bool, [usize; 2], usize), RenderContextError> {
     project_at_leaf(context, None)
 }
 
 fn project_at_leaf(
     context: &NormalizedContext,
     leaf: Option<&crate::identity::EventId>,
-) -> Result<(NormalizedContext, bool, [usize; 2]), RenderContextError> {
+) -> Result<(NormalizedContext, bool, [usize; 2], usize), RenderContextError> {
     project_with_branch(context, leaf, None)
 }
 
@@ -240,10 +240,21 @@ fn project_with_branch(
     context: &NormalizedContext,
     leaf: Option<&crate::identity::EventId>,
     branch: Option<&crate::context::ActiveBranch>,
-) -> Result<(NormalizedContext, bool, [usize; 2]), RenderContextError> {
+) -> Result<(NormalizedContext, bool, [usize; 2], usize), RenderContextError> {
     let (mut events, incomplete) =
-        super::anchor::history::select_with_branch(context, leaf, branch)
+        super::anchor::history::select_for_tool_association(context, leaf, branch)
             .map_err(|reason| RenderContextError::UnsupportedContext(reason.to_owned()))?;
+    // A selected native leaf can include later assistant actions. Keep their
+    // history, but a user's "above" refers only to events preceding the turn.
+    let request_position = context.current_request.event_id.as_ref().and_then(|id| {
+        events
+            .iter()
+            .position(|event| event.event_id.as_ref() == Some(id))
+    });
+    if let Some(index) = request_position {
+        events.remove(index);
+    }
+    let request_position = request_position.unwrap_or(events.len());
     if leaf.is_some() {
         // Native lifecycle summaries are current model context, but never
         // become user instructions. Only this provider projection changes
@@ -282,7 +293,7 @@ fn project_with_branch(
         explicit_skill_references: context.explicit_skill_references.clone(),
         supplied_loads: context.supplied_loads.clone(),
     };
-    Ok((projected, incomplete, omitted))
+    Ok((projected, incomplete, omitted, request_position))
 }
 
 fn finalize(
@@ -323,14 +334,16 @@ pub(crate) fn render_context_and_receipt_with_branch(
     leaf: Option<&crate::identity::EventId>,
     branch: Option<&crate::context::ActiveBranch>,
 ) -> Result<(RenderedContextPayload, DisclosureReceipt), RenderContextError> {
-    let (mut context, incomplete, omitted) = project_with_branch(context, leaf, branch)?;
+    let (mut context, incomplete, omitted, request_position) =
+        project_with_branch(context, leaf, branch)?;
     let labels = labels::prepare(&mut context, options)?;
     let (prepared, session_receipt) = session::prepare(options)?;
     let incomplete = incomplete
         || session_receipt.omitted_count != 0
         || session_receipt.truncated_count != 0
         || labels.truncated != 0;
-    let (mut rendered, mut receipt) = payload::render_context_and_receipt(&context, &prepared)?;
+    let (mut rendered, mut receipt) =
+        payload::render_context_and_receipt(&context, &prepared, request_position)?;
     receipt.disclosed_bytes = finalize(&mut rendered, incomplete, options)?;
     receipt.context_quality = rendered.context_quality;
     for category in &mut receipt.categories {
@@ -378,14 +391,14 @@ pub fn render_context(
     context: &NormalizedContext,
     options: &RenderContextOptions<'_>,
 ) -> Result<RenderedContextPayload, RenderContextError> {
-    let (mut context, incomplete, _) = project(context)?;
+    let (mut context, incomplete, _, request_position) = project(context)?;
     let labels = labels::prepare(&mut context, options)?;
     let (prepared, session_receipt) = session::prepare(options)?;
     let incomplete = incomplete
         || session_receipt.omitted_count != 0
         || session_receipt.truncated_count != 0
         || labels.truncated != 0;
-    let mut rendered = payload::render_context(&context, &prepared)?;
+    let mut rendered = payload::render_context(&context, &prepared, request_position)?;
     finalize(&mut rendered, incomplete, options)?;
     Ok(rendered)
 }

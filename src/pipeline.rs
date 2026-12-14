@@ -87,6 +87,24 @@ fn failure(kind: ErrorKind, message: impl Into<String>) -> PipelineFailure {
     (kind.exit_code() as u8, kind.as_str(), message.into())
 }
 
+fn context_failure(error: crate::context::render::RenderContextError) -> PipelineFailure {
+    match error {
+        crate::context::render::RenderContextError::UnsupportedContext(_) => failure(
+            ErrorKind::InsufficientContext,
+            "The request depends on content that is not in the context",
+        ),
+        crate::context::render::RenderContextError::Redaction(_)
+        | crate::context::render::RenderContextError::SecretsDetected(_) => failure(
+            ErrorKind::UnsupportedInput,
+            "The context could not be made safe to send",
+        ),
+        crate::context::render::RenderContextError::Serialization(_) => failure(
+            ErrorKind::OversizedInput,
+            "The context could not be rendered within its bounds",
+        ),
+    }
+}
+
 pub use crate::jev::client::JevTransport;
 
 /// The provisional contract rank resolves Claude skills under: the documented
@@ -3212,6 +3230,36 @@ async fn rank_once(
     if let Some(verdict) = admission.verdict {
         match verdict {
             Verdict::Abstain(reason) => {
+                // A local exclusion or reusable load must not turn missing
+                // evidence into a judged no-match. Use the same active branch,
+                // disclosure profile and budgets as the provider path without
+                // constructing a provider request or inspecting sibling tools.
+                if crate::privacy::is_essential_tool_reference(task_anchor_text)
+                    || crate::privacy::is_essential_tool_reference(
+                        normalized_context.current_request.text.as_str(),
+                    )
+                {
+                    let options = RenderContextOptions {
+                        no_tools: effective.no_tools(),
+                        context_profile: effective.context_profile(),
+                        max_messages: effective.messages() as usize,
+                        max_total_scalars: effective.budget_chars() as usize,
+                        fail_on_unsupported_context: true,
+                        redactor,
+                        ..Default::default()
+                    };
+                    if let Err(error) = crate::context::render::render_context_and_receipt_with_branch(
+                        &normalized_context,
+                        &options,
+                        selected_leaf.as_ref(),
+                        prepared_branch,
+                    )
+                    {
+                        progress.evaluated.quality.summary =
+                            crate::output::ContextQuality::Insufficient;
+                        return Err(context_failure(error));
+                    }
+                }
                 if let Some(capture) = &mut progress.capture {
                     // Local policy can finish a judged case before any provider
                     // request. Freeze its complete ineligible roster instead of
@@ -3677,21 +3725,7 @@ async fn rank_once(
             selected_leaf.as_ref(),
             prepared_branch,
         )
-        .map_err(|e| match e {
-            crate::context::render::RenderContextError::UnsupportedContext(_) => failure(
-                ErrorKind::InsufficientContext,
-                "The request depends on content that is not in the context",
-            ),
-            crate::context::render::RenderContextError::Redaction(_)
-            | crate::context::render::RenderContextError::SecretsDetected(_) => failure(
-                ErrorKind::UnsupportedInput,
-                "The context could not be made safe to send",
-            ),
-            crate::context::render::RenderContextError::Serialization(_) => failure(
-                ErrorKind::OversizedInput,
-                "The context could not be rendered within its bounds",
-            ),
-        })?;
+        .map_err(context_failure)?;
     // Report the rendered input truthfully. Essential content that is missing,
     // or a latest request that had to be truncated, cannot support a ranked
     // result, so nothing is sent.
