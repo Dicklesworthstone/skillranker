@@ -426,16 +426,24 @@ fn pi_selected_leaf_rewrite_is_fenced_even_when_the_transcript_length_is_unchang
     let bytes = lines(&records);
     fs::write(&path, &bytes).unwrap();
     let invocation = ProcessInvocation::from_clock(clock()).unwrap();
-    let snapshot = crate::context::pi::snapshot_pi(
-        &invocation,
-        &invocation.request_cx().unwrap(),
-        &path,
-        &root,
-        CursorKind::Ranking,
-    )
-    .unwrap();
-    let version = snapshot.source_version.unwrap();
-    assert_eq!(version.validate(&path, &invocation.clock(), None), Ok(()));
+    let versions: Vec<_> = [CursorKind::Ranking, CursorKind::Observation]
+        .into_iter()
+        .map(|kind| {
+            crate::context::pi::snapshot_pi(
+                &invocation,
+                &invocation.request_cx().unwrap(),
+                &path,
+                &root,
+                kind,
+            )
+            .unwrap()
+            .source_version
+            .unwrap()
+        })
+        .collect();
+    for version in &versions {
+        assert_eq!(version.validate(&path, &invocation.clock(), None), Ok(()));
+    }
     let changed = String::from_utf8(bytes.clone()).unwrap().replacen(
         "\"leafId\":\"left\"",
         "\"leafId\":\"next\"",
@@ -444,10 +452,12 @@ fn pi_selected_leaf_rewrite_is_fenced_even_when_the_transcript_length_is_unchang
     assert_ne!(changed.as_bytes(), bytes);
     assert_eq!(changed.len(), bytes.len());
     fs::write(&path, changed).unwrap();
-    assert_eq!(
-        version.validate(&path, &invocation.clock(), None),
-        Err(FreshnessError::Changed)
-    );
+    for version in &versions {
+        assert_eq!(
+            version.validate(&path, &invocation.clock(), None),
+            Err(FreshnessError::Changed)
+        );
+    }
     let _ = invocation.shutdown();
 }
 
@@ -486,4 +496,180 @@ fn codex_rollback_after_capture_invalidates_the_current_turn() {
         Err(FreshnessError::Changed)
     );
     let _ = invocation.shutdown();
+}
+
+#[test]
+fn claude_observation_fences_consumed_prefix_and_allows_unread_backlog_to_advance() {
+    let root = directory();
+    let path = root.join("session-1.jsonl");
+    let count = CursorKind::Observation.record_cap() + 2;
+    let records: Vec<_> = (0..count)
+        .map(|index| {
+            let parent = index.checked_sub(1).map(|previous| format!("u{previous}"));
+            let mut record = user(
+                &format!("u{index}"),
+                parent.as_deref(),
+                &format!("retained request {index}"),
+            );
+            if index == 0 {
+                record["cwd"] = json!(root);
+            }
+            record
+        })
+        .collect();
+    let original = lines(&records);
+    fs::write(&path, &original).unwrap();
+    let invocation = ProcessInvocation::from_clock(clock()).unwrap();
+    let snapshot = snapshot_jsonl(
+        &invocation,
+        &invocation.request_cx().unwrap(),
+        &path,
+        None,
+        CursorKind::Observation,
+    )
+    .unwrap();
+    assert!(snapshot.unread_backlog);
+    let consumed = snapshot.cursor.byte_offset as usize;
+    assert!(consumed < original.len());
+    let version = snapshot.source_version.unwrap();
+    assert_eq!(version.complete_end, consumed as u64);
+    let (session, head) =
+        crate::context::discovery::transcript_session_with_version(&path, &root).unwrap();
+    assert_eq!(session.unwrap().as_str(), "session-1");
+    let fence =
+        SourceFence::new(path.clone(), version, None).with_prefixes(vec![(path.clone(), head)]);
+    assert_eq!(fence.validate_on_worker(&invocation.clock()), Ok(()));
+
+    append(
+        &path,
+        &lines(&[user("later", None, "A later complete record")]),
+    );
+    assert_eq!(fence.validate_on_worker(&invocation.clock()), Ok(()));
+
+    // The reader already buffered this suffix, but its record cap did not
+    // admit it. Only the consumed watermark is eligible for this transaction.
+    let mut updated = original[..consumed].to_vec();
+    updated.extend(lines(&[user("future", None, "Changed unconsumed backlog")]));
+    fs::write(&path, &updated).unwrap();
+    assert_eq!(fence.validate_on_worker(&invocation.clock()), Ok(()));
+
+    let mut changed = updated.clone();
+    changed[consumed / 2] ^= 1;
+    fs::write(&path, changed).unwrap();
+    assert_eq!(
+        fence.validate_on_worker(&invocation.clock()),
+        Err(FreshnessError::Changed)
+    );
+    fs::write(&path, &updated[..consumed - 1]).unwrap();
+    assert_eq!(
+        fence.validate_on_worker(&invocation.clock()),
+        Err(FreshnessError::Changed)
+    );
+
+    let replacement = root.join("replacement.jsonl");
+    fs::write(&replacement, &updated).unwrap();
+    fs::rename(replacement, &path).unwrap();
+    assert_eq!(
+        fence.validate_on_worker(&invocation.clock()),
+        Err(FreshnessError::Changed)
+    );
+    let _ = invocation.shutdown();
+}
+
+#[test]
+fn resumed_claude_observation_also_fences_the_earlier_attribution_head() {
+    let root = directory();
+    let path = root.join("session-1.jsonl");
+    let text = "x".repeat(16_000);
+    let records: Vec<_> = (0usize..96)
+        .map(|index| {
+            let parent = index.checked_sub(1).map(|previous| format!("u{previous}"));
+            let mut record = user(&format!("u{index}"), parent.as_deref(), &text);
+            if index == 0 {
+                record["cwd"] = json!(root);
+            }
+            record
+        })
+        .collect();
+    fs::write(&path, lines(&records)).unwrap();
+    let invocation = ProcessInvocation::from_clock(clock()).unwrap();
+    let cx = invocation.request_cx().unwrap();
+    let first = snapshot_jsonl(&invocation, &cx, &path, None, CursorKind::Observation).unwrap();
+    assert!(!first.unread_backlog);
+    append(&path, &lines(&[user("u96", Some("u95"), "Next request")]));
+    let (session, head) =
+        crate::context::discovery::transcript_session_with_version(&path, &root).unwrap();
+    assert_eq!(session.unwrap().as_str(), "session-1");
+    let resumed = snapshot_jsonl(
+        &invocation,
+        &cx,
+        &path,
+        Some(&first.cursor),
+        CursorKind::Observation,
+    )
+    .unwrap();
+    assert!(!resumed.rebuilt);
+    assert!(!resumed.unread_backlog);
+    let delta = resumed.source_version.unwrap();
+    assert!(
+        delta
+            .ranges
+            .iter()
+            .all(|range| { range.start > crate::context::discovery::HEAD_BYTES as u64 })
+    );
+    let fence = SourceFence::new(path.clone(), delta.clone(), None)
+        .with_prefixes(vec![(path.clone(), head)]);
+    assert_eq!(fence.validate_on_worker(&invocation.clock()), Ok(()));
+
+    let original = fs::read_to_string(&path).unwrap();
+    let changed = original.replacen(
+        "\"sessionId\":\"session-1\"",
+        "\"sessionId\":\"session-2\"",
+        1,
+    );
+    assert_ne!(changed, original);
+    assert_eq!(changed.len(), original.len());
+    fs::write(&path, changed).unwrap();
+    // The delta is unchanged; the independent head witness prevents the
+    // earlier session declaration from being silently reinterpreted.
+    assert_eq!(delta.validate(&path, &invocation.clock(), None), Ok(()));
+    assert_eq!(
+        fence.validate_on_worker(&invocation.clock()),
+        Err(FreshnessError::Changed)
+    );
+    let _ = invocation.shutdown();
+}
+
+#[test]
+fn explicit_transcript_filename_does_not_manufacture_or_require_a_session_id() {
+    let root = directory();
+    let path = root.join("selected-transcript.txt");
+    let mut record = user("u1", None, "Repair tests");
+    record["cwd"] = json!(root);
+    fs::write(&path, lines(&[record])).unwrap();
+    let (session, version) =
+        crate::context::discovery::transcript_session_with_version(&path, &root).unwrap();
+    assert!(session.is_none());
+    assert!(crate::context::discovery::transcript_session(&path, &root).is_none());
+    assert_eq!(version.validate(&path, &clock(), None), Ok(()));
+}
+
+#[test]
+fn incomplete_head_record_has_no_session_authority_until_its_newline_arrives() {
+    let root = directory();
+    let path = root.join("session-1.jsonl");
+    let mut record = user("u1", None, "Repair tests");
+    record["cwd"] = json!(root);
+    fs::write(&path, record.to_string()).unwrap();
+    let (session, pending) =
+        crate::context::discovery::transcript_session_with_version(&path, &root).unwrap();
+    assert!(session.is_none());
+    assert_eq!(pending.complete_end, 0);
+    assert!(pending.ranges.iter().all(|range| range.len == 0));
+    append(&path, b"\n");
+    let (session, complete) =
+        crate::context::discovery::transcript_session_with_version(&path, &root).unwrap();
+    assert_eq!(session.unwrap().as_str(), "session-1");
+    assert_eq!(complete.complete_end, fs::metadata(&path).unwrap().len());
+    assert_eq!(complete.validate(&path, &clock(), None), Ok(()));
 }

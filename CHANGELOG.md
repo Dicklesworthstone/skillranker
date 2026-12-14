@@ -132,6 +132,11 @@
 
 ### Fixed
 
+- Pi and Claude observation writes now retain source-generation checks through
+  the ledger transaction. Claude verifies its attribution head and consumed
+  historical delta while allowing later appends; Pi retains active-generation
+  semantics. Changed captured bytes or replaced files roll back observations
+  and cursor advancement together. Ranking freshness behavior is unchanged.
 - Shadow and advisory-hook outcomes now have distinct stable identities for
   the same source turn, preserving existing CLI feedback IDs and TUI identities.
   Emission recording verifies the exact retained decision and every candidate's

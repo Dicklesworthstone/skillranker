@@ -3440,6 +3440,19 @@ fn observe_owned(
             }
             // A header-only leaf change must be noticed. Pi deliberately
             // replays the bounded snapshot; native event keys deduplicate it.
+            // Keep its exact header/body generation until the ledger commits.
+            let version = snapshot.source_version.clone().ok_or_else(|| {
+                (
+                    3u8,
+                    "insufficient-context",
+                    "Pi observation requires a verified source generation".into(),
+                )
+            })?;
+            observation_source = Some(crate::context::freshness::SourceFence::new(
+                transcript_path,
+                version,
+                None,
+            ));
             let bytes_scanned = snapshot.cursor.byte_offset;
             (snapshot.context, bytes_scanned)
         } else if codex_native {
@@ -3488,7 +3501,7 @@ fn observe_owned(
             let bytes_scanned = snapshot.cursor.byte_offset;
             (snapshot.context, bytes_scanned)
         } else {
-            let session = {
+            let head = {
                 let absolute = transcript_path.clone();
                 let ws = workspace.clone();
                 crate::blocking::run_blocking_leaf(
@@ -3496,11 +3509,14 @@ fn observe_owned(
                     cx,
                     crate::blocking::BlockingLeafKind::Filesystem,
                     false,
-                    move || crate::context::discovery::transcript_session(&absolute, &ws),
+                    move || {
+                        crate::context::discovery::transcript_session_with_version(&absolute, &ws)
+                    },
                 )
                 .ok()
                 .and_then(|outcome| outcome.value)
             };
+            let session = head.as_ref().and_then(|(session, _)| session.clone());
             // Resume where the previous observation pass stopped. Passing None here -- which is what
             // this call did -- meant the read always started at byte 0 and the window, bounded by
             // OBSERVATION_DELTA_BYTES or 2,000 records, never advanced: a session longer than that
@@ -3566,6 +3582,25 @@ fn observe_owned(
                     format!("Transcript snapshot failed: {e}"),
                 )
             })?;
+            let missing_generation = || {
+                (
+                    3u8,
+                    "insufficient-context",
+                    "Claude observation requires verified head and delta source generations".into(),
+                )
+            };
+            let (_, head_version) = head.ok_or_else(missing_generation)?;
+            let version = snapshot
+                .source_version
+                .clone()
+                .ok_or_else(missing_generation)?;
+            // A resumed delta may not contain the earlier head that established
+            // session attribution. Verify both against this same selected file.
+            // Historical prefixes allow later, unconsumed records to append.
+            observation_source = Some(
+                crate::context::freshness::SourceFence::new(transcript_path.clone(), version, None)
+                    .with_prefixes(vec![(transcript_path, head_version)]),
+            );
             // Partial coverage has to be visible. The reader computes this and nothing used to read
             // it, so a pass that stopped before the end of the file reported "ok" with no hint that
             // there was more (AGENTS.md: expose truncation and partial coverage).
@@ -4081,7 +4116,7 @@ fn observe_owned(
         crate::storage::StoreError::TranscriptChanged => (
             crate::output::ErrorKind::Superseded.exit_code() as u8,
             "superseded",
-            "The Codex rollout changed before its observations could be recorded".into(),
+            "The native transcript changed before its observations could be recorded".into(),
         ),
         crate::storage::StoreError::Runtime(crate::runtime::RuntimeError::LateResultSuppressed) => {
             (

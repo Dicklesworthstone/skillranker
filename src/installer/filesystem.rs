@@ -19,10 +19,7 @@ fn io_error(error: Errno) -> InstallerError {
     InstallerError::from(std::io::Error::from_raw_os_error(error as i32))
 }
 
-fn backup_path(
-    state: Option<OsString>,
-    home: Option<OsString>,
-) -> Result<PathBuf, InstallerError> {
+fn backup_path(state: Option<OsString>, home: Option<OsString>) -> Result<PathBuf, InstallerError> {
     let base = if let Some(state) = state.filter(|path| !path.is_empty()) {
         PathBuf::from(state).join("sr/backups")
     } else if let Some(home) = home.filter(|path| !path.is_empty()) {
@@ -67,8 +64,7 @@ impl BackupDirectory {
             ));
         }
         let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-        let mut handle =
-            File::from(open(Path::new("/"), flags, Mode::empty()).map_err(io_error)?);
+        let mut handle = File::from(open(Path::new("/"), flags, Mode::empty()).map_err(io_error)?);
         validate_directory(&fstat(&handle).map_err(io_error)?, false)?;
         for (index, component) in components.iter().enumerate().skip(1) {
             let name = component.as_os_str();
@@ -118,8 +114,7 @@ impl BackupDirectory {
             | OFlag::O_NONBLOCK
             | OFlag::O_CLOEXEC;
         let mut file = File::from(
-            openat(&self.handle, name, flags, Mode::from_bits_truncate(0o600))
-                .map_err(io_error)?,
+            openat(&self.handle, name, flags, Mode::from_bits_truncate(0o600)).map_err(io_error)?,
         );
         // The file was exclusively created by us. Set the exact recovery mode
         // on its held descriptor, even under an unusually restrictive umask.
@@ -139,8 +134,7 @@ fn validate_directory(stat: &FileStat, leaf: bool) -> Result<(), InstallerError>
         stat.st_uid == uid && stat.st_mode & 0o7777 == 0o700
     } else {
         (stat.st_uid == uid || stat.st_uid == 0)
-            && (stat.st_mode & 0o022 == 0
-                || (stat.st_uid == 0 && stat.st_mode & 0o1000 != 0))
+            && (stat.st_mode & 0o022 == 0 || (stat.st_uid == 0 && stat.st_mode & 0o1000 != 0))
     };
     if !regular_directory || !trusted {
         return Err(InstallerError::InvalidUsage(
@@ -210,7 +204,7 @@ impl SettingsLockGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt, symlink};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -320,11 +314,8 @@ mod tests {
         .unwrap();
         assert!(BackupDirectory::open(invalid, true).is_err());
         assert!(!home.join(".local").exists());
-        let fallback = backup_path(
-            Some(OsString::new()),
-            Some(home.clone().into_os_string()),
-        )
-        .unwrap();
+        let fallback =
+            backup_path(Some(OsString::new()), Some(home.clone().into_os_string())).unwrap();
         assert_eq!(fallback, home.join(".local/state/sr/backups"));
         assert!(BackupDirectory::open(home.join("../escaped-backups"), true).is_err());
     }
@@ -354,10 +345,7 @@ mod tests {
             SettingsLockGuard::acquire(&settings),
             Err(InstallerError::MalformedSettings(_))
         ));
-        assert_eq!(
-            SFlag::from_bits_truncate(fs::metadata(lock).unwrap().mode()),
-            SFlag::S_IFIFO
-        );
+        assert!(fs::symlink_metadata(lock).unwrap().file_type().is_fifo());
     }
 
     #[test]

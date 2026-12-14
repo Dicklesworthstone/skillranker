@@ -437,10 +437,24 @@ fn read_window(
             rebuilt: window.rebuilt,
         },
     )?;
-    snapshot.source_version = Some(super::freshness::SourceVersion::captured(
-        window.identity,
-        &[(window.start, &buf)],
-    ));
+    snapshot.source_version = Some(if window.kind == CursorKind::Observation {
+        // Observation commits a historical delta, not a claim about the live
+        // leaf. Bind every consumed byte through its watermark, while later
+        // records (including an already-read backlog) remain for the next pass.
+        let consumed = snapshot
+            .cursor
+            .byte_offset
+            .checked_sub(window.start)
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .filter(|end| *end <= buf.len())
+            .ok_or(JsonlError::Io)?;
+        super::freshness::SourceVersion::captured_prefix(
+            window.identity,
+            &[(window.start, &buf[..consumed])],
+        )
+    } else {
+        super::freshness::SourceVersion::captured(window.identity, &[(window.start, &buf)])
+    });
     Ok(snapshot)
 }
 

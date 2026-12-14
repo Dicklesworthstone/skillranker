@@ -1519,6 +1519,14 @@ evidence. A late confirmation can clear provisional credit but never move it to
 another suggestion. Identical prompt text does not merge distinct turns. `sr observe` can reconcile the final turn without
 waiting for another user prompt.
 
+Native observation publication rechecks the captured source inside the ledger
+transaction before observations and cursor movement commit. Pi keeps its
+captured header and active-branch generation; Claude verifies both the earlier
+attribution head and the complete records consumed by the current delta.
+Rewrites, truncation, or file replacement invalidate that publication. Later
+Claude appends and unconsumed backlog remain eligible for a subsequent pass
+without discarding the already verified historical delta.
+
 Observation requires an explicit source, with the same meaning as ranking:
 `--transcript FILE --harness NAME` is native, `--session PATH` selects cass, and
 `--context FILE` selects a normalized producer. Those namespaces remain distinct;

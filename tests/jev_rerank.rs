@@ -315,8 +315,7 @@ fn the_body_is_redacted_before_its_excerpt_is_cut() {
     let fit = value["questions"]["fits::o000"]["instructions"]
         .as_str()
         .unwrap();
-    let fit_data: Value =
-        serde_json::from_str(fit.split_once("\n\nSkill: ").unwrap().1).unwrap();
+    let fit_data: Value = serde_json::from_str(fit.split_once("\n\nSkill: ").unwrap().1).unwrap();
     let choice_data: Value = serde_json::from_str(
         value["questions"]["rerank"]["criteria"]["o000"]
             .as_str()
@@ -372,9 +371,10 @@ fn passage_overrides_reach_both_questions_without_cross_candidate_leakage() {
                     .unwrap(),
             )
             .unwrap();
-            let fit = value["questions"][format!("{FIT_PREFIX}{}", option.as_str())]["instructions"]
-                .as_str()
-                .unwrap();
+            let fit =
+                value["questions"][format!("{FIT_PREFIX}{}", option.as_str())]["instructions"]
+                    .as_str()
+                    .unwrap();
             let fit_data: Value =
                 serde_json::from_str(fit.split_once("\n\nSkill: ").unwrap().1).unwrap();
             assert_eq!(fit_data, choice_data);

@@ -75,7 +75,10 @@ impl Fixture {
             root,
         };
         private_write(&fixture.config, b"[network]\nenabled = false\n");
-        private_write(&fixture.evaluation, &serde_json::to_vec(&artifact(top)).unwrap());
+        private_write(
+            &fixture.evaluation,
+            &serde_json::to_vec(&artifact(top)).unwrap(),
+        );
         fixture
     }
 
@@ -123,16 +126,25 @@ fn cli_preview_discloses_project_and_environment_masks_and_apply_writes_no_polic
         let environment = if environment_mask {
             vec![("SR_GATE", "0.30")]
         } else {
-            private_write(&fixture.root.join(".sr/config.toml"), b"[ranking]\ngate = 0.30\n");
+            private_write(
+                &fixture.root.join(".sr/config.toml"),
+                b"[ranking]\ngate = 0.30\n",
+            );
             Vec::new()
         };
         let original = fs::read(&fixture.config).unwrap();
         let preview = success(&fixture.evaluate(&environment, false));
         assert_eq!(preview["promotable"], true);
         assert_eq!(preview["configuration_compatibility"]["compatible"], false);
-        let reason = preview["configuration_compatibility"]["reason"].as_str().unwrap();
+        let reason = preview["configuration_compatibility"]["reason"]
+            .as_str()
+            .unwrap();
         assert!(reason.contains("ranking.gate"), "{reason}");
-        assert!(reason.contains(if environment_mask { "environment" } else { "project" }));
+        assert!(reason.contains(if environment_mask {
+            "environment"
+        } else {
+            "project"
+        }));
         assert!(!fixture.state.exists(), "preview must remain read-only");
         let output = fixture.evaluate(&environment, true);
         assert!(!output.status.success());
@@ -154,17 +166,23 @@ fn cli_can_promote_effective_baseline_and_reports_user_scoped_rollback() {
     assert_eq!(applied["applied"], true);
     assert_eq!(applied["selected_policy"]["top_k"], 3);
     let revision = applied["revision_id"].as_str().unwrap();
-    let rollback = fixture.command(&[])
+    let rollback = fixture
+        .command(&[])
         .args(["--rollback", revision, "--apply"])
-        .output().unwrap();
+        .output()
+        .unwrap();
     let rollback = success(&rollback);
     assert_eq!(rollback["managed_scope"], "trusted_user");
     assert_eq!(rollback["restored_policy"]["top_k"], 5);
     assert_eq!(rollback["restored_effective_policy"]["top_k"], 3);
     assert_eq!(rollback["restored_effective_policy"]["gate_threshold"], 0.3);
-    assert_eq!(fs::read(fixture.root.join(".sr/config.toml")).unwrap().as_slice(), project.as_slice());
-    let user: toml::Table =
-        toml::from_str(&fs::read_to_string(&fixture.config).unwrap()).unwrap();
+    assert_eq!(
+        fs::read(fixture.root.join(".sr/config.toml"))
+            .unwrap()
+            .as_slice(),
+        project.as_slice()
+    );
+    let user: toml::Table = toml::from_str(&fs::read_to_string(&fixture.config).unwrap()).unwrap();
     assert_eq!(user["ranking"]["top"].as_integer(), Some(5));
     assert_eq!(user["network"]["enabled"].as_bool(), Some(false));
 }
@@ -174,14 +192,23 @@ fn cli_retry_refuses_new_mask_without_modifying_recorded_history() {
     let fixture = Fixture::new("calibration-cli-masked-retry", 5);
     let applied = success(&fixture.evaluate(&[], true));
     let revision = applied["revision_id"].as_str().unwrap();
-    let receipt = fixture.state.join("policy-revisions").join(format!("{revision}.json"));
+    let receipt = fixture
+        .state
+        .join("policy-revisions")
+        .join(format!("{revision}.json"));
     let receipt_before = fs::read(&receipt).unwrap();
     let config_before = fs::read(&fixture.config).unwrap();
     let prior_before = fs::read(fixture.state.join("prior_snapshot.json")).ok();
-    private_write(&fixture.root.join(".sr/config.toml"), b"[ranking]\ngate = 0.30\n");
+    private_write(
+        &fixture.root.join(".sr/config.toml"),
+        b"[ranking]\ngate = 0.30\n",
+    );
     let retried = fixture.evaluate(&[], true);
     assert!(!retried.status.success());
     assert_eq!(fs::read(&fixture.config).unwrap(), config_before);
     assert_eq!(fs::read(&receipt).unwrap(), receipt_before);
-    assert_eq!(fs::read(fixture.state.join("prior_snapshot.json")).ok(), prior_before);
+    assert_eq!(
+        fs::read(fixture.state.join("prior_snapshot.json")).ok(),
+        prior_before
+    );
 }

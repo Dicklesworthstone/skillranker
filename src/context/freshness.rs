@@ -86,8 +86,9 @@ impl SourceVersion {
         }
     }
 
-    /// A paginated Codex history base ends at a verified complete-record
-    /// cutoff. Content after that offset belongs to another physical lineage.
+    /// A historical read ends at a verified complete-record cutoff. Later
+    /// bytes are outside an observation delta or a paginated Codex history
+    /// base; appending them does not change the captured evidence.
     pub(crate) fn captured_prefix(identity: FileIdentity, ranges: &[(u64, &[u8])]) -> Self {
         Self {
             extent: Extent::InheritedPrefix,

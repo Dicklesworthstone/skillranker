@@ -36,7 +36,10 @@ fn workspace() -> PathBuf {
             .create(root.join(dir))
             .unwrap();
     }
-    private_write(&root.join("user/config.toml"), "[network]\nenabled = false\n");
+    private_write(
+        &root.join("user/config.toml"),
+        "[network]\nenabled = false\n",
+    );
     fs::canonicalize(root).unwrap()
 }
 
@@ -92,27 +95,62 @@ fn report(top: u32) -> CalibrationReport {
 fn equal_project_values_can_mask_every_selected_managed_field() {
     let baseline = ManagedRankingPolicy::BASELINE;
     for (key, value, selected) in [
-        ("ranking.gate", RawValue::Float(0.3), ManagedRankingPolicy {
-            gate_threshold: 0.35, ..baseline.clone()
-        }),
-        ("ranking.fits", RawValue::Float(0.3), ManagedRankingPolicy {
-            fit_threshold: 0.4, ..baseline.clone()
-        }),
-        ("ranking.w_fit", RawValue::Float(1.0), ManagedRankingPolicy {
-            w_fit: 1.2, ..baseline.clone()
-        }),
-        ("ranking.w_prior", RawValue::Float(0.0), ManagedRankingPolicy {
-            w_prior: 0.2, ..baseline.clone()
-        }),
-        ("ranking.w_phase", RawValue::Float(0.0), ManagedRankingPolicy {
-            w_phase: 0.2, ..baseline.clone()
-        }),
-        ("ranking.top", RawValue::Integer(5), ManagedRankingPolicy {
-            top_k: 3, ..baseline.clone()
-        }),
-        ("ranking.shortlist", RawValue::Integer(8), ManagedRankingPolicy {
-            shortlist_m: 9, ..baseline.clone()
-        }),
+        (
+            "ranking.gate",
+            RawValue::Float(0.3),
+            ManagedRankingPolicy {
+                gate_threshold: 0.35,
+                ..baseline.clone()
+            },
+        ),
+        (
+            "ranking.fits",
+            RawValue::Float(0.3),
+            ManagedRankingPolicy {
+                fit_threshold: 0.4,
+                ..baseline.clone()
+            },
+        ),
+        (
+            "ranking.w_fit",
+            RawValue::Float(1.0),
+            ManagedRankingPolicy {
+                w_fit: 1.2,
+                ..baseline.clone()
+            },
+        ),
+        (
+            "ranking.w_prior",
+            RawValue::Float(0.0),
+            ManagedRankingPolicy {
+                w_prior: 0.2,
+                ..baseline.clone()
+            },
+        ),
+        (
+            "ranking.w_phase",
+            RawValue::Float(0.0),
+            ManagedRankingPolicy {
+                w_phase: 0.2,
+                ..baseline.clone()
+            },
+        ),
+        (
+            "ranking.top",
+            RawValue::Integer(5),
+            ManagedRankingPolicy {
+                top_k: 3,
+                ..baseline.clone()
+            },
+        ),
+        (
+            "ranking.shortlist",
+            RawValue::Integer(8),
+            ManagedRankingPolicy {
+                shortlist_m: 9,
+                ..baseline.clone()
+            },
+        ),
     ] {
         let mut scope = context();
         scope.project.push((key.into(), value));
@@ -126,26 +164,55 @@ fn equal_project_values_can_mask_every_selected_managed_field() {
 fn environment_precedence_masks_changes_and_retains_supplied_snapshot() {
     let baseline = ManagedRankingPolicy::BASELINE;
     for (name, value, selected, key) in [
-        ("SR_GATE", "0.30", ManagedRankingPolicy {
-            gate_threshold: 0.35, ..baseline.clone()
-        }, "ranking.gate"),
-        ("SR_FITS", "0.30", ManagedRankingPolicy {
-            fit_threshold: 0.4, ..baseline.clone()
-        }, "ranking.fits"),
-        ("SR_TOP", "5", ManagedRankingPolicy {
-            top_k: 3, ..baseline.clone()
-        }, "ranking.top"),
-        ("SR_SHORTLIST", "8", ManagedRankingPolicy {
-            shortlist_m: 9, ..baseline.clone()
-        }, "ranking.shortlist"),
+        (
+            "SR_GATE",
+            "0.30",
+            ManagedRankingPolicy {
+                gate_threshold: 0.35,
+                ..baseline.clone()
+            },
+            "ranking.gate",
+        ),
+        (
+            "SR_FITS",
+            "0.30",
+            ManagedRankingPolicy {
+                fit_threshold: 0.4,
+                ..baseline.clone()
+            },
+            "ranking.fits",
+        ),
+        (
+            "SR_TOP",
+            "5",
+            ManagedRankingPolicy {
+                top_k: 3,
+                ..baseline.clone()
+            },
+            "ranking.top",
+        ),
+        (
+            "SR_SHORTLIST",
+            "8",
+            ManagedRankingPolicy {
+                shortlist_m: 9,
+                ..baseline.clone()
+            },
+            "ranking.shortlist",
+        ),
     ] {
         let mut scope = context();
         scope.environment.push((name.into(), value.into()));
         let error = scope.require_selected(&selected).unwrap_err().to_string();
-        assert!(error.contains(key) && error.contains("environment"), "{error}");
+        assert!(
+            error.contains(key) && error.contains("environment"),
+            "{error}"
+        );
     }
     let mut scope = context();
-    scope.project.push(("ranking.gate".into(), RawValue::Float(0.3)));
+    scope
+        .project
+        .push(("ranking.gate".into(), RawValue::Float(0.3)));
     scope.environment.push(("SR_GATE".into(), "0.35".into()));
     let selected = ManagedRankingPolicy {
         gate_threshold: 0.35,
@@ -169,26 +236,30 @@ fn scoped_apply_uses_effective_baseline_and_rollback_preserves_user_values() {
     let state = root.join("state");
     let evaluated = report(3);
     preview_calibration_configuration(&evaluated, &config, &state, &scope).unwrap();
-    let applied =
-        apply_calibrated_policy_with_context(evaluated, &config, &state, &scope).unwrap();
+    let applied = apply_calibrated_policy_with_context(evaluated, &config, &state, &scope).unwrap();
     assert_eq!(
         read_managed_policy_from_toml(&config).unwrap().1,
         applied.selected_policy
     );
-    let receipt = read_policy_revision(&applied.revision_id, &state).unwrap().unwrap();
+    let receipt = read_policy_revision(&applied.revision_id, &state)
+        .unwrap()
+        .unwrap();
     assert_eq!(receipt.previous_policy.top_k, 5);
     assert_eq!(receipt.applied_policy.top_k, 3);
     let retried =
         apply_calibrated_policy_with_context(applied.clone(), &config, &state, &scope).unwrap();
     assert!(retried.applied);
-    let rolled_back = rollback_managed_policy_with_context(
-        &applied.revision_id, true, &config, &state, &scope,
-    ).unwrap();
+    let rolled_back =
+        rollback_managed_policy_with_context(&applied.revision_id, true, &config, &state, &scope)
+            .unwrap();
     assert_eq!(rolled_back.managed_scope, "trusted_user");
     assert_eq!(rolled_back.restored_policy.top_k, 5);
     assert_eq!(rolled_back.restored_effective_policy.unwrap().top_k, 3);
     assert_eq!(read_managed_policy_from_toml(&config).unwrap().1.top_k, 5);
-    assert_eq!(fs::read_to_string(root.join(".sr/config.toml")).unwrap(), project);
+    assert_eq!(
+        fs::read_to_string(root.join(".sr/config.toml")).unwrap(),
+        project
+    );
 }
 
 #[test]
@@ -198,7 +269,9 @@ fn masking_refuses_apply_and_preview_before_any_receipt_or_prior_is_written() {
     let state = root.join("state");
     let original = fs::read(&config).unwrap();
     let mut scope = context();
-    scope.project.push(("ranking.gate".into(), RawValue::Float(0.3)));
+    scope
+        .project
+        .push(("ranking.gate".into(), RawValue::Float(0.3)));
     let evaluated = report(5);
     assert!(preview_calibration_configuration(&evaluated, &config, &state, &scope).is_err());
     assert!(!config.with_extension("toml.sr-policy-lock").exists());
@@ -245,7 +318,9 @@ fn retry_rechecks_masks_and_rollback_reports_effective_overrides() {
     let applied =
         apply_calibrated_policy_with_context(report(5), &config, &state, &context()).unwrap();
     let original = fs::read(&config).unwrap();
-    let receipt_path = state.join("policy-revisions").join(format!("{}.json", applied.revision_id));
+    let receipt_path = state
+        .join("policy-revisions")
+        .join(format!("{}.json", applied.revision_id));
     let receipt = fs::read(&receipt_path).unwrap();
     let prior = fs::read(state.join("prior_snapshot.json")).ok();
     let mut masked = context();
@@ -256,15 +331,18 @@ fn retry_rechecks_masks_and_rollback_reports_effective_overrides() {
     assert_eq!(fs::read(&config).unwrap(), original);
     assert_eq!(fs::read(&receipt_path).unwrap(), receipt);
     assert_eq!(fs::read(state.join("prior_snapshot.json")).ok(), prior);
-    let rollback = rollback_managed_policy_with_context(
-        &applied.revision_id, false, &config, &state, &masked,
-    ).unwrap();
+    let rollback =
+        rollback_managed_policy_with_context(&applied.revision_id, false, &config, &state, &masked)
+            .unwrap();
     assert_eq!(rollback.restored_policy.gate_threshold, 0.3);
-    assert_eq!(rollback.restored_effective_policy.unwrap().gate_threshold, 0.8);
+    assert_eq!(
+        rollback.restored_effective_policy.unwrap().gate_threshold,
+        0.8
+    );
     masked.environment = vec![("SR_GATE".into(), "invalid".into())];
-    let rollback = rollback_managed_policy_with_context(
-        &applied.revision_id, true, &config, &state, &masked,
-    ).unwrap();
+    let rollback =
+        rollback_managed_policy_with_context(&applied.revision_id, true, &config, &state, &masked)
+            .unwrap();
     assert!(rollback.applied);
     assert!(rollback.restored_effective_policy.is_none());
     assert!(rollback.effective_configuration_error.is_some());

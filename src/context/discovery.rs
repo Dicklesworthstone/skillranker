@@ -186,12 +186,29 @@ pub fn parse_utc_ms(text: &str) -> Option<i64> {
 /// The session of an explicitly selected transcript, when its own records
 /// attribute it to `workspace`; otherwise it has no durable identity.
 pub fn transcript_session(path: &Path, workspace: &Path) -> Option<SessionId> {
+    transcript_session_with_version(path, workspace).and_then(|(session, _)| session)
+}
+
+/// Preserve the exact complete head records used to choose an observation's
+/// session and resume cursor. A supplied filename need not identify a session:
+/// unknown attribution stays unknown while the authorized read has a witness.
+pub(crate) fn transcript_session_with_version(
+    path: &Path,
+    workspace: &Path,
+) -> Option<(Option<SessionId>, super::freshness::SourceVersion)> {
     let (parent, name) = (path.parent()?, path.file_name()?);
     let directory = AuthorizedRoot::open_absolute(parent).ok()?;
-    probe(&directory, name, workspace.to_str()?)
-        .ok()
-        .flatten()
-        .map(|(session, _, _)| session)
+    let (_, stat, head) = read_head(&directory, name).ok()?;
+    let session = name
+        .to_str()
+        .and_then(|name| name.strip_suffix(".jsonl"))
+        .and_then(|stem| attribution(&head, stem, workspace.to_str()?));
+    let (device, inode) = file_identity(&stat);
+    let version = super::freshness::SourceVersion::captured_prefix(
+        crate::context::jsonl::FileIdentity::new(device, inode),
+        &[(0, &head)],
+    );
+    Some((session, version))
 }
 
 /// This workspace's Claude sessions under `roots` (Claude projects
@@ -346,6 +363,24 @@ fn probe(
 ) -> Result<Option<ProbedSession>, ()> {
     let stem =
         std::str::from_utf8(name.as_bytes().strip_suffix(b".jsonl").ok_or(())?).map_err(|_| ())?;
+    let (mut file, stat, head) = read_head(directory, name)?;
+    let size = file_size(&stat);
+    // Only a file read to its end can prove it holds no conversation turn.
+    let whole = size <= HEAD_BYTES as u64 && head.len() as u64 == size;
+    let Some(session) = checked_attribution(&head, stem, workspace, whole)? else {
+        return Ok(None);
+    };
+    let recorded = last_recorded_ms(&mut file, size);
+    Ok(Some((session, recorded, file_identity(&stat))))
+}
+
+/// One authorized bounded head read, shared by discovery and explicit source
+/// attribution. Retaining the descriptor identity prevents a later replacement
+/// from validating an earlier session declaration.
+fn read_head(
+    directory: &AuthorizedRoot,
+    name: &OsStr,
+) -> Result<(std::fs::File, FileStat, Vec<u8>), ()> {
     let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
     let fd = openat(directory.as_fd(), name, flags, Mode::empty()).map_err(|_| ())?;
     let stat = fstat(&fd).map_err(|_| ())?;
@@ -358,14 +393,7 @@ fn probe(
         .take(HEAD_BYTES as u64)
         .read_to_end(&mut head)
         .map_err(|_| ())?;
-    let size = file_size(&stat);
-    // Only a file read to its end can prove it holds no conversation turn.
-    let whole = size <= HEAD_BYTES as u64 && head.len() as u64 == size;
-    let Some(session) = checked_attribution(&head, stem, workspace, whole)? else {
-        return Ok(None);
-    };
-    let recorded = last_recorded_ms(&mut file, size);
-    Ok(Some((session, recorded, file_identity(&stat))))
+    Ok((file, stat, head))
 }
 
 // Stat field widths differ by platform: these casts are identity on Linux and
