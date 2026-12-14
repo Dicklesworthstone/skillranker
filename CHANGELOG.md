@@ -132,6 +132,13 @@
 
 ### Fixed
 
+- Calibration promotion now checks the effective managed policy across user,
+  project, and environment precedence. Masked selected values and incompatible
+  effective baselines are refused before policy or prior publication; previews
+  disclose configuration compatibility separately from statistical eligibility.
+  Project-file changes invalidate publication, retries recheck current masks,
+  and rollback preserves original user values while reporting their effective
+  result under the current overrides.
 - Hook installation and removal verify private backup paths and keep writes
   bound to the admitted directory descriptor. Unsafe ownership, permissions,
   symlink components, and absent backup roots fail before settings replacement.

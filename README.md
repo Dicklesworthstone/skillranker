@@ -1808,6 +1808,21 @@ Improvement over the default does not establish
 improvement over a different active policy. Exact retries and recovery of an
 already recorded revision remain supported.
 
+Apply resolves the seven managed ranking fields through the trusted-user,
+current workspace's `.sr/config.toml`, and captured environment layers. It
+requires both the evaluated effective baseline and a proposed effective policy
+that exactly matches the selected policy. An override that masks a selected
+change is reported by setting name and layer before policy or prior publication.
+Read-only previews expose this separately as `configuration_compatibility`;
+statistical promotion eligibility alone does not establish configuration
+compatibility. The project file is rechecked before mutation.
+
+Calibration writes the trusted-user fields. Revision receipts preserve their
+original values even when the evaluated baseline included project overrides.
+Rollback reports `managed_scope: "trusted_user"` and the resulting effective
+policy, so restoring user values does not imply that a project or environment
+override has disappeared.
+
 Repeated application preserves the original revision and backup. An unchanged
 active policy and prior snapshot make the same apply idempotent; conflicting
 scalar values or prior evidence are refused. Existing revision receipts remain

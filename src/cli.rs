@@ -2490,8 +2490,8 @@ fn tui_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<String,
 
 fn calibrate_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<String, Failure> {
     use crate::learning::{
-        LearningError, apply_calibrated_policy, rollback_managed_policy,
-        run_calibration_from_bytes, run_monitor_from_bytes,
+        LearningError, apply_calibrated_policy_with_context, preview_calibration_configuration,
+        rollback_managed_policy_with_context, run_calibration_from_bytes, run_monitor_from_bytes,
     };
     timely(clock)?;
     let map_err = |err: LearningError| -> Failure {
@@ -2529,6 +2529,7 @@ fn calibrate_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<S
     };
 
     if let Some(eval_path_str) = evaluation_file {
+        let context = calibration_apply_context(clock)?;
         let bytes = read_bounded_eval_bytes(
             eval_path_str,
             "evaluation artifact",
@@ -2536,8 +2537,19 @@ fn calibrate_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<S
         )?;
         timely(clock)?;
         let mut report = run_calibration_from_bytes(&bytes).map_err(map_err)?;
+        let configuration_compatibility = if apply {
+            json!({"compatible":true, "managed_scope":"trusted_user"})
+        } else {
+            match preview_calibration_configuration(&report, &config_path, &state_dir, &context) {
+                Ok(()) => json!({"compatible":true, "managed_scope":"trusted_user"}),
+                Err(error) => json!({
+                    "compatible":false, "managed_scope":"trusted_user", "reason":error.to_string()
+                }),
+            }
+        };
         if apply {
-            report = apply_calibrated_policy(report, &config_path, &state_dir).map_err(map_err)?;
+            report = apply_calibrated_policy_with_context(report, &config_path, &state_dir, &context)
+                .map_err(map_err)?;
             let location = match matches.get_one::<String>("dir") {
                 Some(dir) => crate::storage::LedgerLocation::Directory(PathBuf::from(dir)),
                 None => crate::storage::LedgerLocation::Platform,
@@ -2568,11 +2580,12 @@ fn calibrate_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<S
                 let _ = invocation.shutdown();
             }
         }
-        let val =
+        let mut val =
             serde_json::to_value(&report).map_err(|e| (9u8, "storage-failure", e.to_string()))?;
+        val["configuration_compatibility"] = configuration_compatibility.clone();
         if matches.get_flag("table") {
             let summary = format!(
-                "Calibration ({}): revision={} promotable={} reason={}\n  validation mean_loss: {:.4} (baseline {:.4})\n  holdout mean_loss:    {:.4} (baseline {:.4})\n",
+                "Calibration ({}): revision={} promotable={} reason={}\n  validation mean_loss: {:.4} (baseline {:.4})\n  holdout mean_loss:    {:.4} (baseline {:.4})\n  trusted-user managed configuration compatible: {}{}\n",
                 report.mode,
                 report.revision_id,
                 report.promotable,
@@ -2581,6 +2594,11 @@ fn calibrate_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<S
                 report.baseline_validation.mean_loss,
                 report.selected_holdout.mean_loss,
                 report.baseline_holdout.mean_loss,
+                configuration_compatibility["compatible"],
+                configuration_compatibility["reason"]
+                    .as_str()
+                    .map(|reason| format!(" ({reason})"))
+                    .unwrap_or_default(),
             );
             return Ok(crate::output::table::sanitize_terminal_text(&summary));
         }
@@ -2588,14 +2606,33 @@ fn calibrate_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<S
     }
 
     if let Some(rev_id) = rollback_rev {
-        let report =
-            rollback_managed_policy(rev_id, apply, &config_path, &state_dir).map_err(map_err)?;
+        let context = calibration_apply_context(clock)?;
+        let report = rollback_managed_policy_with_context(
+            rev_id,
+            apply,
+            &config_path,
+            &state_dir,
+            &context,
+        )
+        .map_err(map_err)?;
         let val =
             serde_json::to_value(&report).map_err(|e| (9u8, "storage-failure", e.to_string()))?;
         if matches.get_flag("table") {
             let summary = format!(
-                "Policy rollback ({}): revision={} applied={}\n",
-                report.mode, report.revision_id, report.applied
+                "Policy rollback ({}): revision={} applied={} managed_scope={}\n  restored user policy: {}\n  effective restored policy: {}{}\n",
+                report.mode,
+                report.revision_id,
+                report.applied,
+                report.managed_scope,
+                calibration_policy_summary(&report.restored_policy),
+                report.restored_effective_policy
+                    .as_ref()
+                    .map(calibration_policy_summary)
+                    .unwrap_or_else(|| "unresolved".to_owned()),
+                report.effective_configuration_error
+                    .as_deref()
+                    .map(|error| format!(" ({error})"))
+                    .unwrap_or_default(),
             );
             return Ok(crate::output::table::sanitize_terminal_text(&summary));
         }
@@ -2626,6 +2663,28 @@ fn calibrate_command(clock: &EntryClock, matches: &clap::ArgMatches) -> Result<S
     }
 
     unreachable!()
+}
+
+fn calibration_apply_context(
+    clock: &EntryClock,
+) -> Result<crate::learning::CalibrationApplyContext, Failure> {
+    let context = crate::learning::CalibrationApplyContext::from_process();
+    let workspace = std::env::current_dir().map_err(|_| invalid("Workspace is unavailable"))?;
+    let (project, digest) = read_config_snapshot(
+        clock,
+        &workspace,
+        Path::new(".sr/config.toml"),
+        "project",
+    )?;
+    Ok(context.with_project(workspace, project, digest))
+}
+
+fn calibration_policy_summary(policy: &crate::learning::ManagedRankingPolicy) -> String {
+    format!(
+        "gate={} fits={} top={} shortlist={} w_fit={} w_prior={} w_phase={}",
+        policy.gate_threshold, policy.fit_threshold, policy.top_k, policy.shortlist_m,
+        policy.w_fit, policy.w_prior, policy.w_phase,
+    )
 }
 
 /// `sr budget`: inspect, preview or configure the trusted shared allowance.
@@ -7480,15 +7539,24 @@ fn read_config(
     path: &Path,
     layer: &str,
 ) -> Result<Vec<(String, RawValue)>, Failure> {
+    read_config_snapshot(clock, root, path, layer).map(|(entries, _)| entries)
+}
+
+fn read_config_snapshot(
+    clock: &EntryClock,
+    root: &Path,
+    path: &Path,
+    layer: &str,
+) -> Result<(Vec<(String, RawValue)>, Option<crate::identity::ContentHash>), Failure> {
     timely(clock)?;
     let authorized = match AuthorizedRoot::open_absolute(root) {
         Ok(root) => root,
-        Err(ReadError::NotFound) => return Ok(Vec::new()),
+        Err(ReadError::NotFound) => return Ok((Vec::new(), None)),
         Err(_) => return Err(invalid(format!("{layer}: configuration root unavailable"))),
     };
     let bytes = match AuthorizedRoots::single(authorized).read_bounded(0, path, CONFIG_FILE_BYTES) {
         Ok(bytes) => bytes,
-        Err(ReadError::NotFound) => return Ok(Vec::new()),
+        Err(ReadError::NotFound) => return Ok((Vec::new(), None)),
         Err(_) => {
             return Err(invalid(format!(
                 "{layer}: configuration must be a bounded authorized regular file"
@@ -7501,7 +7569,10 @@ fn read_config(
     let entries = decode_config(text)
         .map_err(|_| invalid(format!("{layer}: malformed or excessive configuration")))?;
     timely(clock)?;
-    Ok(entries)
+    Ok((
+        entries,
+        Some(crate::identity::ContentHash::from_bytes(bytes.bytes())),
+    ))
 }
 
 fn decode_config(text: &str) -> Result<Vec<(String, RawValue)>, ()> {

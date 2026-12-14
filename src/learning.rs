@@ -23,6 +23,9 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 
+mod apply_context;
+pub(crate) use apply_context::CalibrationApplyContext;
+
 fn strict_json(text: &str) -> Result<Value, LearningError> {
     parse_bounded_json(text.as_bytes(), EVALUATION_DATASET_DEPTH.max())
         .map_err(|e| LearningError::MalformedInput(e.to_string()))
@@ -2318,9 +2321,25 @@ fn require_active_inference(
 }
 
 pub fn apply_calibrated_policy(
+    report: CalibrationReport,
+    config_path: &Path,
+    state_dir: &Path,
+) -> Result<CalibrationReport, LearningError> {
+    apply_calibrated_policy_with_context(
+        report,
+        config_path,
+        state_dir,
+        &CalibrationApplyContext::from_process(),
+    )
+}
+
+/// Apply to trusted user configuration only after proving the selected policy
+/// will survive the captured project and environment precedence.
+pub(crate) fn apply_calibrated_policy_with_context(
     mut report: CalibrationReport,
     config_path: &Path,
     state_dir: &Path,
+    context: &CalibrationApplyContext,
 ) -> Result<CalibrationReport, LearningError> {
     if !report.promotable {
         return Err(LearningError::NotPromotable(report.promotion_reason));
@@ -2362,13 +2381,6 @@ pub fn apply_calibrated_policy(
     } else {
         None
     };
-    // These are the only environment settings represented in the artifact's
-    // inference identity. Keep a single snapshot through the locked mutation;
-    // neither a requested alias nor an environment override proves a response.
-    let routing_environment = ["SR_PROVIDER", "SR_MODEL"]
-        .into_iter()
-        .filter_map(|name| std::env::var_os(name).map(|value| (name.into(), value)))
-        .collect();
     let _lock = PolicyMutationLock::acquire(config_path)?;
     // Check if an active sequential monitor has alarmed or been invalidated.
     let monitor_path = state_dir.join("monitor_state.json");
@@ -2382,10 +2394,16 @@ pub fn apply_calibrated_policy(
     let base_text = read_configuration_text(config_path)?;
     let base_digest = crate::identity::ContentHash::from_bytes(base_text.as_bytes());
     let (root_table, current_policy) = parse_managed_policy_from_toml(&base_text)?;
-    require_active_inference(&root_table, routing_environment, inference_identity)?;
+    require_active_inference(
+        &root_table,
+        context.routing_environment(),
+        inference_identity,
+    )?;
+    context.require_project_unchanged()?;
+    context.require_selected(&report.selected_policy)?;
+    let effective_current_policy = context.effective_policy(&current_policy)?;
     let current_prior_snapshot =
         load_active_prior_snapshot(state_dir)?.map(|snap| snap.to_serialized());
-    ensure_private_dir(state_dir)?;
     if let Some(record) = read_policy_revision(&report.revision_id, state_dir)? {
         if record.inference_identity.as_ref() != Some(inference_identity) {
             return Err(LearningError::PolicyConflict(
@@ -2402,9 +2420,17 @@ pub fn apply_calibrated_policy(
                 "revision identifier already records different policy or prior evidence".into(),
             ));
         }
+        if effective_current_policy != report.baseline_policy
+            && effective_current_policy != report.selected_policy
+        {
+            return Err(LearningError::PolicyConflict(
+                "active effective policy differs from this revision's evaluated baseline and selected policy; current overrides cannot authorize its recovery".into(),
+            ));
+        }
         if current_policy == record.applied_policy
             && current_prior_snapshot == recorded_applied_prior
         {
+            context.require_project_unchanged()?;
             report.mode = "applied".to_owned();
             report.applied = true;
             return Ok(report);
@@ -2424,13 +2450,8 @@ pub fn apply_calibrated_policy(
         // A calibration only establishes improvement over the policy it
         // evaluated. Do not replace a different active policy on that claim.
         // Existing receipts above still permit their exact retry/recovery states.
-        if current_policy != report.baseline_policy {
-            return Err(LearningError::PolicyConflict(
-                "active managed policy differs from the evaluated baseline; this report does not establish improvement over the active policy"
-                    .into(),
-            ));
-        }
-        if policy_prior_digest(&current_policy, current_prior_snapshot.as_ref())?
+        context.require_baseline(&current_policy, &report.baseline_policy)?;
+        if policy_prior_digest(&effective_current_policy, current_prior_snapshot.as_ref())?
             != report.baseline_prior_digest
         {
             return Err(LearningError::PolicyConflict(
@@ -2457,6 +2478,8 @@ pub fn apply_calibrated_policy(
             });
         }
         let revisions_dir = state_dir.join("policy-revisions");
+        context.require_project_unchanged()?;
+        ensure_private_dir(state_dir)?;
         ensure_private_dir(&revisions_dir)?;
         publish_revision_backup(
             &revisions_dir.join(format!("{}.bak.toml", report.revision_id)),
@@ -2471,6 +2494,7 @@ pub fn apply_calibrated_policy(
     // Check configuration conflicts before changing active priors. These are
     // separate file replacements, not a cross-file atomic transaction. The
     // immutable receipt permits retry or rollback of their known endpoints.
+    context.require_project_unchanged()?;
     write_managed_policy_to_toml(
         config_path,
         root_table,
@@ -2483,6 +2507,31 @@ pub fn apply_calibrated_policy(
     Ok(report)
 }
 
+/// Read-only managed-configuration compatibility, separate from statistical
+/// promotion and monitor/prior checks. Exact recorded retries may be selected.
+pub(crate) fn preview_calibration_configuration(
+    report: &CalibrationReport,
+    config_path: &Path,
+    state_dir: &Path,
+    context: &CalibrationApplyContext,
+) -> Result<(), LearningError> {
+    let (root, user) = read_managed_policy_from_toml(config_path)?;
+    context.require_project_unchanged()?;
+    context.require_selected(&report.selected_policy)?;
+    if let Some(identity) = &report.inference_identity {
+        require_active_inference(&root, context.routing_environment(), identity)?;
+    }
+    if let Some(record) = read_policy_revision(&report.revision_id, state_dir)?
+        && record.evaluation_digest == report.evaluation_digest
+        && record.applied_policy == report.selected_policy
+        && record.inference_identity == report.inference_identity
+        && user == record.applied_policy
+    {
+        return Ok(());
+    }
+    context.require_baseline(&user, &report.baseline_policy)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PolicyRollbackReport {
     pub schema: String,
@@ -2491,6 +2540,14 @@ pub struct PolicyRollbackReport {
     pub revision_id: String,
     pub current_policy: ManagedRankingPolicy,
     pub restored_policy: ManagedRankingPolicy,
+    #[serde(default)]
+    pub managed_scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_effective_policy: Option<ManagedRankingPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_effective_policy: Option<ManagedRankingPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_configuration_error: Option<String>,
     pub preserved_unrelated_sections: Vec<String>,
 }
 
@@ -2499,6 +2556,22 @@ pub fn rollback_managed_policy(
     apply: bool,
     config_path: &Path,
     state_dir: &Path,
+) -> Result<PolicyRollbackReport, LearningError> {
+    rollback_managed_policy_with_context(
+        revision_id,
+        apply,
+        config_path,
+        state_dir,
+        &CalibrationApplyContext::from_process(),
+    )
+}
+
+pub(crate) fn rollback_managed_policy_with_context(
+    revision_id: &str,
+    apply: bool,
+    config_path: &Path,
+    state_dir: &Path,
+    context: &CalibrationApplyContext,
 ) -> Result<PolicyRollbackReport, LearningError> {
     validate_revision_id(revision_id)?;
     // Preview remains read-only, including when no lock file exists yet.
@@ -2533,7 +2606,19 @@ pub fn rollback_managed_policy(
         .cloned()
         .collect();
 
+    // Restore the recorded user values and priors. Current overrides remain
+    // under their owners' control and can produce a different effective policy.
+    // Invalid overrides do not prevent recovery of the original user values.
+    context.require_project_unchanged()?;
+    let current_effective_policy = context.effective_policy(&current_policy).ok();
+    let (restored_effective_policy, effective_configuration_error) =
+        match context.effective_policy(&record.previous_policy) {
+            Ok(policy) => (Some(policy), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+
     if apply {
+        context.require_project_unchanged()?;
         write_managed_policy_to_toml(
             config_path,
             root_table,
@@ -2554,6 +2639,10 @@ pub fn rollback_managed_policy(
         revision_id: revision_id.to_owned(),
         current_policy,
         restored_policy: record.previous_policy,
+        managed_scope: "trusted_user".to_owned(),
+        current_effective_policy,
+        restored_effective_policy,
+        effective_configuration_error,
         preserved_unrelated_sections,
     })
 }
