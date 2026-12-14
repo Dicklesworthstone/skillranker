@@ -43,6 +43,64 @@ fn inline_call(event: &NormalizedEvent) -> bool {
             .is_some_and(|tool| tool.arguments.is_some() && tool.result.is_some())
 }
 
+/// Combined receipts participate in the same call-identity checks as separate
+/// invocations/results. Preserve uncertainty in provider context before any
+/// inline normalization or removal of the current user-turn barrier.
+fn mark_ambiguous_inline_calls(events: &mut [NormalizedEvent]) {
+    if !events.iter().any(inline_call) {
+        return;
+    }
+
+    // Association needs presence, identity and status, not private bodies.
+    // Temporary positions also support normalized records without event IDs;
+    // they never replace the source identities or leave this projection.
+    let mut positions = BTreeMap::new();
+    let association_events: Vec<_> = events
+        .iter()
+        .enumerate()
+        .map(|(index, event)| {
+            let id = crate::identity::EventId::new(format!("provider-tool-{index}"))
+                .expect("bounded local event position");
+            positions.insert(id.clone(), index);
+            NormalizedEvent {
+                event_id: Some(id),
+                parent_id: None,
+                turn_id: event.turn_id.clone(),
+                agent_id: event.agent_id.clone(),
+                branch_id: event.branch_id.clone(),
+                role: event.role,
+                kind: event.kind,
+                timestamp_unix_ms: None,
+                text: PrivateText::default(),
+                tool: event.tool.as_ref().map(|tool| crate::context::ToolEvent {
+                    call_id: tool.call_id.clone(),
+                    name: tool.name.clone(),
+                    status: tool.status,
+                    arguments: tool.arguments.as_ref().map(|_| PrivateText::default()),
+                    result: tool.result.as_ref().map(|_| PrivateText::default()),
+                }),
+            }
+        })
+        .collect();
+    for call in crate::context::tool::associate_tool_events(&association_events, 0) {
+        if call.status != ToolStatus::Unknown {
+            continue;
+        }
+        // Downgrade both sides, including any dedicated record involved in
+        // the conflict. Diagnostic text remains available with unknown status.
+        for id in [call.invocation_event_id, call.result_event_id]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(index) = positions.get(&id)
+                && let Some(tool) = &mut events[*index].tool
+            {
+                tool.status = ToolStatus::Unknown;
+            }
+        }
+    }
+}
+
 /// Resolve a tool reference on the selected lineage. Later leaf activity,
 /// another task's result, or an older success must never substitute for the
 /// result immediately preceding the referring user instruction. Without
@@ -316,6 +374,7 @@ fn project_with_branch(
     let (mut events, incomplete) =
         super::anchor::history::select_for_tool_association(context, leaf, branch)
             .map_err(|reason| RenderContextError::UnsupportedContext(reason.to_owned()))?;
+    mark_ambiguous_inline_calls(&mut events);
     // A selected native leaf can include later assistant actions. Keep their
     // history, but a user's "above" refers only to events preceding the turn.
     let request_position = context.current_request.event_id.as_ref().and_then(|id| {

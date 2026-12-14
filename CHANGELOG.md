@@ -114,6 +114,11 @@
 
 ### Fixed
 
+- Legacy combined tool messages retain validated diagnostics through overflow
+  retrieval. Conflicting call IDs now carry unknown status into provider context,
+  including mixed legacy and dedicated records, while raw message copies remain
+  excluded from tool disclosure. Regression coverage checks the actual production
+  and evaluation request as well as privacy, excerpts, and scope isolation.
 - Ranking reads cached wide and rerank responses from one SQLite snapshot,
   avoiding unnecessary provider refreshes after unrelated session or lease writes.
   Cached pairs must agree on requested and returned model identities as well as

@@ -310,6 +310,21 @@ fn legacy_inline_diagnostics_reach_production_and_evaluation_candidate_admission
                     .values()
                     .any(|text| text.contains("heapbufferuseafterfree"))
             );
+            let request: Value = serde_json::from_slice(&requests[0].to_json().unwrap()).unwrap();
+            assert!(
+                request["state"]["recent_messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|message| {
+                        message["tool"] == "Bash"
+                            && message["status"] == "failed"
+                            && message["summary"]
+                                .as_str()
+                                .is_some_and(|text| text.contains("heapbufferuseafterfree"))
+                    }),
+                "Jev must receive the diagnostic that admitted its candidate"
+            );
             if evaluation {
                 assert!(evidence.quill_ranked);
                 assert_eq!(evidence.lexical.as_ref().unwrap().len(), 1);

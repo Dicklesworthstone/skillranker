@@ -78,6 +78,33 @@ and successful same-turn or exact-ID pairs. This changes only the diagnostic
 input supplied to the existing Quill policy; it adds no provider requests or
 tool execution.
 
+## Legacy combined tool records
+
+A legacy message carries a combined invocation and result only when its role is
+assistant or tool and both structured fields are present. User and system payloads,
+or messages with only one half, cannot create executed-tool evidence. Retrieval
+normalizes this validated shape before removing private arguments, so its result
+can still enter the existing association and diagnostic checks.
+
+The provider projection sends accepted combined records through the dedicated
+tool renderer. The structured result is authoritative; raw message text is
+discarded because some producers duplicate arguments and output there. It cannot
+bypass argument allowlisting, full-field redaction, result excerpts, `--no-tools`,
+or minimal disclosure, even when the raw text differs from the structured body.
+
+When combined records are present, their selected history also passes through the
+existing call-association checks before current-turn and compaction projection.
+This pass uses identity, status, and field-presence markers without copying private
+argument or result bodies. Conflicting calls receive `unknown` status, including
+dedicated records involved in the same conflict. Original event identities and
+local load evidence remain untouched.
+
+`tests/render_legacy_tools.rs` covers raw copies, bounded Unicode and redaction,
+disclosure restrictions, essential references, scope isolation, and successful
+versus ambiguous call identities. `tests/rank_error_retrieval.rs` checks that
+production and evaluation requests contain the diagnostic that admitted an
+overflow candidate, while reduced disclosure makes no such request.
+
 ## Session evidence is also provider input
 
 Both rendering APIs prepare a separate, bounded provider view of session state.
