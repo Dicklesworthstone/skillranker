@@ -1778,7 +1778,14 @@ replace the entire configuration with an old file.
 
 A new policy can be applied only while the active managed policy matches the
 baseline evaluated by its report, including the exact prior digest for a learned
-baseline. Improvement over the default does not establish
+baseline. The report must also retain its provider, requested model, and observed
+wide and rerank model identifiers. Apply checks the provider and requested model
+against the active user configuration and `SR_PROVIDER` / `SR_MODEL` overrides.
+Missing or partial inference evidence leaves a descriptive preview with
+`promotable: false`; a different active provider or model requires compatible
+evaluation evidence before installation. Revision receipts preserve this binding
+and recheck it on retries. Older receipts remain available for rollback.
+Improvement over the default does not establish
 improvement over a different active policy. Exact retries and recovery of an
 already recorded revision remain supported.
 

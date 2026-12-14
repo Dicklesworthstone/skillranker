@@ -10,6 +10,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static STORE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Explicit synthetic inference provenance for numeric calibration fixtures.
+/// These identifiers are test evidence, never a live-provider qualification.
+#[allow(dead_code)]
+pub fn calibration_inference_identity() -> skillranker::learning::CalibrationInferenceIdentity {
+    skillranker::learning::CalibrationInferenceIdentity {
+        provider: "typesafe".into(),
+        requested_model: "jev-latest".into(),
+        returned_models: std::collections::BTreeMap::from([
+            ("wide".into(), "fixture-wide-model".into()),
+            ("rerank".into(), "fixture-rerank-model".into()),
+        ]),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn base_store_root() -> &'static std::path::Path {
     use nix::sys::statfs::{TMPFS_MAGIC, statfs};

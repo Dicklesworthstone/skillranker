@@ -51,6 +51,7 @@ fn artifact(
     }
     json!({
         "schema_version":3, "policy_version":CURRENT_PRIOR_POLICY_VERSION,
+        "inference_identity":support::calibration_inference_identity(),
         "baseline_policy":baseline, "candidate_policies":[candidate], "cases":cases
     })
 }

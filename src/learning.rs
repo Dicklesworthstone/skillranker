@@ -723,7 +723,7 @@ impl CalibrationInferenceIdentity {
         Ok(())
     }
 
-    /// Monitor-backed promotion needs model observations from both stages.
+    /// Policy promotion needs model observations from both stages.
     /// A partial capture remains useful evidence without completing this claim.
     pub fn is_complete(&self) -> bool {
         self.returned_models.contains_key("wide") && self.returned_models.contains_key("rerank")
@@ -755,7 +755,7 @@ pub struct CalibrationArtifact {
     pub schema_version: u32,
     pub policy_version: String,
     /// Older numeric artifacts remain replayable without model provenance,
-    /// but cannot establish compatibility with a bound prospective monitor.
+    /// but cannot establish which active inference route can use the policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference_identity: Option<CalibrationInferenceIdentity>,
     /// Schema v3 freezes the policy being replaced instead of implicitly
@@ -1692,13 +1692,19 @@ fn calibrate_validated(
     let holdout_better = selected_holdout.mean_loss + 1e-12 < baseline_holdout.mean_loss
         || ((selected_holdout.mean_loss - baseline_holdout.mean_loss).abs() <= 1e-12
             && selected_holdout.operational_failures < baseline_holdout.operational_failures);
-    let promotable = changed_from_baseline && holdout_better;
+    let inference_established = artifact
+        .inference_identity
+        .as_ref()
+        .is_some_and(CalibrationInferenceIdentity::is_complete);
+    let promotable = changed_from_baseline && holdout_better && inference_established;
     let promotion_reason = if !changed_from_baseline {
         "baseline_retained_on_validation".to_owned()
-    } else if holdout_better {
-        "held_out_loss_improved_over_baseline".to_owned()
-    } else {
+    } else if !holdout_better {
         "held_out_benefit_not_demonstrated".to_owned()
+    } else if !inference_established {
+        "inference_identity_not_established".to_owned()
+    } else {
+        "held_out_loss_improved_over_baseline".to_owned()
     };
 
     let evaluation_digest = blake3::hash(bytes).to_hex().to_string();
@@ -1741,6 +1747,10 @@ pub struct PolicyRevisionRecord {
     pub schema_version: u32,
     pub revision_id: String,
     pub evaluation_digest: String,
+    /// The inference evidence under which this policy was promoted. Historical
+    /// unbound receipts remain rollbackable but cannot authorize reapplication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_identity: Option<CalibrationInferenceIdentity>,
     pub previous_policy: ManagedRankingPolicy,
     pub applied_policy: ManagedRankingPolicy,
     pub expected_managed_digest: String,
@@ -1842,6 +1852,14 @@ fn read_policy_revision(
     }
     record.previous_policy.validate()?;
     record.applied_policy.validate()?;
+    if let Some(identity) = &record.inference_identity {
+        identity.validate()?;
+        if !identity.is_complete() {
+            return Err(LearningError::IncompatibleRevision(
+                "recorded revision has incomplete inference evidence".into(),
+            ));
+        }
+    }
     if record.applied_policy.digest() != record.expected_managed_digest
         && record.applied_policy.legacy_digest() != record.expected_managed_digest
     {
@@ -2251,6 +2269,54 @@ fn write_managed_policy_to_toml(
     write_private_atomic(config_path, rendered.as_bytes())
 }
 
+/// Resolve only the routing fields represented in calibration evidence. The
+/// normal configuration resolver supplies provider-specific defaults, enforces
+/// types and model constraints, and applies the frozen environment precedence.
+/// Credentials, network consent, and unrelated configuration are not read here.
+fn require_active_inference(
+    root: &toml::Table,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    identity: &CalibrationInferenceIdentity,
+) -> Result<(), LearningError> {
+    use crate::config::{ConfigSources, RawValue, ResolvedConfig};
+
+    let invalid = || {
+        LearningError::PolicyConflict(
+            "active provider configuration is invalid; policy promotion requires a valid provider and requested model".into(),
+        )
+    };
+    let mut sources = ConfigSources {
+        environment,
+        ..ConfigSources::default()
+    };
+    if let Some(provider) = root.get("provider") {
+        let provider = provider.as_table().ok_or_else(invalid)?;
+        if provider.is_empty()
+            || provider
+                .keys()
+                .any(|key| !matches!(key.as_str(), "kind" | "model"))
+        {
+            return Err(invalid());
+        }
+        for (key, value) in provider {
+            let value = value.as_str().ok_or_else(invalid)?;
+            sources.trusted_user.push((
+                format!("provider.{key}"),
+                RawValue::String(value.to_owned()),
+            ));
+        }
+    }
+    let active = ResolvedConfig::resolve(sources, 0).map_err(|_| invalid())?;
+    if active.effective().provider().as_str() != identity.provider
+        || active.effective().active_model() != identity.requested_model
+    {
+        return Err(LearningError::PolicyConflict(
+            "active inference provider or requested model differs from the evaluated inference identity; collect compatible evidence before applying this policy".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn apply_calibrated_policy(
     mut report: CalibrationReport,
     config_path: &Path,
@@ -2262,8 +2328,16 @@ pub fn apply_calibrated_policy(
     validate_revision_id(&report.revision_id)?;
     report.baseline_policy.validate()?;
     report.selected_policy.validate()?;
-    if let Some(identity) = &report.inference_identity {
-        identity.validate()?;
+    let inference_identity = report.inference_identity.as_ref().ok_or_else(|| {
+        LearningError::NotPromotable(
+            "inference identity is missing; preview remains available, but promotion requires observed provider and model evidence".into(),
+        )
+    })?;
+    inference_identity.validate()?;
+    if !inference_identity.is_complete() {
+        return Err(LearningError::NotPromotable(
+            "inference identity is incomplete; promotion requires observed wide and rerank model identifiers".into(),
+        ));
     }
     // Recompute from the actual supplied binding, as with learned-prior
     // digests below. A report's display digest cannot hide changed evidence.
@@ -2288,6 +2362,13 @@ pub fn apply_calibrated_policy(
     } else {
         None
     };
+    // These are the only environment settings represented in the artifact's
+    // inference identity. Keep a single snapshot through the locked mutation;
+    // neither a requested alias nor an environment override proves a response.
+    let routing_environment = ["SR_PROVIDER", "SR_MODEL"]
+        .into_iter()
+        .filter_map(|name| std::env::var_os(name).map(|value| (name.into(), value)))
+        .collect();
     let _lock = PolicyMutationLock::acquire(config_path)?;
     // Check if an active sequential monitor has alarmed or been invalidated.
     let monitor_path = state_dir.join("monitor_state.json");
@@ -2301,10 +2382,16 @@ pub fn apply_calibrated_policy(
     let base_text = read_configuration_text(config_path)?;
     let base_digest = crate::identity::ContentHash::from_bytes(base_text.as_bytes());
     let (root_table, current_policy) = parse_managed_policy_from_toml(&base_text)?;
+    require_active_inference(&root_table, routing_environment, inference_identity)?;
     let current_prior_snapshot =
         load_active_prior_snapshot(state_dir)?.map(|snap| snap.to_serialized());
     ensure_private_dir(state_dir)?;
     if let Some(record) = read_policy_revision(&report.revision_id, state_dir)? {
+        if record.inference_identity.as_ref() != Some(inference_identity) {
+            return Err(LearningError::PolicyConflict(
+                "recorded revision has missing or different inference evidence; it remains available for rollback but cannot authorize this policy reapplication".into(),
+            ));
+        }
         let recorded_applied_prior = applied_revision_prior(&record)?;
         let previous_prior = canonical_prior_snapshot(record.previous_prior_snapshot.as_ref())?;
         if record.evaluation_digest != report.evaluation_digest
@@ -2354,6 +2441,7 @@ pub fn apply_calibrated_policy(
             schema_version: POLICY_REVISION_SCHEMA_VERSION,
             revision_id: report.revision_id.clone(),
             evaluation_digest: report.evaluation_digest.clone(),
+            inference_identity: Some(inference_identity.clone()),
             previous_policy: current_policy,
             applied_policy: report.selected_policy.clone(),
             expected_managed_digest: report.selected_policy.digest(),

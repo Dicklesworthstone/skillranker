@@ -50,6 +50,7 @@ fn artifact() -> Value {
     json!({
         "schema_version": 1,
         "policy_version": CURRENT_PRIOR_POLICY_VERSION,
+        "inference_identity":support::calibration_inference_identity(),
         "min_split_cases": 3,
         "training_judgments": [],
         "candidate_policies": [candidate],

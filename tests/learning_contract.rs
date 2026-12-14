@@ -156,7 +156,7 @@ fn sample_calibration_artifact() -> CalibrationArtifact {
     CalibrationArtifact {
         schema_version: 2,
         policy_version: CURRENT_PRIOR_POLICY_VERSION.into(),
-        inference_identity: None,
+        inference_identity: Some(support::calibration_inference_identity()),
         baseline_policy: None,
         baseline_prior_snapshot: None,
         min_split_cases: 3,

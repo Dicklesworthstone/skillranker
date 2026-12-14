@@ -39,6 +39,7 @@ fn artifact(schema: u32) -> Value {
     }
     let mut value = json!({
         "schema_version":schema, "policy_version":CURRENT_PRIOR_POLICY_VERSION,
+        "inference_identity":support::calibration_inference_identity(),
         "min_split_cases":3,
         "candidate_policies":[ManagedRankingPolicy {
             gate_threshold:0.35, ..ManagedRankingPolicy::BASELINE

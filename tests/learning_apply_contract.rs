@@ -5,7 +5,7 @@
 
 mod support;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use skillranker::learning::{
     CURRENT_PRIOR_POLICY_VERSION, CalibrationReport, LearningError, ManagedRankingPolicy,
     PolicyRevisionRecord, PooledPriorCell, PriorSnapshot, SerializedPriorSnapshot,
@@ -15,11 +15,12 @@ use skillranker::learning::{
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 const ORIGINAL: &str =
     "# Original user configuration\n[network]\nenabled = false\n[hook]\nmode = \"shadow\"\n";
 
-fn report() -> CalibrationReport {
+fn artifact() -> Value {
     let mut cases = Vec::new();
     for (split, timestamp) in [("training", 100), ("validation", 200), ("holdout", 300)] {
         for (name, gate, acceptable, near_miss) in [
@@ -70,7 +71,7 @@ fn report() -> CalibrationReport {
         w_prior: 0.5,
         ..ManagedRankingPolicy::BASELINE
     };
-    let value = json!({
+    json!({
         "schema_version":2, "policy_version":CURRENT_PRIOR_POLICY_VERSION,
         "inference_identity": {
             "provider":"typesafe", "requested_model":"jev-latest",
@@ -79,8 +80,11 @@ fn report() -> CalibrationReport {
         "min_split_cases":3, "training_judgments":judgments,
         "training_case_bindings":bindings,
         "candidate_policies":[selected], "cases":cases
-    });
-    let report = run_calibration_from_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();
+    })
+}
+
+fn report() -> CalibrationReport {
+    let report = run_calibration_from_bytes(&serde_json::to_vec(&artifact()).unwrap()).unwrap();
     assert!(report.promotable);
     report
 }
@@ -110,11 +114,15 @@ struct Home {
 impl Home {
     fn new(label: &str) -> Self {
         let root = support::private_store_dir(label);
-        for directory in [root.join("config"), root.join("state")] {
+        for directory in [
+            root.join("config"),
+            root.join("config/sr"),
+            root.join("state"),
+        ] {
             fs::DirBuilder::new().mode(0o700).create(directory).unwrap();
         }
         let home = Self {
-            config: root.join("config/config.toml"),
+            config: root.join("config/sr/config.toml"),
             state: root.join("state"),
             root,
         };
@@ -138,6 +146,29 @@ impl Home {
         load_active_prior_snapshot(&self.state)
             .unwrap()
             .map(|snapshot| snapshot.to_serialized())
+    }
+
+    fn calibrate(&self, artifact: &Value, environment: &[(&str, &str)], apply: bool) -> Output {
+        let evaluation = self.root.join("calibration.json");
+        private_write(&evaluation, &serde_json::to_vec(artifact).unwrap());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sr"));
+        command
+            .env_clear()
+            .env("HOME", &self.root)
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .current_dir(&self.root)
+            .args(["calibrate", "--evaluation"])
+            .arg(&evaluation)
+            .arg("--dir")
+            .arg(&self.state)
+            .arg("--json");
+        for (key, value) in environment {
+            command.env(key, value);
+        }
+        if apply {
+            command.arg("--apply");
+        }
+        command.output().unwrap()
     }
 }
 
@@ -179,6 +210,282 @@ fn legacy_digest(policy: &ManagedRankingPolicy) -> String {
         policy.shortlist_m
     );
     blake3::hash(text.as_bytes()).to_hex().to_string()
+}
+
+#[test]
+fn missing_or_partial_inference_stays_descriptive_and_cannot_apply_without_a_monitor() {
+    for scenario in ["missing", "no-replies", "wide-only", "rerank-only"] {
+        let home = Home::new(&format!("learning-unbound-inference-{scenario}"));
+        let mut value = artifact();
+        match scenario {
+            "missing" => {
+                value.as_object_mut().unwrap().remove("inference_identity");
+            }
+            "no-replies" => value["inference_identity"]["returned_models"] = json!({}),
+            "wide-only" => {
+                value["inference_identity"]["returned_models"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("rerank");
+            }
+            "rerank-only" => {
+                value["inference_identity"]["returned_models"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("wide");
+            }
+            _ => unreachable!(),
+        }
+        let mut evaluated =
+            run_calibration_from_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(evaluated.selected_holdout.mean_loss < evaluated.baseline_holdout.mean_loss);
+        assert!(!evaluated.promotable);
+        assert_eq!(
+            evaluated.promotion_reason,
+            "inference_identity_not_established"
+        );
+        // The effectful API validates actual evidence, not a mutable display flag.
+        evaluated.promotable = true;
+        assert!(matches!(
+            apply_calibrated_policy(evaluated.clone(), &home.config, &home.state),
+            Err(LearningError::NotPromotable(_))
+        ));
+        let preview = home.calibrate(&value, &[], false);
+        assert!(preview.status.success());
+        let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
+        assert_eq!(preview["promotable"], false);
+        let attempted = home.calibrate(&value, &[], true);
+        assert_eq!(attempted.status.code(), Some(2));
+        assert_eq!(fs::read_to_string(&home.config).unwrap(), ORIGINAL);
+        assert!(!home.state.join("policy-revisions").exists());
+        assert!(home.active().is_none());
+    }
+}
+
+#[test]
+fn promotion_resolves_provider_defaults_and_records_the_matching_inference_identity() {
+    for (name, provider, model, configuration) in [
+        ("built-in", "typesafe", "jev-latest", "".to_owned()),
+        (
+            "explicit-typesafe",
+            "typesafe",
+            "jev-latest",
+            "[provider]\nkind = \"typesafe\"\nmodel = \"jev-latest\"\n".to_owned(),
+        ),
+        (
+            "custom-model",
+            "typesafe",
+            "jev-evaluated-model",
+            "[provider]\nmodel = \"jev-evaluated-model\"\n".to_owned(),
+        ),
+        (
+            "cloudflare-default",
+            "cloudflare",
+            skillranker::config::DEFAULT_CLOUDFLARE_MODEL,
+            "[provider]\nkind = \"cloudflare\"\n".to_owned(),
+        ),
+    ] {
+        let home = Home::new(&format!("learning-route-matching-{name}"));
+        private_write(
+            &home.config,
+            format!("{ORIGINAL}{configuration}").as_bytes(),
+        );
+        let mut value = artifact();
+        value["inference_identity"]["provider"] = json!(provider);
+        value["inference_identity"]["requested_model"] = json!(model);
+        let evaluated = run_calibration_from_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let applied =
+            apply_calibrated_policy(evaluated.clone(), &home.config, &home.state).unwrap();
+        assert!(applied.applied);
+        assert_eq!(applied.inference_identity, evaluated.inference_identity);
+        assert_eq!(
+            read_managed_policy_from_toml(&home.config).unwrap().1,
+            evaluated.selected_policy
+        );
+        let receipt: PolicyRevisionRecord =
+            serde_json::from_slice(&fs::read(home.revision(&evaluated)).unwrap()).unwrap();
+        assert_eq!(receipt.inference_identity, evaluated.inference_identity);
+        let retained = fs::read(home.revision(&evaluated)).unwrap();
+        assert!(
+            apply_calibrated_policy(evaluated.clone(), &home.config, &home.state)
+                .unwrap()
+                .applied
+        );
+        assert_eq!(fs::read(home.revision(&evaluated)).unwrap(), retained);
+    }
+}
+
+#[test]
+fn conflicting_or_invalid_active_inference_never_publishes_a_policy_or_prior() {
+    for configuration in [
+        "[provider]\nkind = \"cloudflare\"\n",
+        "[provider]\nmodel = \"different-private-model\"\n",
+        "[provider]\nkind = false\n",
+        "[provider]\nkind = \"PRIVATE-INVALID-PROVIDER\"\n",
+        "[provider]\nmodel = 3\n",
+        "[provider]\nmode = \"PRIVATE-MISSPELLED-MODEL\"\n",
+        "[provider]\nkind = \"cloudflare\"\nmodel = \"jev-latest\"\n",
+    ] {
+        let home = Home::new("learning-route-conflict");
+        let evaluated = report();
+        let original = format!("{ORIGINAL}{configuration}");
+        private_write(&home.config, original.as_bytes());
+        save_active_prior_snapshot(&home.state, &prior("retained-history")).unwrap();
+        let prior_bytes = fs::read(home.state.join("prior_snapshot.json")).unwrap();
+        let error =
+            apply_calibrated_policy(evaluated.clone(), &home.config, &home.state).unwrap_err();
+        assert!(matches!(error, LearningError::PolicyConflict(_)), "{error}");
+        assert!(!error.to_string().contains("PRIVATE-"));
+        assert!(!error.to_string().contains("different-private-model"));
+        assert_eq!(fs::read_to_string(&home.config).unwrap(), original);
+        assert_eq!(
+            fs::read(home.state.join("prior_snapshot.json")).unwrap(),
+            prior_bytes
+        );
+        assert!(!home.state.join("policy-revisions").exists());
+    }
+}
+
+#[test]
+fn apply_cli_honors_routing_environment_without_changing_provider_settings() {
+    for scenario in [
+        "provider-conflict",
+        "model-conflict",
+        "invalid-provider",
+        "invalid-model",
+        "matching-model",
+        "matching-cloudflare-default",
+        "environment-overrides-file",
+    ] {
+        let home = Home::new(&format!("learning-route-environment-{scenario}"));
+        let mut value = artifact();
+        let environment = match scenario {
+            "provider-conflict" => vec![("SR_PROVIDER", "cloudflare")],
+            "model-conflict" => vec![("SR_MODEL", "jev-private-other")],
+            "invalid-provider" => vec![("SR_PROVIDER", "PRIVATE-INVALID-PROVIDER")],
+            "invalid-model" => vec![("SR_MODEL", "PRIVATE-MODEL\nINVALID")],
+            "matching-model" => {
+                value["inference_identity"]["requested_model"] = json!("jev-bound-environment");
+                vec![("SR_MODEL", "jev-bound-environment")]
+            }
+            "matching-cloudflare-default" => {
+                value["inference_identity"]["provider"] = json!("cloudflare");
+                value["inference_identity"]["requested_model"] =
+                    json!(skillranker::config::DEFAULT_CLOUDFLARE_MODEL);
+                vec![("SR_PROVIDER", "cloudflare")]
+            }
+            "environment-overrides-file" => {
+                private_write(
+                    &home.config,
+                    format!("{ORIGINAL}[provider]\nkind = \"cloudflare\"\n").as_bytes(),
+                );
+                vec![("SR_PROVIDER", "typesafe")]
+            }
+            _ => unreachable!(),
+        };
+        let config = fs::read(&home.config).unwrap();
+        let output = home.calibrate(&value, &environment, true);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let success = scenario.starts_with("matching-") || scenario == "environment-overrides-file";
+        assert_eq!(
+            output.status.code(),
+            Some(if success { 0 } else { 2 }),
+            "{scenario}: {stdout} {stderr}"
+        );
+        assert!(!stdout.contains("PRIVATE-"));
+        assert!(!stderr.contains("PRIVATE-"));
+        if success {
+            let applied: CalibrationReport = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(applied.applied);
+            let before: toml::Table =
+                toml::from_str(std::str::from_utf8(&config).unwrap()).unwrap();
+            let after: toml::Table =
+                toml::from_str(&fs::read_to_string(&home.config).unwrap()).unwrap();
+            assert_eq!(after.get("provider"), before.get("provider"));
+            assert!(home.revision(&applied).exists());
+        } else {
+            assert_eq!(fs::read(&home.config).unwrap(), config);
+            assert!(!home.state.join("policy-revisions").exists());
+            assert!(home.active().is_none());
+        }
+    }
+}
+
+#[test]
+fn retries_recheck_current_route_and_the_recorded_observed_model_evidence() {
+    let home = Home::new("learning-route-retry");
+    let evaluated = report();
+    apply_calibrated_policy(evaluated.clone(), &home.config, &home.state).unwrap();
+    let original = fs::read(&home.config).unwrap();
+    let receipt = fs::read(home.revision(&evaluated)).unwrap();
+    let prior_bytes = fs::read(home.state.join("prior_snapshot.json")).unwrap();
+    let changed = format!(
+        "{}\n[provider]\nmodel = \"jev-next-route\"\n",
+        String::from_utf8_lossy(&original)
+    );
+    private_write(&home.config, changed.as_bytes());
+    assert!(matches!(
+        apply_calibrated_policy(evaluated.clone(), &home.config, &home.state),
+        Err(LearningError::PolicyConflict(_))
+    ));
+    assert_eq!(fs::read_to_string(&home.config).unwrap(), changed);
+    private_write(&home.config, &original);
+    let mut changed_evidence = evaluated.clone();
+    changed_evidence
+        .inference_identity
+        .as_mut()
+        .unwrap()
+        .returned_models
+        .insert("wide".into(), "another-observed-model".into());
+    assert!(matches!(
+        apply_calibrated_policy(changed_evidence, &home.config, &home.state),
+        Err(LearningError::PolicyConflict(_))
+    ));
+    assert_eq!(fs::read(&home.config).unwrap(), original);
+    assert_eq!(fs::read(home.revision(&evaluated)).unwrap(), receipt);
+    assert_eq!(
+        fs::read(home.state.join("prior_snapshot.json")).unwrap(),
+        prior_bytes
+    );
+    assert!(
+        apply_calibrated_policy(evaluated.clone(), &home.config, &home.state)
+            .unwrap()
+            .applied
+    );
+}
+
+#[test]
+fn old_unbound_revision_remains_rollbackable_but_cannot_be_reapplied() {
+    let home = Home::new("learning-unbound-revision");
+    let evaluated = report();
+    apply_calibrated_policy(evaluated.clone(), &home.config, &home.state).unwrap();
+    let path = home.revision(&evaluated);
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("inference_identity");
+    let legacy = serde_json::to_vec(&legacy).unwrap();
+    private_write(&path, &legacy);
+    let config = fs::read(&home.config).unwrap();
+    let prior_bytes = fs::read(home.state.join("prior_snapshot.json")).unwrap();
+    assert!(matches!(
+        apply_calibrated_policy(evaluated.clone(), &home.config, &home.state),
+        Err(LearningError::PolicyConflict(_))
+    ));
+    assert_eq!(fs::read(&home.config).unwrap(), config);
+    assert_eq!(
+        fs::read(home.state.join("prior_snapshot.json")).unwrap(),
+        prior_bytes
+    );
+    assert_eq!(fs::read(&path).unwrap(), legacy);
+    assert!(
+        rollback_managed_policy(&evaluated.revision_id, true, &home.config, &home.state)
+            .unwrap()
+            .applied
+    );
+    assert_eq!(
+        read_managed_policy_from_toml(&home.config).unwrap().1,
+        ManagedRankingPolicy::BASELINE
+    );
 }
 
 #[test]
@@ -503,6 +810,7 @@ fn rollback_preview_is_read_only_and_invalid_snapshot_never_changes_config() {
         schema_version: 1,
         revision_id: report.revision_id.clone(),
         evaluation_digest: report.evaluation_digest.clone(),
+        inference_identity: None,
         previous_policy: ManagedRankingPolicy::BASELINE,
         applied_policy: report.selected_policy.clone(),
         expected_managed_digest: report.selected_policy.digest(),
@@ -614,6 +922,7 @@ fn new_revision_cannot_replace_a_policy_missing_from_its_evaluation() {
     }
     let mut artifact = json!({
         "schema_version":2, "policy_version":CURRENT_PRIOR_POLICY_VERSION,
+        "inference_identity":support::calibration_inference_identity(),
         "min_split_cases":3, "candidate_policies":[selected], "cases":cases
     });
     let report = run_calibration_from_bytes(&serde_json::to_vec(&artifact).unwrap()).unwrap();

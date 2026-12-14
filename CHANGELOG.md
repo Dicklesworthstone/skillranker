@@ -120,6 +120,11 @@
 
 ### Fixed
 
+- Calibration promotion requires complete inference evidence and checks the
+  current provider and requested model, including environment overrides, before
+  installing policy settings or priors. Missing evidence remains previewable
+  without promising promotion. Revision receipts bind subsequent retries to the
+  original inference evidence while older receipts remain usable for rollback.
 - Overflow retrieval retains and indexes frontmatter aliases, allowing a skill
   to enter a large-roster candidate set when the request uses its metadata alias.
   Search aliases remain separate from authorized callable names and exact skill
