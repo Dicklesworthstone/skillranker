@@ -4435,8 +4435,21 @@ fn format_stats_report(report: &crate::storage::StatsValueReport) -> String {
         "Cache-served events:      {}",
         report.provider.cache_served_events
     );
+    let _ = writeln!(
+        out,
+        "Cache evidence:           {} completed lookups, {} not checked, {} unknown",
+        report.provider.cache_lookup_events,
+        report.provider.cache_not_checked_events,
+        report.provider.cache_unknown_events
+    );
     if let Some(rate) = report.provider.cache_hit_rate {
-        let _ = writeln!(out, "Cache hit rate:           {:.1}%", rate * 100.0);
+        let _ = writeln!(
+            out,
+            "Cache hit rate:           {:.1}% of recorded lookups",
+            rate * 100.0
+        );
+    } else {
+        let _ = writeln!(out, "Cache hit rate:           not estimable (no recorded lookups)");
     }
     let _ = writeln!(
         out,
@@ -4452,12 +4465,17 @@ fn format_stats_report(report: &crate::storage::StatsValueReport) -> String {
         );
     }
     if report.provider.judged_turns_served_from_cache > 0 {
-        // Said next to the figure, because a cost per useful suggestion computed over turns
-        // that reused someone else's answer reads lower than the work actually cost.
         let _ = writeln!(
             out,
-            "  of the judged turns, {} reused a response paid for elsewhere",
+            "  of the judged turns, {} have confirmed cache reuse",
             report.provider.judged_turns_served_from_cache
+        );
+    }
+    if report.provider.judged_turns_without_recorded_attempts > 0 {
+        let _ = writeln!(
+            out,
+            "  {} judged turn(s) have no recorded provider attempt; this alone does not establish cache reuse",
+            report.provider.judged_turns_without_recorded_attempts
         );
     }
 

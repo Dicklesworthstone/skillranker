@@ -152,6 +152,13 @@ fn attempt_fixture(
     }
 }
 
+fn cache_evidence(status: CacheLookupStatus) -> RankingEvidence {
+    RankingEvidence {
+        cache_status: Some(status),
+        ..RankingEvidence::default()
+    }
+}
+
 fn observation_fixture(
     obs_id: &str,
     skill_id: &str,
@@ -240,6 +247,9 @@ fn empty_ledger_stats_reports_clean_zeros_and_not_estimable() {
     assert_eq!(report.provider.known_total_tokens, 0);
     assert_eq!(report.provider.unknown_usage_attempts, 0);
     assert_eq!(report.provider.cache_served_events, 0);
+    assert_eq!(report.provider.cache_lookup_events, 0);
+    assert_eq!(report.provider.cache_not_checked_events, 0);
+    assert_eq!(report.provider.cache_unknown_events, 0);
     assert!(report.provider.cache_hit_rate.is_none());
     assert_eq!(
         report.provider.cost_per_useful_suggestion,
@@ -676,7 +686,16 @@ fn provider_metrics_tracks_tokens_and_cache_served_events() {
         base_time + 110,
     );
     store
-        .record_ranking_event_with_attempts(inv.clock(), &cx, &ev1, &[], None, &[att1, att2], stamp)
+        .record_ranking_event_with_evidence(
+            inv.clock(),
+            &cx,
+            &ev1,
+            &[],
+            None,
+            &[att1, att2],
+            Some(&cache_evidence(CacheLookupStatus::Miss)),
+            stamp,
+        )
         .expect("ev1");
 
     // Event 2: has 1 attempt with unknown usage (status completed, but tokens None)
@@ -697,10 +716,19 @@ fn provider_metrics_tracks_tokens_and_cache_served_events() {
         base_time + 200,
     );
     store
-        .record_ranking_event_with_attempts(inv.clock(), &cx, &ev2, &[], None, &[att3], stamp)
+        .record_ranking_event_with_evidence(
+            inv.clock(),
+            &cx,
+            &ev2,
+            &[],
+            None,
+            &[att3],
+            Some(&cache_evidence(CacheLookupStatus::Miss)),
+            stamp,
+        )
         .expect("ev2");
 
-    // Event 3: cache-served event (0 attempts)
+    // Event 3: observed cache consumption, with no new attempts.
     let ev3 = event_fixture(
         "ev-p3",
         "cli",
@@ -710,7 +738,16 @@ fn provider_metrics_tracks_tokens_and_cache_served_events() {
         base_time + 300,
     );
     store
-        .record_ranking_event_with_attempts(inv.clock(), &cx, &ev3, &[], None, &[], stamp)
+        .record_ranking_event_with_evidence(
+            inv.clock(),
+            &cx,
+            &ev3,
+            &[],
+            None,
+            &[],
+            Some(&cache_evidence(CacheLookupStatus::Hit)),
+            stamp,
+        )
         .expect("ev3");
 
     drop(store);
@@ -726,7 +763,9 @@ fn provider_metrics_tracks_tokens_and_cache_served_events() {
     assert_eq!(report.provider.known_total_tokens, 200);
     assert_eq!(report.provider.unknown_usage_attempts, 2); // att2 and att3 have NULL tokens
     assert_eq!(report.provider.cache_served_events, 1); // ev3
-    // Cache hit rate = 1 cache-served / 3 total evaluated = 0.333...
+    assert_eq!(report.provider.cache_lookup_events, 3);
+    assert_eq!(report.provider.cache_unknown_events, 0);
+    // Cache hit rate = 1 confirmed hit / 3 actual lookups = 0.333...
     let hit_rate = report.provider.cache_hit_rate.expect("cache_hit_rate");
     assert!((hit_rate - 1.0 / 3.0).abs() < 0.001);
 }
@@ -1793,7 +1832,16 @@ fn a_follower_that_reused_a_response_is_a_delivery_with_no_cost_of_its_own() {
     );
     let stamp = store.stamp();
     store
-        .record_ranking_event_with_attempts(inv.clock(), &cx, &follower, &[], None, &[], stamp)
+        .record_ranking_event_with_evidence(
+            inv.clock(),
+            &cx,
+            &follower,
+            &[],
+            None,
+            &[],
+            Some(&cache_evidence(CacheLookupStatus::Hit)),
+            stamp,
+        )
         .expect("follower");
 
     // And the follower is the one judged useful.
@@ -1854,7 +1902,7 @@ fn a_follower_that_reused_a_response_is_a_delivery_with_no_cost_of_its_own() {
         "cost per useful suggestion claimed a figure for a cohort with no attempts: {text}"
     );
     assert!(
-        text.contains("reused a response"),
+        text.contains("confirmed reuse of a cached response"),
         "the reason a figure was declined is not stated: {text}"
     );
 }

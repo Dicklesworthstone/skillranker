@@ -28,7 +28,7 @@ use skillranker::roster::LocalPath;
 use skillranker::runtime::{EntryClock, ProcessInvocation};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1156,15 +1156,79 @@ fn persistent_provider_failure_opens_the_circuit_within_the_attempt_allowance() 
     assert_eq!(value["usage"]["unknown_usage_attempts"], 3);
 }
 
+/// An explicit private ledger for observing the pipeline's own cache decisions.
+fn initialize_recording_ledger(args: &RankArgs) -> PathBuf {
+    let directory = args.ledger_dir.clone().expect("isolated fixture ledger");
+    let clock = EntryClock::capture_with(
+        DurationMillis::new("ledger-init", 10_000, 30_000).unwrap(),
+        DurationMillis::new("ledger-cleanup", 200, 30_000).unwrap(),
+    )
+    .unwrap();
+    let invocation = ProcessInvocation::from_clock_with_blocking_pool(clock, 1, 4).unwrap();
+    skillranker::storage::init_ledger(
+        &invocation,
+        &invocation.request_cx().unwrap(),
+        skillranker::storage::LedgerLocation::Directory(directory.clone()),
+    )
+    .unwrap();
+    assert!(invocation.shutdown());
+    directory
+}
+
+fn recorded_value_stats(directory: &std::path::Path) -> skillranker::storage::StatsValueReport {
+    let clock = EntryClock::capture_with(
+        DurationMillis::new("ledger-stats", 10_000, 30_000).unwrap(),
+        DurationMillis::new("ledger-cleanup", 200, 30_000).unwrap(),
+    )
+    .unwrap();
+    let invocation = ProcessInvocation::from_clock_with_blocking_pool(clock, 1, 4).unwrap();
+    let store = match skillranker::storage::open_ledger(
+        &invocation,
+        &invocation.request_cx().unwrap(),
+        skillranker::storage::LedgerAccess::ExistingOnly,
+        skillranker::storage::LedgerLocation::Directory(directory.to_path_buf()),
+    )
+    .unwrap()
+    {
+        skillranker::storage::LedgerOpen::Ready(store) => store,
+        other => panic!("expected qualified private ledger: {other:?}"),
+    };
+    let as_of = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let stats = store.query_value_stats(0, as_of, false).unwrap();
+    drop(store);
+    assert!(invocation.shutdown());
+    stats
+}
+
 #[test]
 fn an_authentication_failure_is_not_retried() {
     let f = Fixture::new(CONSENT);
     let provider = Provider::start(&f, "unauthorized", &[]);
-    let outcome = rank(&f, &provider, TASK, 10_000);
+    let args = f.args_with(
+        TASK,
+        "session-1",
+        EffectFlags {
+            no_ledger: false,
+            ..CACHED
+        },
+        Some(f.cache_dir()),
+    );
+    let ledger = initialize_recording_ledger(&args);
+    let outcome = rank_args(&provider, args, 10_000);
     let served = provider.finish();
     assert_eq!(stages(&served), ["wide"], "authentication is never retried");
     let value = unavailable(outcome, 4, "authentication");
     assert_eq!(usage(&value), (1, 1, 0, 0));
+    let stats = recorded_value_stats(&ledger);
+    assert_eq!(stats.turns.operational_failures, 1);
+    assert_eq!(stats.provider.cache_lookup_events, 1);
+    assert_eq!(stats.provider.cache_served_events, 0);
+    assert_eq!(stats.provider.cache_not_checked_events, 0);
+    assert_eq!(stats.provider.cache_unknown_events, 0);
+    assert_eq!(stats.provider.cache_hit_rate, Some(0.0));
 }
 
 #[test]
@@ -1277,14 +1341,96 @@ fn a_cached_low_need_answer_needs_no_rerank() {
     let f = Fixture::new(CONSENT);
     let cache = f.cache_dir();
     let provider = Provider::start(&f, "low-need", &[]);
-    let args = || f.args_with(TASK, "session-1", CACHED, Some(cache.clone()));
-    rank_args(&provider, args(), 10_000).expect("abstain");
-    let second = rank_args(&provider, args(), 10_000).expect("abstain");
+    // Seed with no ledger, then record only the consumer. A duplicate turn's
+    // completed outcome must not be rewritten merely to manufacture a cache hit.
+    rank_args(
+        &provider,
+        f.args_with(TASK, "session-1", CACHED, Some(cache.clone())),
+        10_000,
+    )
+    .expect("abstain");
+    let consumer = f.args_with(
+        TASK,
+        "session-1",
+        EffectFlags {
+            no_ledger: false,
+            ..CACHED
+        },
+        Some(cache),
+    );
+    let ledger = initialize_recording_ledger(&consumer);
+    let second = rank_args(&provider, consumer, 10_000).expect("abstain");
     assert_eq!(stages(&provider.finish()), ["wide"]);
     assert_eq!(second["decision"], "abstain", "{second}");
     assert_eq!(second["cache"]["wide_hit"], true);
     assert_eq!(second["cache"]["rerank_hit"], false);
     assert_eq!(usage(&second), (0, 0, 0, 0));
+    let stats = recorded_value_stats(&ledger);
+    assert_eq!(stats.turns.total_evaluated, 1);
+    assert_eq!(stats.turns.valid_abstentions, 1);
+    assert_eq!(stats.provider.cache_served_events, 1);
+    assert_eq!(stats.provider.cache_lookup_events, 1);
+    assert_eq!(stats.provider.cache_not_checked_events, 0);
+    assert_eq!(stats.provider.cache_unknown_events, 0);
+    assert_eq!(stats.provider.cache_hit_rate, Some(1.0));
+}
+
+#[test]
+fn disabled_refused_and_local_cache_paths_are_not_cache_misses() {
+    for mode in ["disabled", "refused", "local"] {
+        let f = Fixture::new(CONSENT);
+        let provider = Provider::start(&f, "low-need", &[]);
+        let cache = if mode == "refused" {
+            let shared = f.root.join("shared-cache-parent");
+            std::fs::create_dir(&shared).unwrap();
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o775)).unwrap();
+            shared.join("cache")
+        } else {
+            f.cache_dir()
+        };
+        let request = if mode == "local" {
+            "Please use skill alpha to fix this."
+        } else {
+            TASK
+        };
+        let args = f.args_with(
+            request,
+            "session-1",
+            EffectFlags {
+                no_ledger: false,
+                no_cache: mode == "disabled",
+                ..CACHED
+            },
+            Some(cache.clone()),
+        );
+        let ledger = initialize_recording_ledger(&args);
+        let document = rank_args(&provider, args, 10_000).expect("local or uncached decision");
+        let served = provider.finish();
+        if mode == "local" {
+            assert_eq!(document["decision"], "explicit");
+            assert!(served.is_empty());
+        } else {
+            assert_eq!(document["decision"], "abstain");
+            assert_eq!(stages(&served), ["wide"]);
+        }
+        if mode == "refused" {
+            assert!(
+                document["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|warning| warning["kind"] == "cache-unavailable")
+            );
+        }
+        assert!(!cache.join("cache.sqlite3").exists());
+        let stats = recorded_value_stats(&ledger);
+        assert_eq!(stats.turns.total_evaluated, 1, "{mode}");
+        assert_eq!(stats.provider.cache_lookup_events, 0, "{mode}");
+        assert_eq!(stats.provider.cache_served_events, 0, "{mode}");
+        assert_eq!(stats.provider.cache_not_checked_events, 1, "{mode}");
+        assert_eq!(stats.provider.cache_unknown_events, 0, "{mode}");
+        assert_eq!(stats.provider.cache_hit_rate, None, "{mode}");
+    }
 }
 
 #[test]

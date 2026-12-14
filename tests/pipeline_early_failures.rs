@@ -68,6 +68,14 @@ fn offline() -> EffectFlags {
     }
 }
 
+fn assert_cache_not_checked(stats: &StatsValueReport, events: u64) {
+    assert_eq!(stats.provider.cache_served_events, 0);
+    assert_eq!(stats.provider.cache_lookup_events, 0);
+    assert_eq!(stats.provider.cache_not_checked_events, events);
+    assert_eq!(stats.provider.cache_unknown_events, 0);
+    assert_eq!(stats.provider.cache_hit_rate, None);
+}
+
 struct Fixture {
     workspace: PathBuf,
     ledger: PathBuf,
@@ -237,6 +245,7 @@ fn overflow_retrieval_miss_reaches_operational_stats_and_default_gap_analysis() 
     assert_eq!(stats.turns.operational_failures, 1);
     assert_eq!(stats.turns.in_flight_or_killed, 0);
     assert_eq!(stats.turns.valid_abstentions, 0);
+    assert_cache_not_checked(&stats, 1);
     let report = analyze_coverage_gaps(&[GapObservationInput {
         event_id: events[0].event_id.clone(),
         decision: events[0].decision.clone(),
@@ -271,6 +280,7 @@ fn omitted_essential_context_and_unresolved_explicit_skills_are_recorded_without
     let (events, stats) = fixture.reports();
     assert_eq!(events.len(), 2);
     assert_eq!(stats.turns.operational_failures, 2);
+    assert_cache_not_checked(&stats, 2);
     let omitted = events
         .iter()
         .find(|event| event.reason == "insufficient-context")
@@ -299,6 +309,7 @@ fn failures_before_roster_admission_preserve_unknown_context_and_producer_isolat
     assert_eq!(events.len(), 2);
     assert_ne!(events[0].event_id, events[1].event_id);
     assert_eq!(stats.turns.operational_failures, 2);
+    assert_cache_not_checked(&stats, 2);
     for event in events {
         assert_eq!(event.context_complete, None);
         assert_eq!(event.needs_skill, None);
@@ -327,6 +338,7 @@ fn unavailable_documents_from_empty_roster_also_finalize_a_failure() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].reason, "empty-roster");
     assert_eq!(stats.turns.operational_failures, 1);
+    assert_cache_not_checked(&stats, 1);
     fixture.assert_metadata_only();
 }
 
@@ -350,6 +362,17 @@ fn unknown_import_attribution_never_gets_a_guessed_early_event() {
             "{field} supplied a fallback identity"
         );
     }
+
+    // Even when later normalization derives an invocation-local prompt ID,
+    // the original missing event identity cannot establish an early ledger row.
+    let fixture = Fixture::new(0);
+    let mut context = fixture.context("anonymous-request");
+    context["current_request"]["event_id"] = Value::Null;
+    context["current_request"]["text"] = json!("continue");
+    context["events"] = json!([]);
+    let failure = fixture.rank(&context, offline(), None).unwrap_err();
+    assert_eq!(failure.1, "insufficient-context");
+    assert!(fixture.reports().0.is_empty());
 }
 
 #[test]
@@ -400,4 +423,5 @@ fn a_later_success_replaces_one_failed_turn_without_duplicate_or_failure_overwri
     assert_eq!(events[0].decision, "explicit");
     assert_eq!(stats.turns.operational_failures, 0);
     assert_eq!(stats.turns.explicit_requirements, 1);
+    assert_cache_not_checked(&stats, 1);
 }

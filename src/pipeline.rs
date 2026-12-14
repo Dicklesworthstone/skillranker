@@ -4331,7 +4331,11 @@ async fn rank_once(
     // used only when it needs no rerank, or when the rerank answer for its
     // shortlist is cached too: under an unpinned model alias a cached wide
     // answer is never paired with a fresh rerank.
-    let mut store = CacheSlot { store, lost: false };
+    let mut store = CacheSlot {
+        store,
+        lost: false,
+        completed_lookup: false,
+    };
     let lookup_pair = |store: &mut CacheSlot| -> Option<(Response, u64, Option<Response>)> {
         // Older binaries stored one pair in the session namespace. Read either
         // layout until those entries expire, always reading both stages from
@@ -4399,6 +4403,11 @@ async fn rank_once(
         Some((response, age_ms, rerank))
     };
     let mut cached = lookup_pair(&mut store);
+    // A missing/refused store or failed database read cannot establish a miss.
+    // Only a completed qualified lookup enters the cache-rate denominator.
+    if store.completed_lookup {
+        progress.evaluated.cache_status = crate::storage::ledger::CacheLookupStatus::Miss;
+    }
     // Set only when another process leads this exact request and this run is
     // not taking over: then sending would duplicate its evaluation. A lease that
     // could not be read or acquired is no evidence of a leader, and the run
@@ -4517,6 +4526,7 @@ async fn rank_once(
     let wide_fresh = cached.is_none();
     let cached = cached.map(|(response, age_ms, rerank)| {
         progress.metrics.cache_hit = true;
+        progress.evaluated.cache_status = crate::storage::ledger::CacheLookupStatus::Hit;
         progress.metrics.wide_hit = true;
         progress.metrics.cache_age_ms = Some(age_ms);
         cached_rerank = rerank;
@@ -5842,6 +5852,9 @@ fn publish_evaluation(
 struct CacheSlot {
     store: Option<persistent::Store>,
     lost: bool,
+    /// At least one read completed against the qualified store, including a
+    /// missing/expired entry. A refused or failed read supplies no cache fact.
+    completed_lookup: bool,
 }
 
 /// The persistent exact response cache. Linux and macOS use the qualified store;
@@ -6114,6 +6127,7 @@ mod persistent {
             return None;
         };
         slot.store = Some(Store(store));
+        slot.completed_lookup = true;
         let evaluation = evaluation?;
         match evaluation
             .wide
@@ -6783,6 +6797,8 @@ struct Evaluated {
     store_disabled: bool,
     /// A qualified persistent ledger recorded this run's event and snapshot.
     ledger_recorded: bool,
+    /// Observed response-cache behavior, separate from provider-attempt counts.
+    cache_status: crate::storage::ledger::CacheLookupStatus,
     metrics: ExecutionMetrics,
     eligible: usize,
     wide: usize,
@@ -6832,6 +6848,7 @@ impl Evaluated {
     fn ranking_evidence(&self) -> crate::storage::RankingEvidence {
         let quality = &self.quality;
         crate::storage::RankingEvidence {
+            cache_status: Some(self.cache_status),
             needs_skill: self.needs_skill,
             phase: self.phase.clone(),
             context_complete: self.context_assessed.then_some(

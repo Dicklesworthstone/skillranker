@@ -1474,6 +1474,16 @@ running, or one killed outright — is counted on its own. It is not an operatio
 failure, because no provider outcome was observed, and its absent duration is kept out
 of the latency summary, which reports how many turns it excluded.
 
+Cache reuse is measured from the ranking's recorded cache status. A validated
+cached response counts as a hit even when it leads to abstention. The hit-rate
+denominator includes only completed cache lookups with a recorded hit or miss.
+Local decisions and failures before a usable lookup are reported as not checked;
+older events without cache provenance remain unknown. Missing provider-attempt
+rows alone do not establish reuse or zero cost. JSON and table reports show all
+three evidence cohorts separately. New ledgers include this provenance; upgrade
+an existing ledger with `sr ledger migrate --apply` before new events can retain
+it. Migration leaves historical cache status unknown.
+
 Cost per judged-useful suggestion uses only that cohort's matched attempts and
 labels. A turn carrying more than one label still costs what it cost. With no useful
 labels, the ratio is not estimable. Unknown usage or

@@ -577,6 +577,7 @@ fn rejected_candidates_roll_back_event_and_evidence_and_retention_cascades() {
         needs_skill: Some(0.8),
         context_complete: Some(true),
         phase: Some("debugging".into()),
+        cache_status: None,
     };
     assert!(
         store

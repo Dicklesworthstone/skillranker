@@ -161,15 +161,28 @@ impl Ledger {
     }
 
     fn record(&mut self, event: &NewRankingEvent, attempts: &[NewProviderAttempt]) {
+        self.record_cache_status(event, attempts, None);
+    }
+
+    fn record_cache_status(
+        &mut self,
+        event: &NewRankingEvent,
+        attempts: &[NewProviderAttempt],
+        cache_status: Option<CacheLookupStatus>,
+    ) {
         let stamp = self.store.stamp();
         self.store
-            .record_ranking_event_with_attempts(
+            .record_ranking_event_with_evidence(
                 self.invocation.clock(),
                 &self.cx,
                 event,
                 &[],
                 None,
                 attempts,
+                Some(&RankingEvidence {
+                    cache_status,
+                    ..RankingEvidence::default()
+                }),
                 stamp,
             )
             .unwrap_or_else(|error| panic!("recording {} failed: {error:?}", event.event_id));
@@ -355,9 +368,9 @@ fn an_unfinished_turns_zero_duration_stays_out_of_the_latency_summary() {
 fn a_turn_that_died_before_sending_is_not_a_cache_hit() {
     let mut ledger = Ledger::new("cache");
     // A turn that paid, a turn that genuinely reused a stored response, and a turn
-    // that died before it could admit an attempt. The last two are indistinguishable
-    // by attempt count alone, which is exactly why the in-flight marker exists.
-    ledger.record(
+    // that died before it could admit an attempt. Only observed cache provenance
+    // distinguishes reuse from other reasons no attempt was recorded.
+    ledger.record_cache_status(
         &finished_event(
             "ev-paid",
             "cli",
@@ -368,8 +381,9 @@ fn a_turn_that_died_before_sending_is_not_a_cache_hit() {
             BASE_MS + 100,
         ),
         &[completed_attempt("att-1", "ev-paid", BASE_MS + 100)],
+        Some(CacheLookupStatus::Miss),
     );
-    ledger.record(
+    ledger.record_cache_status(
         &finished_event(
             "ev-reused",
             "cli",
@@ -380,6 +394,7 @@ fn a_turn_that_died_before_sending_is_not_a_cache_hit() {
             BASE_MS + 200,
         ),
         &[],
+        Some(CacheLookupStatus::Hit),
     );
     ledger.record(&in_flight_event("ev-inflight", "cli", BASE_MS + 300), &[]);
 
@@ -392,18 +407,165 @@ fn a_turn_that_died_before_sending_is_not_a_cache_hit() {
     );
     assert_eq!(report.provider.total_attempts, 1);
     assert_eq!(report.provider.completed_attempts, 1);
-    // One of the two turns that could have been served from a stored response was.
+// One of the two recorded cache lookups reused a stored response.
     // The unfinished turn belongs in neither half of that ratio: it never reached the
     // point of being served or not served.
     let rate = report
         .provider
         .cache_hit_rate
-        .expect("a rate over finished turns");
+        .expect("a rate over measured cache lookups");
     assert!(
         (rate - 0.5).abs() < f64::EPSILON,
         "the rate counted an unfinished turn in its denominator: {rate} from {:#?}",
         report.provider
     );
+}
+
+#[test]
+fn cache_provenance_keeps_local_failures_legacy_rows_and_cached_abstentions_distinct() {
+    let mut ledger = Ledger::new("cache-provenance");
+    let cases = [
+        ("legacy-ranked", DecisionKind::Ranked, "ranked", None),
+        (
+            "explicit",
+            DecisionKind::Explicit,
+            "required",
+            Some(CacheLookupStatus::NotChecked),
+        ),
+        (
+            "local-abstain",
+            DecisionKind::Abstain,
+            "all-excluded",
+            Some(CacheLookupStatus::NotChecked),
+        ),
+        (
+            "early-failure",
+            DecisionKind::Unavailable,
+            "retrieval-empty",
+            Some(CacheLookupStatus::NotChecked),
+        ),
+        (
+            "cached-abstain",
+            DecisionKind::Abstain,
+            "low-need",
+            Some(CacheLookupStatus::Hit),
+        ),
+        (
+            "fresh-ranked",
+            DecisionKind::Ranked,
+            "ranked",
+            Some(CacheLookupStatus::Miss),
+        ),
+        ("legacy-failure", DecisionKind::Unavailable, "timeout", None),
+    ];
+    for (index, (id, decision, reason, status)) in cases.into_iter().enumerate() {
+        let event = finished_event(
+            id,
+            "cli",
+            decision,
+            ExposureState::Prepared,
+            reason,
+            20,
+            BASE_MS + index as u64,
+        );
+        let attempts = if id == "fresh-ranked" {
+            vec![completed_attempt("fresh-attempt", id, BASE_MS)]
+        } else {
+            Vec::new()
+        };
+        ledger.record_cache_status(&event, &attempts, status);
+    }
+    // Even a retained cache observation cannot turn an unfinished invocation
+    // into a completed cache result or change the measured hit denominator.
+    ledger.record_cache_status(
+        &in_flight_event("unfinished", "cli", BASE_MS + 10),
+        &[],
+        Some(CacheLookupStatus::Hit),
+    );
+    for id in ["legacy-ranked", "explicit", "early-failure"] {
+        ledger.judge(&format!("judge-{id}"), id, JudgmentLabel::Useful);
+    }
+
+    let report = ledger.stats();
+    assert_eq!(report.turns.total_evaluated, 8);
+    assert_eq!(report.turns.in_flight_or_killed, 1);
+    assert_eq!(report.turns.operational_failures, 2);
+    assert_eq!(report.provider.cache_served_events, 1);
+    assert_eq!(report.provider.cache_lookup_events, 2);
+    assert_eq!(report.provider.cache_not_checked_events, 3);
+    assert_eq!(report.provider.cache_unknown_events, 2);
+    assert_eq!(report.provider.cache_hit_rate, Some(0.5));
+    assert_eq!(report.provider.judged_turns_served_from_cache, 0);
+    assert_eq!(report.provider.judged_turns_without_recorded_attempts, 3);
+    assert!(report.provider.tokens_per_useful_suggestion.is_none());
+    assert!(
+        report
+            .provider
+            .cost_per_useful_suggestion
+            .contains("no recorded provider attempts")
+    );
+    assert!(
+        report
+            .provider
+            .cost_per_useful_suggestion
+            .contains("0 judged turn(s) confirmed reuse")
+    );
+}
+
+#[test]
+fn a_v3_ledger_stays_unknown_until_new_cache_evidence_is_recorded_after_migration() {
+    let mut ledger = Ledger::new("cache-migration");
+    let LedgerLocation::Directory(directory) = &ledger.location else {
+        panic!("private fixture directory");
+    };
+    // Recreate the real v3 catalog. Only changing user_version would leave
+    // the new column behind and fail to exercise compatible old-store reads.
+    let connection = rusqlite::Connection::open(directory.join(LEDGER_FILE)).unwrap();
+    connection
+        .execute_batch(
+            "ALTER TABLE ranking_evidence DROP COLUMN cache_status;
+             DELETE FROM schema_migrations WHERE version = 4;
+             UPDATE store_meta SET schema_id = 'sr-ledger-v3';
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+    drop(connection);
+
+    let event = |id: &str| {
+        finished_event(
+            id,
+            "cli",
+            DecisionKind::Ranked,
+            ExposureState::Prepared,
+            "ranked",
+            20,
+            BASE_MS,
+        )
+    };
+    ledger.record_cache_status(&event("old"), &[], Some(CacheLookupStatus::Hit));
+    let before = ledger.stats();
+    assert_eq!(before.provider.cache_served_events, 0);
+    assert_eq!(before.provider.cache_unknown_events, 1);
+    assert_eq!(before.provider.cache_hit_rate, None);
+    assert_eq!(ledger.store.schema_version().unwrap(), 3);
+
+    let migration = ledger
+        .store
+        .migrate_apply(ledger.invocation.clock(), &ledger.cx)
+        .unwrap();
+    assert_eq!(migration.from_version, 3);
+    assert_eq!(migration.to_version, 4);
+    let after = ledger.stats();
+    assert_eq!(
+        after.provider.cache_unknown_events, 1,
+        "migration must not reconstruct missing provenance"
+    );
+    ledger.record_cache_status(&event("new"), &[], Some(CacheLookupStatus::Hit));
+    let measured = ledger.stats();
+    assert_eq!(measured.provider.cache_served_events, 1);
+    assert_eq!(measured.provider.cache_lookup_events, 1);
+    assert_eq!(measured.provider.cache_unknown_events, 1);
+    assert_eq!(measured.provider.cache_hit_rate, Some(1.0));
 }
 
 #[test]

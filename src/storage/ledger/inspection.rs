@@ -2,10 +2,10 @@
 //! A retained record does not establish that a skill is currently loadable.
 
 use super::{
-    DEFAULT_RETENTION_MS, LedgerAccess, LedgerLocation, LedgerOpen, LedgerStore,
-    MAX_SNAPSHOT_METADATA_BYTES, RANKING_EVIDENCE_SCHEMA_VERSION, RankingEvidence, SnapshotMember,
-    StoreError, bounded_metadata, check_stamp, check_work, open_blocking, read_snapshot,
-    refresh_busy_limit, validated_snapshot,
+    CACHE_EVIDENCE_SCHEMA_VERSION, CacheLookupStatus, DEFAULT_RETENTION_MS, LedgerAccess,
+    LedgerLocation, LedgerOpen, LedgerStore, MAX_SNAPSHOT_METADATA_BYTES,
+    RANKING_EVIDENCE_SCHEMA_VERSION, RankingEvidence, SnapshotMember, StoreError, bounded_metadata,
+    check_stamp, check_work, open_blocking, read_snapshot, refresh_busy_limit, validated_snapshot,
 };
 use crate::blocking::{BlockingLeafKind, run_blocking_leaf};
 use crate::runtime::{EntryClock, ProcessInvocation};
@@ -209,10 +209,17 @@ impl LedgerStore {
             let schema_version: u32 =
                 snapshot.pragma_query_value(None, "user_version", |row| row.get(0))?;
             let evidence = if schema_version >= RANKING_EVIDENCE_SCHEMA_VERSION {
+                let cache_field = if schema_version >= CACHE_EVIDENCE_SCHEMA_VERSION {
+                    "cache_status"
+                } else {
+                    "NULL"
+                };
                 snapshot
                     .query_row(
-                        "SELECT needs_skill, context_complete, phase
-                         FROM ranking_evidence WHERE event_id = ?1",
+                        &format!(
+                            "SELECT needs_skill, context_complete, phase, {cache_field}
+                             FROM ranking_evidence WHERE event_id = ?1"
+                        ),
                         [&id],
                         |row| {
                             let context_complete = match row.get::<_, Option<i64>>(1)? {
@@ -225,6 +232,12 @@ impl LedgerStore {
                                 needs_skill: probability(row, 0)?,
                                 context_complete,
                                 phase: optional_text(row, 2, 32)?,
+                                cache_status: optional_text(row, 3, 16)?
+                                    .map(|value| {
+                                        CacheLookupStatus::parse(&value)
+                                            .ok_or(rusqlite::Error::InvalidQuery)
+                                    })
+                                    .transpose()?,
                             })
                         },
                     )

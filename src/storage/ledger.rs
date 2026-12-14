@@ -41,7 +41,7 @@ pub const LEDGER_FILE: &str = "ledger.sqlite3";
 pub const LEDGER_APPLICATION_ID: i64 = 0x53524C47; // SRLG: SkillRanker Ledger
 /// Oldest schema this binary can read and record without migrating it.
 pub const LEDGER_SCHEMA_VERSION: u32 = 1;
-pub const LEDGER_SCHEMA_ID: &str = "sr-ledger-v3";
+pub const LEDGER_SCHEMA_ID: &str = "sr-ledger-v4";
 pub const LEDGER_QUOTA_BYTES: u64 = 256 * 1024 * 1024;
 pub const LEDGER_MAINTENANCE_RESERVE_BYTES: u64 = 16 * 1024 * 1024;
 pub const LEDGER_MUTATION_RESERVE_BYTES: u64 = 4 * 1024 * 1024;
@@ -418,8 +418,9 @@ impl fmt::Debug for LedgerStore {
     }
 }
 
-pub const LEDGER_TARGET_SCHEMA_VERSION: u32 = 3;
+pub const LEDGER_TARGET_SCHEMA_VERSION: u32 = 4;
 pub const RANKING_EVIDENCE_SCHEMA_VERSION: u32 = 3;
+pub const CACHE_EVIDENCE_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -759,16 +760,28 @@ pub struct ProviderMetrics {
     pub known_output_tokens: u64,
     pub known_total_tokens: u64,
     pub unknown_usage_attempts: u64,
+    /// Finished events whose retained provenance confirms cache consumption.
     pub cache_served_events: u64,
+    /// Finished events that actually checked the cache: confirmed hits and misses.
+    #[serde(default)]
+    pub cache_lookup_events: u64,
+    /// Finished events that explicitly never consulted an available cache.
+    #[serde(default)]
+    pub cache_not_checked_events: u64,
+    /// Finished events without retained cache provenance, including old schemas.
+    #[serde(default)]
+    pub cache_unknown_events: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_hit_rate: Option<f64>,
     pub cost_per_useful_suggestion: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens_per_useful_suggestion: Option<f64>,
-    /// Judged turns that owned no provider attempt, because they were served from a response
-    /// another turn paid for. Their usefulness is real and their cost is not theirs, so they
-    /// are counted apart rather than folded into a ratio that would read as free.
+    /// Judged finished turns whose retained provenance confirms cache consumption.
     pub judged_turns_served_from_cache: u64,
+    /// Judged turns with no retained attempt of their own. This alone establishes
+    /// neither cache reuse nor that no request was ever sent.
+    #[serde(default)]
+    pub judged_turns_without_recorded_attempts: u64,
     /// Judged-cohort attempts whose usage the provider never reported, counted by the same
     /// predicate as `unknown_usage_attempts`. While this is above zero the cohort's token total
     /// is a lower bound: those attempts were paid for and contribute nothing to the sum.
@@ -1046,7 +1059,18 @@ pub const MIGRATION_V2_TO_V3: MigrationStep = MigrationStep {
 ) STRICT;",
 };
 
-pub const AVAILABLE_MIGRATIONS: &[MigrationStep] = &[MIGRATION_V1_TO_V2, MIGRATION_V2_TO_V3];
+pub const MIGRATION_V3_TO_V4: MigrationStep = MigrationStep {
+    from_version: 3,
+    to_version: 4,
+    name: "v4-retain-cache-provenance",
+    checksum: "247cb9abf5bfd50cac3ec65ba9704e7d8c47b46c7982b999b6840cbb56c84497",
+    description: "Retain observed cache lookup outcomes without inferring reuse from missing attempts",
+    ddl: "ALTER TABLE ranking_evidence ADD COLUMN cache_status TEXT
+    CHECK(cache_status IS NULL OR cache_status IN ('not-checked', 'miss', 'hit'));",
+};
+
+pub const AVAILABLE_MIGRATIONS: &[MigrationStep] =
+    &[MIGRATION_V1_TO_V2, MIGRATION_V2_TO_V3, MIGRATION_V3_TO_V4];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CursorKind {
@@ -1582,6 +1606,38 @@ pub struct RankingEvidence {
     pub needs_skill: Option<f64>,
     pub context_complete: Option<bool>,
     pub phase: Option<String>,
+    #[serde(default)]
+    pub cache_status: Option<CacheLookupStatus>,
+}
+
+/// The actual cache boundary observed by this invocation. An absent observation
+/// is unknown; local resolution and a refused/disabled cache are not misses.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CacheLookupStatus {
+    #[default]
+    NotChecked,
+    Miss,
+    Hit,
+}
+
+impl CacheLookupStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotChecked => "not-checked",
+            Self::Miss => "miss",
+            Self::Hit => "hit",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "not-checked" => Some(Self::NotChecked),
+            "miss" => Some(Self::Miss),
+            "hit" => Some(Self::Hit),
+            _ => None,
+        }
+    }
 }
 
 impl RankingEvidence {
@@ -2594,6 +2650,16 @@ fn read_stamp(connection: &Connection) -> Result<LedgerStamp, StoreError> {
             |row| row.get(0),
         )?;
         if !has_evidence {
+            return Err(StoreError::IncompatibleSchema);
+        }
+    }
+    if version >= CACHE_EVIDENCE_SCHEMA_VERSION {
+        let has_cache_status: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ranking_evidence') WHERE name = 'cache_status')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_cache_status {
             return Err(StoreError::IncompatibleSchema);
         }
     }
@@ -3900,39 +3966,42 @@ impl LedgerStore {
             [since_unix_ms, as_of_unix_ms],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )?;
-        // "No attempt rows" alone is not evidence of cache reuse, and two different kinds of turn
-        // satisfy it without the cache having served anything. A turn killed before it admitted an
-        // attempt has none because it died; a turn that abstained, or resolved an explicit
-        // requirement, before the provider was ever consulted has none because it never needed one.
-        // Counting either as a hit invents reuse: three turns, one paid and two abstaining, used to
-        // report a 67% hit rate against a cache that served nothing.
-        //
-        // So a served turn is one that produced a ranking without paying for it, and the rate is
-        // over rankings rather than over all turns — otherwise abstentions dilute a figure they
-        // cannot contribute to. This deliberately undercounts one case it cannot see: an abstention
-        // reached by reading a reused response is real cache reuse and is not counted here, because
-        // the ledger records no marker distinguishing it from one decided locally. Under-reporting
-        // reuse is the safe direction; inventing it is not. Counting it properly needs the
-        // pipeline's own cache flags persisted on the event row, which is a schema change.
-        let cache_served_events: i64 = self.connection.query_row(
+        // Cache use is an observed boundary, not the absence of an attempt row.
+        // Old ledgers and old events cannot distinguish local decisions, reused
+        // answers, and incomplete recording. Keep their provenance unknown.
+        // A cached low-gate abstention is a hit just as a cached ranking is;
+        // explicit/local decisions and early failures never checked the cache.
+        let schema_version: u32 =
+            self.connection
+                .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let (cache_field, cache_join) = if schema_version >= CACHE_EVIDENCE_SCHEMA_VERSION {
+            (
+                "cache.cache_status",
+                "LEFT JOIN ranking_evidence cache ON cache.event_id = e.event_id",
+            )
+        } else {
+            ("NULL", "")
+        };
+        let (
+            cache_served_events,
+            cache_lookup_events,
+            cache_not_checked_events,
+            cache_unknown_events,
+        ): (i64, i64, i64, i64) = self.connection.query_row(
             &format!(
-                "SELECT count(*) FROM ranking_events e WHERE e.created_at_unix_ms >= ?1 \
-                 AND e.created_at_unix_ms <= ?2 AND e.decision = 'ranked' AND NOT {UNFINISHED_ROW_SQL} \
-                 AND NOT EXISTS (SELECT 1 FROM provider_attempts a WHERE a.owner_event_id = e.event_id)"
+                "SELECT coalesce(sum({cache_field} = 'hit'), 0),
+                        coalesce(sum({cache_field} IN ('hit', 'miss')), 0),
+                        coalesce(sum({cache_field} = 'not-checked'), 0),
+                        coalesce(sum({cache_field} IS NULL), 0)
+                 FROM ranking_events e {cache_join}
+                 WHERE e.created_at_unix_ms >= ?1 AND e.created_at_unix_ms <= ?2
+                   AND NOT {UNFINISHED_ROW_SQL}"
             ),
             params![since_unix_ms, as_of_unix_ms, IN_FLIGHT_REASON],
-            |r| r.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
-        let finished_rankings: i64 = self.connection.query_row(
-            &format!(
-                "SELECT count(*) FROM ranking_events e WHERE e.created_at_unix_ms >= ?1 \
-                 AND e.created_at_unix_ms <= ?2 AND e.decision = 'ranked' AND NOT {UNFINISHED_ROW_SQL}"
-            ),
-            params![since_unix_ms, as_of_unix_ms, IN_FLIGHT_REASON],
-            |r| r.get(0),
-        )?;
-        let cache_hit_rate = if finished_rankings > 0 {
-            Some(cache_served_events as f64 / finished_rankings as f64)
+        let cache_hit_rate = if cache_lookup_events > 0 {
+            Some(cache_served_events as f64 / cache_lookup_events as f64)
         } else {
             None
         };
@@ -3962,9 +4031,21 @@ impl LedgerStore {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
 
-        // Judged turns that owned no attempt of their own: served from a response another turn
-        // paid for. Counted because otherwise their effect on the ratio below is invisible.
+        // Count proved cache reuse separately from missing attempt records. A
+        // local explicit request, abstention, or early failure can own no attempt
+        // without ever consulting the cache. History without provenance remains
+        // unknown even when it contains a completed ranking and no attempt rows.
         let judged_turns_served_from_cache: i64 = self.connection.query_row(
+            &format!(
+                "SELECT count(*) FROM ranking_events e {cache_join}
+                 WHERE e.created_at_unix_ms >= ?1 AND e.created_at_unix_ms <= ?2
+                   AND NOT {UNFINISHED_ROW_SQL} AND {cache_field} = 'hit'
+                   AND EXISTS (SELECT 1 FROM judgments j WHERE j.attributed_event_id = e.event_id)"
+            ),
+            params![since_unix_ms, as_of_unix_ms, IN_FLIGHT_REASON],
+            |row| row.get(0),
+        )?;
+        let judged_turns_without_recorded_attempts: i64 = self.connection.query_row(
             "SELECT count(*) FROM ( \
                SELECT DISTINCT j.attributed_event_id AS event_id FROM judgments j \
                JOIN ranking_events e ON j.attributed_event_id = e.event_id \
@@ -3997,14 +4078,11 @@ impl LedgerStore {
         let cost_per_useful_suggestion = if useful_suggestions == 0 {
             "not estimable (0 useful labels in judged cohort)".to_string()
         } else if judged_cohort_attempts == 0 {
-            // Every judged turn reused a response it did not pay for. Dividing by `useful`
-            // here yields zero, and zero is a claim: it says a useful suggestion cost nothing,
-            // when what happened is that the spend belongs to turns outside this cohort.
-            // Attributing the owner's tokens to the follower instead would report the same
-            // spend twice as soon as the owner is judged too, so the honest answer is to
-            // decline the ratio and say why.
+            // Neither zero recorded attempts nor unknown cache provenance can
+            // establish that a useful suggestion cost nothing. Reused responses
+            // are only asserted when the invocation retained that observation.
             format!(
-                "not estimable (judged cohort owns no provider attempt; {judged_turns_served_from_cache} judged turn(s) reused a response paid for elsewhere)"
+                "not estimable (judged cohort has no recorded provider attempts; {judged_turns_served_from_cache} judged turn(s) confirmed reuse of a cached response)"
             )
         } else {
             // An attempt whose usage the provider never reported contributes nothing to the token
@@ -4022,9 +4100,9 @@ impl LedgerStore {
                 } else {
                     String::new()
                 },
-                if judged_turns_served_from_cache > 0 {
+                if judged_turns_without_recorded_attempts > 0 {
                     format!(
-                        "; excludes {judged_turns_served_from_cache} judged turn(s) that reused a response paid for elsewhere"
+                        "; {judged_turns_without_recorded_attempts} judged turn(s) have no recorded provider attempt; {judged_turns_served_from_cache} judged turn(s) confirmed reuse of a cached response"
                     )
                 } else {
                     String::new()
@@ -4047,10 +4125,14 @@ impl LedgerStore {
             known_total_tokens: (in_tokens + out_tokens) as u64,
             unknown_usage_attempts: unk_usage_attempts as u64,
             cache_served_events: cache_served_events as u64,
+            cache_lookup_events: cache_lookup_events as u64,
+            cache_not_checked_events: cache_not_checked_events as u64,
+            cache_unknown_events: cache_unknown_events as u64,
             cache_hit_rate,
             cost_per_useful_suggestion,
             tokens_per_useful_suggestion,
             judged_turns_served_from_cache: judged_turns_served_from_cache as u64,
+            judged_turns_without_recorded_attempts: judged_turns_without_recorded_attempts as u64,
             judged_cohort_unknown_usage_attempts: judged_cohort_unknown_usage as u64,
         };
 
@@ -4989,6 +5071,15 @@ impl LedgerStore {
                                 evidence.phase,
                             ],
                         )?;
+                        if schema_version >= CACHE_EVIDENCE_SCHEMA_VERSION {
+                            tx.execute(
+                                "UPDATE ranking_evidence SET cache_status = ?2 WHERE event_id = ?1",
+                                params![
+                                    event.event_id,
+                                    evidence.cache_status.map(CacheLookupStatus::as_str),
+                                ],
+                            )?;
+                        }
                     }
                     None => {
                         tx.execute(

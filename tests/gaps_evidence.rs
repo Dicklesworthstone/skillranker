@@ -273,7 +273,10 @@ fn gaps_cli_uses_captured_measurements_and_discloses_missing_history() {
         report["clusters"][0]["example_event_ids"],
         json!(["measured"])
     );
-    assert_eq!(report["source"]["schema_version"], 3);
+    assert_eq!(
+        report["source"]["schema_version"],
+        skillranker::storage::ledger::LEDGER_TARGET_SCHEMA_VERSION
+    );
     assert_eq!(report["source"]["upgrade_required_for_new_evidence"], false);
     assert_eq!(report["source"]["unrecorded_fields"], json!([]));
     assert_eq!(

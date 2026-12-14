@@ -374,7 +374,7 @@ fn migration_preview_then_apply_creates_wal_inclusive_backup_and_coordinates_gen
     let preview = store.migrate_preview().unwrap();
     assert_eq!(preview.current_version, 1);
     assert_eq!(preview.target_version, LEDGER_TARGET_SCHEMA_VERSION);
-    assert_eq!(preview.pending_migrations.len(), 2);
+    assert_eq!(preview.pending_migrations.len(), 3);
     assert_eq!(preview.pending_migrations[0].version, 2);
     assert_eq!(preview.pending_migrations[0].name, "v2-add-audit-log");
     assert!(!preview.pending_migrations[0].checksum.is_empty());
@@ -382,6 +382,11 @@ fn migration_preview_then_apply_creates_wal_inclusive_backup_and_coordinates_gen
     assert_eq!(
         preview.pending_migrations[1].name,
         "v3-retain-ranking-evidence"
+    );
+    assert_eq!(preview.pending_migrations[2].version, 4);
+    assert_eq!(
+        preview.pending_migrations[2].name,
+        "v4-retain-cache-provenance"
     );
     assert!(preview.required_headroom_bytes > 0);
 
@@ -391,7 +396,11 @@ fn migration_preview_then_apply_creates_wal_inclusive_backup_and_coordinates_gen
     assert_eq!(report.to_version, LEDGER_TARGET_SCHEMA_VERSION);
     assert_eq!(
         report.applied_migrations,
-        vec!["v2-add-audit-log", "v3-retain-ranking-evidence"]
+        vec![
+            "v2-add-audit-log",
+            "v3-retain-ranking-evidence",
+            "v4-retain-cache-provenance"
+        ]
     );
     assert!(report.backup_bytes > 0);
     assert!(report.backup_path.exists());
@@ -583,7 +592,7 @@ fn cli_ledger_subcommands_e2e() {
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(val["current_version"], 1);
     assert_eq!(val["target_version"], LEDGER_TARGET_SCHEMA_VERSION);
-    assert_eq!(val["pending_migrations"].as_array().unwrap().len(), 2);
+    assert_eq!(val["pending_migrations"].as_array().unwrap().len(), 3);
 
     // 6. Migrate apply
     let out = Command::new(bin)
@@ -596,6 +605,7 @@ fn cli_ledger_subcommands_e2e() {
     assert_eq!(val["to_version"], LEDGER_TARGET_SCHEMA_VERSION);
     assert_eq!(val["applied_migrations"][0], "v2-add-audit-log");
     assert_eq!(val["applied_migrations"][1], "v3-retain-ranking-evidence");
+    assert_eq!(val["applied_migrations"][2], "v4-retain-cache-provenance");
 
     // 7. Status now reports ready with no upgrade_available
     let out = Command::new(bin)
