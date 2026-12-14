@@ -4416,7 +4416,10 @@ fn format_stats_report(report: &crate::storage::StatsValueReport) -> String {
     }
     let _ = writeln!(out, "Note: {}", report.observations.caveat);
 
-    let _ = writeln!(out, "\n--- Judgments (Judged Cohort) ---");
+    let _ = writeln!(
+        out,
+        "\n--- Judgments (Raw Labels And Presented Suggestions) ---"
+    );
     let _ = writeln!(
         out,
         "Total judgments:          {}",
@@ -4438,11 +4441,34 @@ fn format_stats_report(report: &crate::storage::StatsValueReport) -> String {
         "Distinct judged events:   {}",
         report.judgments.distinct_judged_events
     );
+    let _ = writeln!(
+        out,
+        "Presented turns judged:   {} (resolved: {}, unknown-only: {})",
+        report.judgments.judged_emitted_events,
+        report.judgments.known_judged_emitted_events,
+        report.judgments.unknown_judged_emitted_events
+    );
+    let _ = writeln!(
+        out,
+        "Presented turns unjudged: {}",
+        report.judgments.unjudged_emitted_events
+    );
+    let _ = writeln!(
+        out,
+        "Turns with useful advice: {} (at least one shown skill judged useful)",
+        report.judgments.useful_emitted_events
+    );
+    let _ = writeln!(
+        out,
+        "Shown skills judged:      {} (unknown/conflicting: {})",
+        report.judgments.judged_presented_skills,
+        report.judgments.unknown_presented_skill_judgments
+    );
     if let Some(cov) = report.judgments.label_coverage_rate {
         let _ = writeln!(out, "Label coverage rate:      {:.1}%", cov * 100.0);
     }
     if let Some(ratio) = report.judgments.useful_ratio_in_judged {
-        let _ = writeln!(out, "Useful ratio in judged:   {:.1}%", ratio * 100.0);
+        let _ = writeln!(out, "Useful ratio in raw labels: {:.1}%", ratio * 100.0);
     }
 
     let _ = writeln!(out, "\n--- Provider Usage & Cost ---");
@@ -4495,6 +4521,18 @@ fn format_stats_report(report: &crate::storage::StatsValueReport) -> String {
         "Cost per useful suggestion: {}",
         report.provider.cost_per_useful_suggestion
     );
+    let _ = writeln!(
+        out,
+        "Judged presented cohort: {} attempts / {} known tokens",
+        report.provider.judged_cohort_attempts, report.provider.judged_cohort_known_tokens
+    );
+    if report.provider.judged_cohort_unknown_attempt_events > 0 {
+        let _ = writeln!(
+            out,
+            "  {} judged ranked turn(s) have unresolved attempt history; an exact token ratio is unavailable",
+            report.provider.judged_cohort_unknown_attempt_events
+        );
+    }
     if report.provider.judged_cohort_unknown_usage_attempts > 0 {
         // The token figure above is a floor, not a measurement, while this is above zero.
         let _ = writeln!(
@@ -4506,14 +4544,14 @@ fn format_stats_report(report: &crate::storage::StatsValueReport) -> String {
     if report.provider.judged_turns_served_from_cache > 0 {
         let _ = writeln!(
             out,
-            "  of the judged turns, {} have confirmed cache reuse",
+            "  of the judged presented turns, {} have confirmed cache reuse",
             report.provider.judged_turns_served_from_cache
         );
     }
     if report.provider.judged_turns_without_recorded_attempts > 0 {
         let _ = writeln!(
             out,
-            "  {} judged turn(s) have no recorded provider attempt; this alone does not establish cache reuse",
+            "  {} judged presented turn(s) have no recorded provider attempt; this alone does not establish cache reuse",
             report.provider.judged_turns_without_recorded_attempts
         );
     }

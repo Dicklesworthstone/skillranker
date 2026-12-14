@@ -253,7 +253,7 @@ fn empty_ledger_stats_reports_clean_zeros_and_not_estimable() {
     assert!(report.provider.cache_hit_rate.is_none());
     assert_eq!(
         report.provider.cost_per_useful_suggestion,
-        "not estimable (0 useful labels in judged cohort)"
+        "not estimable (0 confirmed useful emitted turns in judged cohort)"
     );
     assert!(report.provider.tokens_per_useful_suggestion.is_none());
     assert!(report.by_skill.is_none());
@@ -1197,7 +1197,12 @@ fn label_coverage_counts_distinct_judged_emissions_in_the_emission_cohort() {
                 inv.clock(),
                 &cx,
                 &event_fixture(id, "cli", decision, exposure, 50, base + 100),
-                &[],
+                &[candidate_fixture(
+                    id,
+                    "review",
+                    if decision == DecisionKind::Explicit { CandidateStage::Wide } else { CandidateStage::Rerank },
+                    Some(1),
+                )],
                 None,
                 &[],
                 stamp,
@@ -1296,7 +1301,7 @@ fn label_coverage_distinguishes_no_emissions_from_unjudged_emissions() {
                 50,
                 base + 300,
             ),
-            &[],
+            &[candidate_fixture("unjudged", "review", CandidateStage::Wide, Some(1))],
             None,
             &[],
             stamp,
@@ -1373,7 +1378,7 @@ fn judgments_and_cost_per_useful_suggestion_calculated() {
         base_time + 100,
     );
     store
-        .record_ranking_event_with_attempts(inv.clock(), &cx, &ev1, &[], None, &[att1], stamp)
+        .record_ranking_event_with_attempts(inv.clock(), &cx, &ev1, &[candidate_fixture("ev-j1", "review", CandidateStage::Rerank, Some(1))], None, &[att1], stamp)
         .expect("ev1");
 
     // Event 2: 1 attempt with 200 input, 200 output tokens (= 400 tokens)
@@ -1394,7 +1399,7 @@ fn judgments_and_cost_per_useful_suggestion_calculated() {
         base_time + 200,
     );
     store
-        .record_ranking_event_with_attempts(inv.clock(), &cx, &ev2, &[], None, &[att2], stamp)
+        .record_ranking_event_with_attempts(inv.clock(), &cx, &ev2, &[candidate_fixture("ev-j2", "test_runner", CandidateStage::Rerank, Some(1))], None, &[att2], stamp)
         .expect("ev2");
 
     // Event 3 (unlabeled): 1 attempt with 3000 tokens
@@ -1415,7 +1420,7 @@ fn judgments_and_cost_per_useful_suggestion_calculated() {
         base_time + 300,
     );
     store
-        .record_ranking_event_with_attempts(inv.clock(), &cx, &ev3, &[], None, &[att3], stamp)
+        .record_ranking_event_with_attempts(inv.clock(), &cx, &ev3, &[candidate_fixture("ev-j3", "review", CandidateStage::Rerank, Some(1))], None, &[att3], stamp)
         .expect("ev3");
 
     // Judgments:
@@ -1469,9 +1474,12 @@ fn judgments_and_cost_per_useful_suggestion_calculated() {
         report
             .provider
             .cost_per_useful_suggestion
-            .contains("2 attempts / 1400 tokens per useful suggestion")
+            .contains("2 attempts / 1400 known tokens per confirmed useful emitted turn")
     );
     assert_eq!(report.provider.tokens_per_useful_suggestion, Some(1400.0));
+    assert_eq!(report.provider.judged_cohort_attempts, 2);
+    assert_eq!(report.provider.judged_cohort_known_tokens, 1400);
+    assert_eq!(report.judgments.useful_emitted_events, 1);
 }
 
 #[test]
@@ -1836,7 +1844,7 @@ fn a_follower_that_reused_a_response_is_a_delivery_with_no_cost_of_its_own() {
             inv.clock(),
             &cx,
             &follower,
-            &[],
+            &[candidate_fixture("ev-follower", "review", CandidateStage::Rerank, Some(1))],
             None,
             &[],
             Some(&cache_evidence(CacheLookupStatus::Hit)),
@@ -2009,7 +2017,8 @@ fn the_tui_and_advisory_channels_keep_their_own_denominators() {
         .record_roster_snapshot(inv.clock(), &cx, &snapshot_fixture("snap-1", base), stamp)
         .expect("snapshot");
 
-    // One delivery in each of the four channels, plus an abstention in the TUI only.
+    // Three delivered channels and one shadow record, plus a TUI abstention.
+    // A legacy emitted marker on a shadow record must not turn shadow evaluation into advice.
     let rows = [
         (
             "ev-cli",
@@ -2072,12 +2081,17 @@ fn the_tui_and_advisory_channels_keep_their_own_denominators() {
         "a channel was merged into another: {:#?}",
         report.turns.by_channel
     );
-    for name in ["cli", "shadow", "advisory"] {
+    for name in ["cli", "advisory"] {
         let channel = by_channel[name];
         assert_eq!(channel.evaluated_turns, 1, "{name}: {channel:#?}");
         assert_eq!(channel.emitted, 1, "{name}: {channel:#?}");
         assert_eq!(channel.abstain, 0, "{name}: {channel:#?}");
     }
+    let shadow = by_channel["shadow"];
+    assert_eq!(shadow.evaluated_turns, 1);
+    assert_eq!(shadow.emitted, 0);
+    assert_eq!(shadow.muted, 1);
+    assert_eq!(report.turns.emitted_suggestions, 3);
     // The TUI carries two turns of its own, and its abstention stays in its own denominator.
     let tui = by_channel["tui"];
     assert_eq!(tui.evaluated_turns, 2, "{tui:#?}");
@@ -2139,7 +2153,7 @@ fn a_judged_attempt_with_unknown_usage_is_not_silently_costed_at_zero() {
             inv.clock(),
             &cx,
             &event,
-            &[],
+            &[candidate_fixture("ev-1", "review", CandidateStage::Rerank, Some(1))],
             None,
             &[known, silent],
             stamp,
@@ -2170,12 +2184,460 @@ fn a_judged_attempt_with_unknown_usage_is_not_silently_costed_at_zero() {
         report.provider
     );
 
-    // The ratio is computed from 100 known tokens over two attempts, one of whose cost is
-    // unknown. Saying "50 tokens per useful suggestion" without that qualification presents a
-    // lower bound as a measurement.
+    // The known subtotal is 100 tokens for one useful emitted turn. One owned attempt
+    // has unknown usage, so the numeric ratio stays absent and the prose qualifies the subtotal.
+    assert_eq!(report.provider.judged_cohort_known_tokens, 100);
+    assert_eq!(report.provider.judged_cohort_unknown_usage_attempts, 1);
+    assert!(report.provider.tokens_per_useful_suggestion.is_none());
     let text = &report.provider.cost_per_useful_suggestion;
     assert!(
         text.contains("unknown") || text.contains("lower bound"),
         "the cost figure omits an attempt whose usage is unknown without saying so: {text}"
+    );
+}
+
+#[test]
+fn presented_cohorts_exclude_hidden_hook_shadow_and_untimely_labels() {
+    let (inv, cx) = test_invocation();
+    let (_, mut store) = ready_store("presented-cohorts", &inv, &cx);
+    let base = 1_000_000u64;
+    let stamp = store.stamp();
+    store
+        .record_roster_snapshot(inv.clock(), &cx, &snapshot_fixture("snap-1", base), stamp)
+        .expect("snapshot");
+
+    for (id, channel, decision, exposure, paid) in [
+        (
+            "good",
+            "cli",
+            DecisionKind::Ranked,
+            ExposureState::Emitted,
+            true,
+        ),
+        (
+            "corrected",
+            "cli",
+            DecisionKind::Ranked,
+            ExposureState::Emitted,
+            true,
+        ),
+        (
+            "hidden-only",
+            "cli",
+            DecisionKind::Ranked,
+            ExposureState::Emitted,
+            true,
+        ),
+        (
+            "hook",
+            "advisory-hook",
+            DecisionKind::Ranked,
+            ExposureState::Emitted,
+            true,
+        ),
+        (
+            "conflict",
+            "cli",
+            DecisionKind::Ranked,
+            ExposureState::Emitted,
+            true,
+        ),
+        (
+            "shadow",
+            "shadow",
+            DecisionKind::Ranked,
+            ExposureState::Emitted,
+            true,
+        ),
+        (
+            "explicit",
+            "cli",
+            DecisionKind::Explicit,
+            ExposureState::Acknowledged,
+            false,
+        ),
+        (
+            "future",
+            "cli",
+            DecisionKind::Ranked,
+            ExposureState::Emitted,
+            true,
+        ),
+        (
+            "predated",
+            "cli",
+            DecisionKind::Ranked,
+            ExposureState::Emitted,
+            false,
+        ),
+    ] {
+        let event = event_fixture(id, channel, decision, exposure, 300, base + 100);
+        let stage = if decision == DecisionKind::Explicit {
+            CandidateStage::Wide
+        } else {
+            CandidateStage::Rerank
+        };
+        let mut candidates = vec![candidate_fixture(id, "review", stage, Some(1))];
+        if matches!(id, "good" | "hook" | "corrected" | "hidden-only") {
+            candidates.push(candidate_fixture(
+                id,
+                "test_runner",
+                CandidateStage::Rerank,
+                if matches!(id, "good" | "hook") {
+                    Some(2)
+                } else {
+                    None
+                },
+            ));
+        }
+        let attempts = if paid {
+            vec![attempt_fixture(
+                &format!("att-{id}"),
+                id,
+                Some(80),
+                Some(20),
+                AttemptStatus::Completed,
+                base + 100,
+            )]
+        } else {
+            Vec::new()
+        };
+        let stamp = store.stamp();
+        store
+            .record_ranking_event_with_attempts(
+                inv.clock(),
+                &cx,
+                &event,
+                &candidates,
+                None,
+                &attempts,
+                stamp,
+            )
+            .expect("event");
+    }
+    for (id, event, skill, label, at) in [
+        (
+            "good-1",
+            "good",
+            "review",
+            JudgmentLabel::Useful,
+            base + 300,
+        ),
+        (
+            "good-2",
+            "good",
+            "review",
+            JudgmentLabel::Useful,
+            base + 301,
+        ),
+        (
+            "good-unknown",
+            "good",
+            "test_runner",
+            JudgmentLabel::Neutral,
+            base + 300,
+        ),
+        (
+            "bad-original",
+            "corrected",
+            "review",
+            JudgmentLabel::Harmful,
+            base + 300,
+        ),
+        (
+            "good-alternative",
+            "corrected",
+            "test_runner",
+            JudgmentLabel::Useful,
+            base + 300,
+        ),
+        (
+            "hidden-label",
+            "hidden-only",
+            "test_runner",
+            JudgmentLabel::Useful,
+            base + 300,
+        ),
+        (
+            "hook-second",
+            "hook",
+            "test_runner",
+            JudgmentLabel::Useful,
+            base + 300,
+        ),
+        (
+            "conflict-1",
+            "conflict",
+            "review",
+            JudgmentLabel::Useful,
+            base + 300,
+        ),
+        (
+            "conflict-2",
+            "conflict",
+            "review",
+            JudgmentLabel::Neutral,
+            base + 301,
+        ),
+        (
+            "shadow-label",
+            "shadow",
+            "review",
+            JudgmentLabel::Useful,
+            base + 300,
+        ),
+        (
+            "local-label",
+            "explicit",
+            "review",
+            JudgmentLabel::Useful,
+            base + 300,
+        ),
+        (
+            "future-label",
+            "future",
+            "review",
+            JudgmentLabel::Useful,
+            base + 2_000,
+        ),
+        (
+            "predated-label",
+            "predated",
+            "review",
+            JudgmentLabel::Useful,
+            base + 50,
+        ),
+    ] {
+        let stamp = store.stamp();
+        store
+            .record_judgment(
+                inv.clock(),
+                &cx,
+                &judgment_fixture(id, event, skill, label, at),
+                stamp,
+            )
+            .expect("judgment");
+    }
+
+    let report = store
+        .query_value_stats(base as i64, (base + 1_000) as i64, false)
+        .expect("frozen report");
+    assert_eq!(report.turns.emitted_suggestions, 8);
+    assert_eq!(report.turns.muted_or_suppressed, 1);
+    assert_eq!(report.judgments.total_judgments, 11);
+    assert_eq!(report.judgments.useful, 8);
+    assert_eq!(report.judgments.judged_emitted_events, 4);
+    assert_eq!(report.judgments.known_judged_emitted_events, 3);
+    assert_eq!(report.judgments.useful_emitted_events, 2);
+    assert_eq!(report.judgments.unknown_judged_emitted_events, 1);
+    assert_eq!(report.judgments.unjudged_emitted_events, 4);
+    assert_eq!(report.judgments.judged_presented_skills, 5);
+    assert_eq!(report.judgments.unknown_presented_skill_judgments, 2);
+    assert_eq!(report.judgments.label_coverage_rate, Some(0.5));
+    assert_eq!(report.provider.judged_cohort_attempts, 3);
+    assert_eq!(report.provider.judged_cohort_known_tokens, 300);
+    assert_eq!(report.provider.judged_turns_without_recorded_attempts, 1);
+    assert_eq!(report.provider.judged_cohort_unknown_attempt_events, 0);
+    assert_eq!(report.provider.tokens_per_useful_suggestion, Some(150.0));
+    let shadow = report
+        .turns
+        .by_channel
+        .iter()
+        .find(|row| row.channel == "shadow")
+        .unwrap();
+    assert_eq!(shadow.emitted, 0);
+    assert_eq!(shadow.muted, 1);
+
+    let later = store
+        .query_value_stats(base as i64, (base + 3_000) as i64, false)
+        .expect("later report");
+    assert_eq!(later.judgments.judged_emitted_events, 5);
+    assert_eq!(later.judgments.useful_emitted_events, 3);
+    assert_eq!(later.provider.judged_cohort_attempts, 4);
+    assert_eq!(later.provider.judged_cohort_known_tokens, 400);
+}
+
+#[test]
+fn matched_attempts_obey_admission_and_completion_cutoffs() {
+    let (inv, cx) = test_invocation();
+    let (_, mut store) = ready_store("attempt-cutoffs", &inv, &cx);
+    let base = 1_000_000u64;
+    let event = event_fixture(
+        "ev-cutoff",
+        "cli",
+        DecisionKind::Ranked,
+        ExposureState::Emitted,
+        300,
+        base + 100,
+    );
+    // The first admission predates final event insertion, which is legitimate when
+    // optional in-flight recording failed. Later completion and retry rows are retained
+    // now but must not leak backward into a report frozen before they happened.
+    let first = attempt_fixture(
+        "first",
+        "ev-cutoff",
+        Some(80),
+        Some(20),
+        AttemptStatus::Completed,
+        base + 10,
+    );
+    let mut pending = attempt_fixture(
+        "pending",
+        "ev-cutoff",
+        Some(800),
+        Some(200),
+        AttemptStatus::Completed,
+        base + 300,
+    );
+    pending.completed_at_unix_ms = Some(base + 1_100);
+    let future = attempt_fixture(
+        "future",
+        "ev-cutoff",
+        Some(80),
+        Some(20),
+        AttemptStatus::Completed,
+        base + 1_200,
+    );
+    let stamp = store.stamp();
+    store
+        .record_ranking_event_with_attempts(
+            inv.clock(),
+            &cx,
+            &event,
+            &[candidate_fixture(
+                "ev-cutoff",
+                "review",
+                CandidateStage::Rerank,
+                Some(1),
+            )],
+            Some(&snapshot_fixture("snap-1", base)),
+            &[first, pending, future],
+            stamp,
+        )
+        .expect("event");
+    let stamp = store.stamp();
+    store
+        .record_judgment(
+            inv.clock(),
+            &cx,
+            &judgment_fixture(
+                "useful",
+                "ev-cutoff",
+                "review",
+                JudgmentLabel::Useful,
+                base + 200,
+            ),
+            stamp,
+        )
+        .expect("judgment");
+
+    let report = store
+        .query_value_stats(base as i64, (base + 1_000) as i64, false)
+        .expect("frozen report");
+    assert_eq!(report.provider.total_attempts, 2);
+    assert_eq!(report.provider.completed_attempts, 1);
+    assert_eq!(report.provider.unknown_attempts, 1);
+    assert_eq!(report.provider.known_total_tokens, 100);
+    assert_eq!(report.provider.unknown_usage_attempts, 1);
+    assert_eq!(report.provider.judged_cohort_attempts, 2);
+    assert_eq!(report.provider.judged_cohort_known_tokens, 100);
+    assert_eq!(report.provider.judged_cohort_unknown_usage_attempts, 1);
+    assert!(report.provider.tokens_per_useful_suggestion.is_none());
+
+    let later = store
+        .query_value_stats(base as i64, (base + 2_000) as i64, false)
+        .expect("later report");
+    assert_eq!(later.provider.total_attempts, 3);
+    assert_eq!(later.provider.completed_attempts, 3);
+    assert_eq!(later.provider.judged_cohort_attempts, 3);
+    assert_eq!(later.provider.judged_cohort_known_tokens, 1_200);
+    assert_eq!(later.provider.tokens_per_useful_suggestion, Some(1_200.0));
+}
+
+#[test]
+fn missing_attempt_history_withholds_an_exact_ratio_without_misclassifying_local_or_cached_turns() {
+    let (inv, cx) = test_invocation();
+    let (_, mut store) = ready_store("unknown-attempt-history", &inv, &cx);
+    let base = 1_000_000u64;
+    let stamp = store.stamp();
+    store
+        .record_roster_snapshot(inv.clock(), &cx, &snapshot_fixture("snap-1", base), stamp)
+        .expect("snapshot");
+    for (id, decision, cache_status) in [
+        ("paid", DecisionKind::Ranked, Some(CacheLookupStatus::Miss)),
+        ("legacy", DecisionKind::Ranked, None),
+        ("cached", DecisionKind::Ranked, Some(CacheLookupStatus::Hit)),
+        (
+            "explicit",
+            DecisionKind::Explicit,
+            Some(CacheLookupStatus::NotChecked),
+        ),
+    ] {
+        let event = event_fixture(id, "cli", decision, ExposureState::Emitted, 300, base + 100);
+        let stage = if decision == DecisionKind::Explicit {
+            CandidateStage::Wide
+        } else {
+            CandidateStage::Rerank
+        };
+        let attempts = if id == "paid" {
+            vec![attempt_fixture(
+                "att-paid",
+                id,
+                Some(80),
+                Some(20),
+                AttemptStatus::Completed,
+                base + 100,
+            )]
+        } else {
+            Vec::new()
+        };
+        let stamp = store.stamp();
+        store
+            .record_ranking_event_with_evidence(
+                inv.clock(),
+                &cx,
+                &event,
+                &[candidate_fixture(id, "review", stage, Some(1))],
+                None,
+                &attempts,
+                Some(&RankingEvidence {
+                    cache_status,
+                    ..RankingEvidence::default()
+                }),
+                stamp,
+            )
+            .expect("event");
+        let stamp = store.stamp();
+        store
+            .record_judgment(
+                inv.clock(),
+                &cx,
+                &judgment_fixture(
+                    &format!("label-{id}"),
+                    id,
+                    "review",
+                    JudgmentLabel::Useful,
+                    base + 300,
+                ),
+                stamp,
+            )
+            .expect("judgment");
+    }
+
+    let report = store
+        .query_value_stats(base as i64, (base + 1_000) as i64, false)
+        .expect("report");
+    assert_eq!(report.judgments.useful_emitted_events, 4);
+    assert_eq!(report.provider.judged_cohort_attempts, 1);
+    assert_eq!(report.provider.judged_cohort_known_tokens, 100);
+    assert_eq!(report.provider.judged_turns_without_recorded_attempts, 3);
+    assert_eq!(report.provider.judged_turns_served_from_cache, 1);
+    assert_eq!(report.provider.judged_cohort_unknown_attempt_events, 1);
+    assert!(report.provider.tokens_per_useful_suggestion.is_none());
+    assert!(
+        report
+            .provider
+            .cost_per_useful_suggestion
+            .starts_with("not estimable")
     );
 }

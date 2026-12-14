@@ -77,7 +77,8 @@ const UNFINISHED_ROW_SQL: &str =
 
 // Both attribution and historical adoption reports need the skill the surface
 // actually presented. Ranked Claude hooks show only the first returned skill.
-const EXPOSED_CANDIDATE_SQL: &str = "candidate.excluded = 0 AND candidate.rank_position IS NOT NULL
+const EXPOSED_CANDIDATE_SQL: &str = "event.mode_channel != 'shadow'
+    AND candidate.excluded = 0 AND candidate.rank_position IS NOT NULL
     AND ((event.decision = 'ranked' AND candidate.stage = 'rerank'
         AND (event.mode_channel NOT IN ('advisory-hook', 'hook') OR candidate.rank_position = 1))
       OR (event.decision = 'explicit' AND candidate.stage = 'wide'))";
@@ -744,6 +745,27 @@ pub struct JudgmentMetrics {
     pub harmful: u64,
     pub neutral: u64,
     pub distinct_judged_events: u64,
+    /// Emitted turns with a judgment of at least one actually presented skill.
+    #[serde(default)]
+    pub judged_emitted_events: u64,
+    /// Judged emitted turns with at least one unanimous useful/harmful skill judgment.
+    #[serde(default)]
+    pub known_judged_emitted_events: u64,
+    /// Emitted turns with at least one unanimously useful presented skill.
+    /// This does not establish that every suggestion on the turn was useful.
+    #[serde(default)]
+    pub useful_emitted_events: u64,
+    /// Judged emitted turns whose presented-skill labels are all unresolved.
+    #[serde(default)]
+    pub unknown_judged_emitted_events: u64,
+    /// Emitted turns with no timely judgment matched to a presented skill.
+    #[serde(default)]
+    pub unjudged_emitted_events: u64,
+    #[serde(default)]
+    pub judged_presented_skills: u64,
+    /// Neutral or conflicting per-skill labels, including on otherwise known turns.
+    #[serde(default)]
+    pub unknown_presented_skill_judgments: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label_coverage_rate: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -782,9 +804,19 @@ pub struct ProviderMetrics {
     /// neither cache reuse nor that no request was ever sent.
     #[serde(default)]
     pub judged_turns_without_recorded_attempts: u64,
-    /// Judged-cohort attempts whose usage the provider never reported, counted by the same
-    /// predicate as `unknown_usage_attempts`. While this is above zero the cohort's token total
-    /// is a lower bound: those attempts were paid for and contribute nothing to the sum.
+    /// Attempts owned by the same judged emitted-turn cohort as the usefulness denominator.
+    #[serde(default)]
+    pub judged_cohort_attempts: u64,
+    /// Known token subtotal of those attempts; unknown usage is reported separately.
+    #[serde(default)]
+    pub judged_cohort_known_tokens: u64,
+    /// Judged ranked turns with neither an in-cutoff attempt nor confirmed cache reuse.
+    /// Their provider cost is unknown, unlike a locally resolved explicit request.
+    #[serde(default)]
+    pub judged_cohort_unknown_attempt_events: u64,
+    /// Judged-cohort attempts without complete usage at the report cutoff, counted by the
+    /// same predicate as `unknown_usage_attempts`. While this is above zero the cohort's
+    /// known token subtotal is a lower bound, including any partially reported usage.
     pub judged_cohort_unknown_usage_attempts: u64,
 }
 
@@ -3819,7 +3851,7 @@ impl LedgerStore {
             |r| r.get(0),
         )?;
         let emitted_suggestions: i64 = self.connection.query_row(
-            "SELECT count(*) FROM ranking_events WHERE created_at_unix_ms >= ?1 AND created_at_unix_ms <= ?2 AND decision IN ('ranked', 'explicit') AND exposure_state IN ('emitted', 'acknowledged')",
+            "SELECT count(*) FROM ranking_events WHERE created_at_unix_ms >= ?1 AND created_at_unix_ms <= ?2 AND decision IN ('ranked', 'explicit') AND exposure_state IN ('emitted', 'acknowledged') AND mode_channel != 'shadow'",
             [since_unix_ms, as_of_unix_ms],
             |r| r.get(0),
         )?;
@@ -3829,7 +3861,7 @@ impl LedgerStore {
             |r| r.get(0),
         )?;
         let muted_or_suppressed: i64 = self.connection.query_row(
-            "SELECT count(*) FROM ranking_events WHERE created_at_unix_ms >= ?1 AND created_at_unix_ms <= ?2 AND decision = 'ranked' AND exposure_state IN ('generated', 'prepared')",
+            "SELECT count(*) FROM ranking_events WHERE created_at_unix_ms >= ?1 AND created_at_unix_ms <= ?2 AND decision = 'ranked' AND (exposure_state IN ('generated', 'prepared') OR mode_channel = 'shadow')",
             [since_unix_ms, as_of_unix_ms],
             |r| r.get(0),
         )?;
@@ -3862,9 +3894,9 @@ impl LedgerStore {
         // Channels
         let mut channel_stmt = self.connection.prepare(&format!(
             "SELECT mode_channel, count(*), \
-             sum(CASE WHEN decision IN ('ranked', 'explicit') AND exposure_state IN ('emitted', 'acknowledged') THEN 1 ELSE 0 END), \
+             sum(CASE WHEN decision IN ('ranked', 'explicit') AND exposure_state IN ('emitted', 'acknowledged') AND mode_channel != 'shadow' THEN 1 ELSE 0 END), \
              sum(CASE WHEN decision = 'abstain' THEN 1 ELSE 0 END), \
-             sum(CASE WHEN decision = 'ranked' AND exposure_state IN ('generated', 'prepared') THEN 1 ELSE 0 END), \
+             sum(CASE WHEN decision = 'ranked' AND (exposure_state IN ('generated', 'prepared') OR mode_channel = 'shadow') THEN 1 ELSE 0 END), \
              sum(CASE WHEN decision = 'unavailable' AND NOT {UNFINISHED_ROW_SQL} THEN 1 ELSE 0 END), \
              sum(CASE WHEN {UNFINISHED_ROW_SQL} THEN 1 ELSE 0 END) \
              FROM ranking_events WHERE created_at_unix_ms >= ?1 AND created_at_unix_ms <= ?2 \
@@ -4033,38 +4065,92 @@ impl LedgerStore {
             caveat: "Observed adoption is not task success; a recommendation can cause its own observed load without proving counterfactual benefit.".into(),
         };
 
-        // 4. Judgments
-        let (total_judgments, useful, harmful, neutral, distinct_judged, judged_emissions): (
-            i64,
+        // 4. Raw judgments remain separate from judgments of presented advice.
+        // A correction can label an unshown alternative useful. That is library
+        // feedback, not evidence that the original emitted advice was useful.
+        let (total_judgments, useful, harmful, neutral, distinct_judged): (
             i64,
             i64,
             i64,
             i64,
             i64,
         ) = self.connection.query_row(
-            "SELECT count(*), \
-             coalesce(sum(CASE WHEN j.label = 'useful' THEN 1 ELSE 0 END), 0), \
-             coalesce(sum(CASE WHEN j.label = 'harmful' THEN 1 ELSE 0 END), 0), \
-             coalesce(sum(CASE WHEN j.label = 'neutral' THEN 1 ELSE 0 END), 0), \
-             count(DISTINCT j.attributed_event_id), \
-             count(DISTINCT CASE WHEN e.decision IN ('ranked', 'explicit') \
-               AND e.exposure_state IN ('emitted', 'acknowledged') THEN e.event_id END) \
-             FROM judgments j JOIN ranking_events e ON j.attributed_event_id = e.event_id \
-             WHERE e.created_at_unix_ms >= ?1 AND e.created_at_unix_ms <= ?2",
+            "SELECT count(*),
+                    coalesce(sum(j.label = 'useful'), 0),
+                    coalesce(sum(j.label = 'harmful'), 0),
+                    coalesce(sum(j.label = 'neutral'), 0),
+                    count(DISTINCT j.attributed_event_id)
+             FROM judgments j JOIN ranking_events e ON j.attributed_event_id = e.event_id
+             WHERE e.created_at_unix_ms >= ?1 AND e.created_at_unix_ms <= ?2
+               AND j.created_at_unix_ms >= e.created_at_unix_ms
+               AND j.created_at_unix_ms <= ?2",
             [since_unix_ms, as_of_unix_ms],
-            |r| {
+            |row| {
                 Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
                 ))
             },
         )?;
-        // Raw judgments include shadow and abstained turns; coverage must use
-        // the same emitted-suggestion cohort as its denominator.
+        // One shared presentation predicate drives label coverage, useful turns,
+        // and their matched attempt/token/cache cohorts. Resolve each shown skill
+        // before counting its event: duplicate assessors cannot multiply a turn,
+        // conflicting or neutral labels remain unknown, and hook runner-ups were
+        // never presented. Labels after as_of cannot affect this report.
+        let emitted_judgment_cte = format!(
+            "WITH presented_judgments AS (
+                 SELECT event.event_id, candidate.skill_id,
+                        MIN(j.label) AS min_label, MAX(j.label) AS max_label
+                 FROM ranking_events event
+                 JOIN ranking_candidates candidate ON candidate.event_id = event.event_id
+                 JOIN judgments j ON j.attributed_event_id = event.event_id
+                                 AND j.skill_id = candidate.skill_id
+                 WHERE event.created_at_unix_ms >= ?1 AND event.created_at_unix_ms <= ?2
+                   AND event.decision IN ('ranked', 'explicit')
+                   AND event.exposure_state IN ('emitted', 'acknowledged')
+                   AND j.created_at_unix_ms >= event.created_at_unix_ms
+                   AND j.created_at_unix_ms <= ?2
+                   AND {EXPOSED_CANDIDATE_SQL}
+                 GROUP BY event.event_id, candidate.skill_id
+             ), judged_events AS (
+                 SELECT event_id,
+                        MAX(min_label = 'useful' AND max_label = 'useful') AS useful,
+                        MAX(min_label = max_label AND min_label IN ('useful', 'harmful')) AS known
+                 FROM presented_judgments GROUP BY event_id
+             )"
+        );
+        let (
+            judged_emissions,
+            known_judged_emissions,
+            useful_suggestions,
+            unknown_judged_emissions,
+            judged_presented_skills,
+            unknown_presented_skill_judgments,
+        ): (i64, i64, i64, i64, i64, i64) = self.connection.query_row(
+            &format!(
+                "{emitted_judgment_cte}
+                 SELECT count(*), coalesce(sum(known), 0), coalesce(sum(useful), 0),
+                        coalesce(sum(known = 0), 0),
+                        (SELECT count(*) FROM presented_judgments),
+                        (SELECT count(*) FROM presented_judgments
+                         WHERE NOT (min_label = max_label AND min_label IN ('useful', 'harmful')))
+                 FROM judged_events"
+            ),
+            [since_unix_ms, as_of_unix_ms],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )?;
         let label_coverage_rate = if emitted_suggestions > 0 {
             Some(judged_emissions as f64 / emitted_suggestions as f64)
         } else {
@@ -4081,21 +4167,33 @@ impl LedgerStore {
             harmful: harmful as u64,
             neutral: neutral as u64,
             distinct_judged_events: distinct_judged as u64,
+            judged_emitted_events: judged_emissions as u64,
+            known_judged_emitted_events: known_judged_emissions as u64,
+            useful_emitted_events: useful_suggestions as u64,
+            unknown_judged_emitted_events: unknown_judged_emissions as u64,
+            unjudged_emitted_events: (emitted_suggestions as u64)
+                .saturating_sub(judged_emissions as u64),
+            judged_presented_skills: judged_presented_skills as u64,
+            unknown_presented_skill_judgments: unknown_presented_skill_judgments as u64,
             label_coverage_rate,
             useful_ratio_in_judged,
         };
 
         // 5. Provider Attempts & Cost
+        // A later retry or completion of an old event cannot alter what was
+        // observed at this report's frozen cutoff. Pending-at-cutoff usage stays
+        // unknown even when this row now contains its eventual response.
         let (tot_attempts, comp_attempts, fail_attempts, unk_attempts, in_tokens, out_tokens, unk_usage_attempts): (i64, i64, i64, i64, i64, i64, i64) = self.connection.query_row(
-            "SELECT count(*), \
-             coalesce(sum(CASE WHEN a.status = 'completed' THEN 1 ELSE 0 END), 0), \
-             coalesce(sum(CASE WHEN a.status = 'failed' THEN 1 ELSE 0 END), 0), \
-             coalesce(sum(CASE WHEN a.status NOT IN ('completed', 'failed') THEN 1 ELSE 0 END), 0), \
-             coalesce(sum(coalesce(a.input_tokens, 0)), 0), \
-             coalesce(sum(coalesce(a.output_tokens, 0)), 0), \
-             coalesce(sum(CASE WHEN a.input_tokens IS NULL OR a.output_tokens IS NULL OR a.status != 'completed' THEN 1 ELSE 0 END), 0) \
-             FROM provider_attempts a JOIN ranking_events e ON a.owner_event_id = e.event_id \
-             WHERE e.created_at_unix_ms >= ?1 AND e.created_at_unix_ms <= ?2",
+            "SELECT count(*),
+             coalesce(sum(a.status = 'completed' AND a.completed_at_unix_ms <= ?2), 0),
+             coalesce(sum(a.status = 'failed' AND a.completed_at_unix_ms <= ?2), 0),
+             coalesce(sum(a.status NOT IN ('completed', 'failed') OR a.completed_at_unix_ms IS NULL OR a.completed_at_unix_ms > ?2), 0),
+             coalesce(sum(CASE WHEN a.completed_at_unix_ms <= ?2 THEN coalesce(a.input_tokens, 0) ELSE 0 END), 0),
+             coalesce(sum(CASE WHEN a.completed_at_unix_ms <= ?2 THEN coalesce(a.output_tokens, 0) ELSE 0 END), 0),
+             coalesce(sum(a.input_tokens IS NULL OR a.output_tokens IS NULL OR a.status != 'completed' OR a.completed_at_unix_ms IS NULL OR a.completed_at_unix_ms > ?2), 0)
+             FROM provider_attempts a JOIN ranking_events e ON a.owner_event_id = e.event_id
+             WHERE e.created_at_unix_ms >= ?1 AND e.created_at_unix_ms <= ?2
+               AND a.admitted_at_unix_ms <= ?2",
             [since_unix_ms, as_of_unix_ms],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )?;
@@ -4139,77 +4237,71 @@ impl LedgerStore {
             None
         };
 
-        // Judged cohort attempts & tokens
-        // Each attempt is counted once, against the set of judged events rather than
-        // against the judgments themselves. Joining attempts to judgments directly
-        // repeats every attempt once per label on its turn, so a turn labelled twice —
-        // two reviewers, or a revised label — would report twice the tokens it spent
-        // without a single extra token having been spent. What a turn cost is a
-        // property of the turn, not of how many times anyone judged it.
-        // The third column uses the same predicate as `unknown_usage_attempts` above, so the
-        // cohort figure and the window figure mean the same thing by construction.
-        let (judged_cohort_tokens, judged_cohort_attempts, judged_cohort_unknown_usage): (
-            i64,
-            i64,
-            i64,
-        ) = self.connection.query_row(
-            "SELECT coalesce(sum(coalesce(a.input_tokens, 0) + coalesce(a.output_tokens, 0)), 0), count(*), \
-             coalesce(sum(CASE WHEN a.input_tokens IS NULL OR a.output_tokens IS NULL OR a.status != 'completed' THEN 1 ELSE 0 END), 0) \
-             FROM provider_attempts a WHERE a.owner_event_id IN ( \
-               SELECT DISTINCT j.attributed_event_id FROM judgments j \
-               JOIN ranking_events e ON j.attributed_event_id = e.event_id \
-               WHERE e.created_at_unix_ms >= ?1 AND e.created_at_unix_ms <= ?2 \
-             )",
+        // Match each attempt once to the same presented-advice cohort. An
+        // unshown alternative, a shadow judgment, or repeated labels cannot
+        // change this numerator or turn a corrected bad suggestion into a win.
+        let (judged_cohort_tokens, judged_cohort_attempts, judged_cohort_unknown_usage):
+            (i64, i64, i64) = self.connection.query_row(
+            &format!(
+                "{emitted_judgment_cte}
+                 SELECT coalesce(sum(CASE WHEN a.completed_at_unix_ms <= ?2
+                                         THEN coalesce(a.input_tokens, 0) + coalesce(a.output_tokens, 0)
+                                         ELSE 0 END), 0),
+                        count(*),
+                        coalesce(sum(a.input_tokens IS NULL OR a.output_tokens IS NULL
+                                     OR a.status != 'completed' OR a.completed_at_unix_ms IS NULL
+                                     OR a.completed_at_unix_ms > ?2), 0)
+                 FROM provider_attempts a
+                 JOIN judged_events judged ON judged.event_id = a.owner_event_id
+                 WHERE a.admitted_at_unix_ms <= ?2"
+            ),
             [since_unix_ms, as_of_unix_ms],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-
-        // Count proved cache reuse separately from missing attempt records. A
-        // local explicit request, abstention, or early failure can own no attempt
-        // without ever consulting the cache. History without provenance remains
-        // unknown even when it contains a completed ranking and no attempt rows.
         let judged_turns_served_from_cache: i64 = self.connection.query_row(
             &format!(
-                "SELECT count(*) FROM ranking_events e {cache_join}
-                 WHERE e.created_at_unix_ms >= ?1 AND e.created_at_unix_ms <= ?2
-                   AND NOT {UNFINISHED_ROW_SQL} AND {cache_field} = 'hit'
-                   AND EXISTS (SELECT 1 FROM judgments j WHERE j.attributed_event_id = e.event_id)"
+                "{emitted_judgment_cte}
+                 SELECT count(*) FROM judged_events judged
+                 JOIN ranking_events e ON e.event_id = judged.event_id
+                 {cache_join}
+                 WHERE {cache_field} = 'hit'"
             ),
-            params![since_unix_ms, as_of_unix_ms, IN_FLIGHT_REASON],
+            [since_unix_ms, as_of_unix_ms],
             |row| row.get(0),
         )?;
         let judged_turns_without_recorded_attempts: i64 = self.connection.query_row(
-            "SELECT count(*) FROM ( \
-               SELECT DISTINCT j.attributed_event_id AS event_id FROM judgments j \
-               JOIN ranking_events e ON j.attributed_event_id = e.event_id \
-               WHERE e.created_at_unix_ms >= ?1 AND e.created_at_unix_ms <= ?2 \
-             ) judged WHERE NOT EXISTS ( \
-               SELECT 1 FROM provider_attempts a WHERE a.owner_event_id = judged.event_id \
-             )",
+            &format!(
+                "{emitted_judgment_cte}
+                 SELECT count(*) FROM judged_events judged
+                 WHERE NOT EXISTS (SELECT 1 FROM provider_attempts a
+                                   WHERE a.owner_event_id = judged.event_id
+                                     AND a.admitted_at_unix_ms <= ?2)"
+            ),
             [since_unix_ms, as_of_unix_ms],
-            |r| r.get(0),
+            |row| row.get(0),
         )?;
 
-        // A useful *suggestion* is a turn somebody found useful, not a label. Three skills judged
-        // useful on one emission are three labels and one suggestion, and the numerator already
-        // counts a turn's attempts once per turn rather than once per label — that was the point of
-        // aggregating against distinct judged events. Dividing turn-scoped attempts by a label count
-        // measured two different things against each other, so one turn's single attempt divided by
-        // three labels rounded to "0 attempts" printed beside a nonzero token figure. The rest of
-        // the report already treats a suggestion as a turn: `label_coverage_rate` is distinct judged
-        // events over emitted suggestions.
-        let useful_suggestions: i64 = self.connection.query_row(
-            "SELECT count(*) FROM ( \
-               SELECT DISTINCT j.attributed_event_id FROM judgments j \
-               JOIN ranking_events e ON j.attributed_event_id = e.event_id \
-               WHERE e.created_at_unix_ms >= ?1 AND e.created_at_unix_ms <= ?2 AND j.label = 'useful' \
-             )",
+        let judged_cohort_unknown_attempt_events: i64 = self.connection.query_row(
+            &format!(
+                "{emitted_judgment_cte}
+                 SELECT count(*) FROM judged_events judged
+                 JOIN ranking_events e ON e.event_id = judged.event_id
+                 {cache_join}
+                 WHERE e.decision = 'ranked' AND coalesce({cache_field}, 'unknown') != 'hit'
+                   AND NOT EXISTS (SELECT 1 FROM provider_attempts a
+                                   WHERE a.owner_event_id = judged.event_id
+                                     AND a.admitted_at_unix_ms <= ?2)"
+            ),
             [since_unix_ms, as_of_unix_ms],
-            |r| r.get(0),
+            |row| row.get(0),
         )?;
 
         let cost_per_useful_suggestion = if useful_suggestions == 0 {
-            "not estimable (0 useful labels in judged cohort)".to_string()
+            "not estimable (0 confirmed useful emitted turns in judged cohort)".to_string()
+        } else if judged_cohort_unknown_attempt_events > 0 {
+            format!(
+                "not estimable ({judged_cohort_unknown_attempt_events} judged ranked turn(s) have no recorded attempt or confirmed cache reuse; known cohort subtotal: {judged_cohort_attempts} attempts / {judged_cohort_tokens} tokens)"
+            )
         } else if judged_cohort_attempts == 0 {
             // Neither zero recorded attempts nor unknown cache provenance can
             // establish that a useful suggestion cost nothing. Reused responses
@@ -4223,12 +4315,12 @@ impl LedgerStore {
             // lower bound, and a lower bound presented as a measurement is the same mistake as a
             // zero presented as one — so it says which it is.
             format!(
-                "pricing configuration absent; {} attempts / {} tokens per useful suggestion across judged cohort{}{}",
+                "pricing configuration absent; {} attempts / {} known tokens per confirmed useful emitted turn across the judged presentation cohort{}{}",
                 (judged_cohort_attempts as f64 / useful_suggestions as f64).round() as u64,
                 (judged_cohort_tokens as f64 / useful_suggestions as f64).round() as u64,
                 if judged_cohort_unknown_usage > 0 {
                     format!(
-                        "; a lower bound, because {judged_cohort_unknown_usage} of those attempts reported no usage"
+                        "; a lower bound, because {judged_cohort_unknown_usage} of those attempts lack complete usage at the report cutoff"
                     )
                 } else {
                     String::new()
@@ -4242,7 +4334,13 @@ impl LedgerStore {
                 }
             )
         };
-        let tokens_per_useful_suggestion = if useful_suggestions > 0 && judged_cohort_attempts > 0 {
+        // Unknown usage prevents an exact token ratio. The known subtotal and
+        // confirmed useful-turn denominator remain available separately.
+        let tokens_per_useful_suggestion = if useful_suggestions > 0
+            && judged_cohort_attempts > 0
+            && judged_cohort_unknown_usage == 0
+            && judged_cohort_unknown_attempt_events == 0
+        {
             Some(judged_cohort_tokens as f64 / useful_suggestions as f64)
         } else {
             None
@@ -4266,6 +4364,9 @@ impl LedgerStore {
             tokens_per_useful_suggestion,
             judged_turns_served_from_cache: judged_turns_served_from_cache as u64,
             judged_turns_without_recorded_attempts: judged_turns_without_recorded_attempts as u64,
+            judged_cohort_attempts: judged_cohort_attempts as u64,
+            judged_cohort_known_tokens: judged_cohort_tokens as u64,
+            judged_cohort_unknown_attempt_events: judged_cohort_unknown_attempt_events as u64,
             judged_cohort_unknown_usage_attempts: judged_cohort_unknown_usage as u64,
         };
 
@@ -4294,7 +4395,7 @@ impl LedgerStore {
             }
             {
                 let mut stmt = self.connection.prepare(
-                    "SELECT DISTINCT j.skill_id FROM judgments j JOIN ranking_events e ON j.attributed_event_id = e.event_id WHERE e.created_at_unix_ms >= ?1 AND e.created_at_unix_ms <= ?2",
+                    "SELECT DISTINCT j.skill_id FROM judgments j JOIN ranking_events e ON j.attributed_event_id = e.event_id WHERE e.created_at_unix_ms >= ?1 AND e.created_at_unix_ms <= ?2 AND j.created_at_unix_ms >= e.created_at_unix_ms AND j.created_at_unix_ms <= ?2",
                 )?;
                 let rows =
                     stmt.query_map([since_unix_ms, as_of_unix_ms], |r| r.get::<_, String>(0))?;
@@ -4308,7 +4409,7 @@ impl LedgerStore {
                 let top1: i64 = self.connection.query_row(
                     "SELECT count(*) FROM ranking_candidates c JOIN ranking_events e ON c.event_id = e.event_id \
                      WHERE e.created_at_unix_ms >= ?1 AND e.created_at_unix_ms <= ?2 AND c.skill_id = ?3 \
-                     AND c.stage = 'rerank' AND c.rank_position = 1 AND e.decision = 'ranked' AND e.exposure_state IN ('emitted', 'acknowledged')",
+                     AND c.stage = 'rerank' AND c.rank_position = 1 AND e.decision = 'ranked' AND e.exposure_state IN ('emitted', 'acknowledged') AND e.mode_channel != 'shadow'",
                     rusqlite::params![since_unix_ms, as_of_unix_ms, &skill_id],
                     |r| r.get(0),
                 )?;
@@ -4333,7 +4434,7 @@ impl LedgerStore {
                      coalesce(sum(CASE WHEN j.label = 'harmful' THEN 1 ELSE 0 END), 0), \
                      coalesce(sum(CASE WHEN j.label = 'neutral' THEN 1 ELSE 0 END), 0) \
                      FROM judgments j JOIN ranking_events e ON j.attributed_event_id = e.event_id \
-                     WHERE e.created_at_unix_ms >= ?1 AND e.created_at_unix_ms <= ?2 AND j.skill_id = ?3",
+                     WHERE e.created_at_unix_ms >= ?1 AND e.created_at_unix_ms <= ?2 AND j.skill_id = ?3 AND j.created_at_unix_ms >= e.created_at_unix_ms AND j.created_at_unix_ms <= ?2",
                     rusqlite::params![since_unix_ms, as_of_unix_ms, &skill_id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?;

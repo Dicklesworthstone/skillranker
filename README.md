@@ -1466,7 +1466,7 @@ SkillRanker keeps observations and judgments separate.
 | Evaluated turns, emitted suggestions, valid abstentions, muted/suppressed output | How often the selector evaluates and interrupts |
 | Operational failures, unfinished turns, latency, cache reuse | Availability and overhead across the disclosed cohort |
 | Observed loads, observation coverage, censoring | What was seen, with missing evidence kept visible |
-| Independently judged useful suggestions and label coverage | Usefulness for the judged cohort |
+| Presented suggestions judged useful and label coverage | Usefulness judgments for the disclosed cohort |
 | HTTP attempts, known tokens, unknown usage, estimated cost | Recorded consumption and the limits of its accounting |
 
 A turn that was recorded before its provider request and never finished — one still
@@ -1485,8 +1485,20 @@ an existing ledger with `sr ledger migrate --apply` before new events can retain
 it. Migration leaves historical cache status unknown.
 
 Cost per judged-useful suggestion uses only that cohort's matched attempts and
-labels. A turn carrying more than one label still costs what it cost. With no useful
-labels, the ratio is not estimable. Unknown usage or
+labels. The cohort includes emitted or acknowledged advice with feedback on a
+skill actually shown on that surface. A useful `--instead` alternative that was
+not shown remains library feedback; it cannot make the rejected suggestion count
+as useful. Shadow results, abstentions, unshown candidates, and labels outside the
+event-to-report time interval do not enter this presentation cohort.
+
+Reports separate resolved, unknown/conflicting, and unjudged presentation evidence
+from raw label totals. A useful turn has at least one shown skill whose retained
+judgments agree that it was useful; this does not establish that every shown skill
+was suitable or that the task succeeded. Each turn's attempts and known tokens
+enter the matched cohort once, regardless of how many skills or assessors supplied
+labels. With no shown skill judged useful, the ratio is not estimable. Missing
+attempt history without confirmed cache reuse also withholds an exact token ratio;
+local explicit resolution remains a separately known path. Unknown usage or
 missing/inapplicable pricing also prevents an exact monetary ratio; report known
 attempt and token counts instead. Unlabeled traffic does not inherit measured
 usefulness, adoption is not task success, and token savings

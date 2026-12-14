@@ -171,12 +171,39 @@ impl Ledger {
         cache_status: Option<CacheLookupStatus>,
     ) {
         let stamp = self.store.stamp();
+        let candidates = if matches!(
+            event.decision,
+            DecisionKind::Ranked | DecisionKind::Explicit
+        ) && matches!(
+            event.exposure_state,
+            ExposureState::Emitted | ExposureState::Acknowledged
+        ) {
+            vec![NewRankingCandidate {
+                event_id: event.event_id.clone(),
+                stage: if event.decision == DecisionKind::Explicit {
+                    CandidateStage::Wide
+                } else {
+                    CandidateStage::Rerank
+                },
+                skill_id: "review".into(),
+                skill_version: "fixture".into(),
+                raw_probability: None,
+                normalized_probability: None,
+                fit_score: None,
+                rank_score: None,
+                rank_position: Some(1),
+                excluded: false,
+                exclusion_reason: None,
+            }]
+        } else {
+            Vec::new()
+        };
         self.store
             .record_ranking_event_with_evidence(
                 self.invocation.clock(),
                 &self.cx,
                 event,
-                &[],
+                &candidates,
                 None,
                 attempts,
                 Some(&RankingEvidence {
@@ -463,7 +490,7 @@ fn cache_provenance_keeps_local_failures_legacy_rows_and_cached_abstentions_dist
             id,
             "cli",
             decision,
-            ExposureState::Prepared,
+            if id == "explicit" { ExposureState::Emitted } else { ExposureState::Prepared },
             reason,
             20,
             BASE_MS + index as u64,
@@ -496,7 +523,7 @@ fn cache_provenance_keeps_local_failures_legacy_rows_and_cached_abstentions_dist
     assert_eq!(report.provider.cache_unknown_events, 2);
     assert_eq!(report.provider.cache_hit_rate, Some(0.5));
     assert_eq!(report.provider.judged_turns_served_from_cache, 0);
-    assert_eq!(report.provider.judged_turns_without_recorded_attempts, 3);
+    assert_eq!(report.provider.judged_turns_without_recorded_attempts, 1);
     assert!(report.provider.tokens_per_useful_suggestion.is_none());
     assert!(
         report
@@ -675,13 +702,13 @@ fn a_second_label_on_one_turn_does_not_double_its_recorded_cost() {
             completed_attempt("att-2", "ev-judged", BASE_MS + 110),
         ],
     );
-    // Two labels on the one turn, only one of them useful.
+    // Two agreeing assessors label the same actually presented skill useful.
     ledger.judge("j-useful", "ev-judged", JudgmentLabel::Useful);
-    ledger.judge("j-neutral", "ev-judged", JudgmentLabel::Neutral);
+    ledger.judge("j-also-useful", "ev-judged", JudgmentLabel::Useful);
 
     let report = ledger.stats();
 
-    assert_eq!(report.judgments.useful, 1, "{:#?}", report.judgments);
+    assert_eq!(report.judgments.useful, 2, "{:#?}", report.judgments);
     assert_eq!(
         report.judgments.total_judgments, 2,
         "{:#?}",
@@ -694,7 +721,7 @@ fn a_second_label_on_one_turn_does_not_double_its_recorded_cost() {
     );
     assert_eq!(report.provider.total_attempts, 2, "{:#?}", report.provider);
 
-    // Two attempts of 100 known tokens each were spent on the one useful label, so the
+    // Two attempts of 100 known tokens each were spent on the one useful turn, so the
     // honest figure is 200. Multiplying by the two labels would report 400.
     let tokens = report
         .provider
